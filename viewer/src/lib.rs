@@ -1077,10 +1077,7 @@ impl App {
             let _ = info.append_child(&el("div", "pop-sub", &text));
         }
         let actions = el("div", "pop-actions", "");
-        for (label, text) in [
-            ("Copy coordinates", format!("{} {} {}", p.x, p.y, p.z)),
-            ("Copy /tp", format!("/tp @s {} {} {}", p.x, p.y, p.z)),
-        ] {
+        for (label, text) in [("Copy coordinates", format!("{} {} {}", p.x, p.y, p.z))] {
             let b = el("button", "", label);
             let _ = b.set_attribute("type", "button");
             let _ = b.set_attribute("data-copy", &text);
