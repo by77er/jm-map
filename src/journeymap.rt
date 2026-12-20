@@ -1,9 +1,9 @@
-// Reads JourneyMap's saved data: its map tiles and its waypoints.
-//
-// JourneyMap keeps one folder per world under `journeymap/data/{mp,sp}/<world>/`. Inside, each
-// dimension and layer (day, night, topo, biome, cave slices) is a folder of 512×512 PNG tiles named
-// `<regionX>,<regionZ>.png`, where one pixel is one block. The layout differs between JourneyMap
-// versions, so this finds tile folders by what they hold rather than by name.
+//! Reads JourneyMap's saved data: its map tiles and its waypoints.
+//!
+//! JourneyMap keeps one folder per world under `journeymap/data/{mp,sp}/<world>/`. Inside, each
+//! dimension and layer (day, night, topo, biome, cave slices) is a folder of 512×512 PNG tiles named
+//! `<regionX>,<regionZ>.png`, where one pixel is one block. The layout differs between JourneyMap
+//! versions, so this finds tile folders by what they hold rather than by name.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -12,12 +12,14 @@ use crate::json;
 use crate::json::Value;
 use crate::nbt;
 
+#[derive(Drop)]
 pub struct Layer {
-    // Folder names from the data root down to the tile folder, e.g. ["mp", "My Realm", "overworld", "day"].
+    /// Folder names from the data root down to the tile folder, e.g. ["mp", "My Realm", "overworld", "day"].
     pub path: Vec<String>,
     pub tiles: Vec<(i64, i64)>,
 }
 
+#[derive(Drop)]
 pub struct Waypoint {
     pub world: String,
     pub name: String,
@@ -34,69 +36,53 @@ pub fn name_of(path: &Path) -> Option<String> {
     Some(String::from(s))
 }
 
-fn children(dir: &Path) -> Vec<(PathBuf, String, bool)> {
+#[derive(Drop)]
+struct Child {
+    path: PathBuf,
+    name: String,
+    is_dir: bool,
+}
+
+#[unconfined]
+fn children(dir: &Path) -> Vec<Child> {
     let mut out = Vec::new();
-    let entries = match fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(_) => return out,
+    let Ok(entries) = fs::read_dir(dir) else {
+        return out;
     };
     for entry in entries {
-        let entry = match entry {
-            Ok(e) => e,
-            Err(_) => continue,
+        let Ok(entry) = entry else {
+            continue;
         };
         let path = entry.path();
-        let name = match name_of(&path) {
-            Some(n) => n,
-            None => continue,
+        let Some(name) = name_of(&path) else {
+            continue;
         };
         let is_dir = match entry.file_type() {
             Ok(t) => t.is_dir(),
             Err(_) => false,
         };
-        out.push((path, name, is_dir));
+        out.push(Child { path, name, is_dir });
     }
     out
 }
 
-fn parse_int(s: &[u8]) -> Option<i64> {
-    if s.is_empty() || s.len() > 9 {
-        return None;
-    }
-    let (negative, digits) = if s[0] == b'-' { (true, &s[1..]) } else { (false, s) };
-    if digits.is_empty() {
-        return None;
-    }
-    let mut n: i64 = 0;
-    for &c in digits {
-        if c < b'0' || c > b'9' {
-            return None;
-        }
-        n = n * 10 + (c - b'0') as i64;
-    }
-    Some(if negative { -n } else { n })
-}
-
-// "3,-7.png" gives (3, -7).
+/// "3,-7.png" gives (3, -7).
 pub fn tile_name(name: &str) -> Option<(i64, i64)> {
-    let b = name.as_bytes();
-    if b.len() < 7 || &b[b.len() - 4..] != b".png" {
+    let mut dot = name.as_bytes().split(|&c| c == b'.');
+    let stem = dot.next()?;
+    if dot.next()? != b"png" || dot.next().is_some() {
         return None;
     }
-    let stem = &b[..b.len() - 4];
-    let mut comma = None;
-    for (i, &c) in stem.iter().enumerate() {
-        if c == b',' {
-            if comma.is_some() {
-                return None;
-            }
-            comma = Some(i);
-        }
+    let mut comma = stem.split(|&c| c == b',');
+    let x = json::small_int(comma.next()?)?;
+    let z = json::small_int(comma.next()?)?;
+    if comma.next().is_some() {
+        return None;
     }
-    let at = comma?;
-    Some((parse_int(&stem[..at])?, parse_int(&stem[at + 1..])?))
+    Some((x, z))
 }
 
+#[unconfined]
 pub fn layers(root: &Path) -> Vec<Layer> {
     let mut out = Vec::new();
     let mut path = Vec::new();
@@ -104,12 +90,14 @@ pub fn layers(root: &Path) -> Vec<Layer> {
     out
 }
 
+#[unconfined]
 fn walk_tiles(dir: &Path, path: &mut Vec<String>, out: &mut Vec<Layer>) {
     if path.len() > 6 {
         return;
     }
     let mut tiles = Vec::new();
-    for (child, name, is_dir) in children(dir) {
+    for child in children(dir) {
+        let Child { path: child, name, is_dir } = child;
         if is_dir {
             if name.as_str() == "waypoints" || name.starts_with(".") {
                 continue;
@@ -126,36 +114,39 @@ fn walk_tiles(dir: &Path, path: &mut Vec<String>, out: &mut Vec<Layer>) {
     }
 }
 
+#[unconfined]
 pub fn waypoints(root: &Path) -> Vec<Waypoint> {
     let mut out = Vec::new();
     // root/<mp|sp>/<world>/...
-    for (kind_dir, kind, kind_is_dir) in children(root) {
-        if !kind_is_dir {
+    for kind in children(root) {
+        if !kind.is_dir {
             continue;
         }
-        for (world_dir, world, world_is_dir) in children(&kind_dir) {
-            if !world_is_dir {
+        for world in children(&kind.path) {
+            if !world.is_dir {
                 continue;
             }
-            let label = format!("{}/{}", kind, world);
-            walk_waypoints(&world_dir, &label, 0, false, &mut out);
+            let label = format!("{}/{}", kind.name, world.name);
+            walk_waypoints(&world.path, &label, 0, false, &mut out);
         }
     }
     out
 }
 
+#[unconfined]
 fn walk_waypoints(dir: &Path, world: &str, depth: usize, inside: bool, out: &mut Vec<Waypoint>) {
     if depth > 3 {
         return;
     }
-    for (child, name, is_dir) in children(dir) {
+    for child in children(dir) {
+        let Child { path: child, name, is_dir } = child;
         if is_dir {
             // JourneyMap keeps dated copies under waypoints/backup/, which would show up twice.
             if name.as_str() == "backup" || name.starts_with(".") {
                 continue;
             }
             let here = inside || name.as_str() == "waypoints";
-            walk_waypoints(&child, world, depth + 1, here, out);
+            walk_waypoints(&child, world, depth.saturating_add(1), here, out);
             continue;
         }
         // JourneyMap 6 saves NBT (WaypointData.dat); older versions saved a JSON file a waypoint.
@@ -164,13 +155,15 @@ fn walk_waypoints(dir: &Path, world: &str, depth: usize, inside: bool, out: &mut
         if !is_json && !is_nbt {
             continue;
         }
-        if let Ok(bytes) = fs::read(&child) {
-            if bytes.len() < 16 * 1024 * 1024 {
-                let value = if is_nbt { nbt::parse(&bytes) } else { json::parse(&bytes) };
-                if let Some(v) = value {
-                    collect(&v, world, out, 0);
-                }
-            }
+        let Ok(bytes) = fs::read(&child) else {
+            continue;
+        };
+        if bytes.len() >= 16 * 1024 * 1024 {
+            continue;
+        }
+        let value = if is_nbt { nbt::parse(&bytes) } else { json::parse(&bytes) };
+        if let Some(v) = value {
+            collect(&v, world, out, 0);
         }
     }
 }
@@ -191,16 +184,32 @@ fn strings(v: Option<&Value>) -> Vec<String> {
     out
 }
 
-// Finds every object that looks like a waypoint: a name and an x and z, either on the object
-// itself or in a `pos`/`position` object inside it.
+/// Whether a value says "off": a zero or a false.
+fn is_off(v: Option<&Value>) -> bool {
+    match v {
+        Some(Value::Num(0)) | Some(Value::Bool(false)) => true,
+        _ => false,
+    }
+}
+
+fn channel(v: &Value, key: &str) -> i64 {
+    match v.get(key).and_then(|c| c.num()) {
+        Some(c) => c & 255,
+        None => 255,
+    }
+}
+
+/// Finds every object that looks like a waypoint: a name and an x and z, either on the object
+/// itself or in a `pos`/`position` object inside it.
 fn collect(v: &Value, world: &str, out: &mut Vec<Waypoint>, depth: usize) {
     if depth > 16 {
         return;
     }
+    let deeper = depth.saturating_add(1);
     match v {
         Value::Arr(items) => {
             for item in items.iter() {
-                collect(item, world, out, depth + 1);
+                collect(item, world, out, deeper);
             }
         }
         Value::Obj(fields) => {
@@ -217,14 +226,7 @@ fn collect(v: &Value, world: &str, out: &mut Vec<Waypoint>, depth: usize) {
             let z = at.get("z").and_then(|n| n.num());
             if let (Some(name), Some(x), Some(z)) = (name, x, z) {
                 // A waypoint switched off in the game stays off the map too.
-                let enabled = match v.get("settings").and_then(|s| s.get("enable")) {
-                    Some(Value::Num(0)) | Some(Value::Bool(false)) => false,
-                    _ => match v.get("enable") {
-                        Some(Value::Num(0)) | Some(Value::Bool(false)) => false,
-                        _ => true,
-                    },
-                };
-                if !enabled {
+                if is_off(v.get("settings").and_then(|s| s.get("enable"))) || is_off(v.get("enable")) {
                     return;
                 }
                 let y = at.get("y").and_then(|n| n.num()).unwrap_or(64);
@@ -237,12 +239,7 @@ fn collect(v: &Value, world: &str, out: &mut Vec<Waypoint>, depth: usize) {
                 }
                 let color = match v.get("color").and_then(|c| c.num()) {
                     Some(c) => c,
-                    None => {
-                        let r = v.get("r").and_then(|c| c.num()).unwrap_or(255);
-                        let g = v.get("g").and_then(|c| c.num()).unwrap_or(255);
-                        let b = v.get("b").and_then(|c| c.num()).unwrap_or(255);
-                        (r & 255) * 65536 + (g & 255) * 256 + (b & 255)
-                    }
+                    None => (channel(v, "r") << 16) | (channel(v, "g") << 8) | channel(v, "b"),
                 };
                 out.push(Waypoint {
                     world: String::from(world),
@@ -256,7 +253,7 @@ fn collect(v: &Value, world: &str, out: &mut Vec<Waypoint>, depth: usize) {
                 return;
             }
             for (_, child) in fields.iter() {
-                collect(child, world, out, depth + 1);
+                collect(child, world, out, deeper);
             }
         }
         _ => {}

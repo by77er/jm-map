@@ -1,0 +1,90 @@
+//! Reads the screenshot log, minecraft-coordinates.md: a Markdown table with the columns
+//! | Screenshot | Dimension | Biome | X | Y | Z | Notes |
+
+use crate::json;
+
+#[derive(Drop)]
+pub struct Spot {
+    pub shot: String,
+    pub dim: String,
+    pub biome: String,
+    pub x: i64,
+    pub y: i64,
+    pub z: i64,
+    pub notes: String,
+}
+
+/// The `n`th cell of a row, trimmed, or nothing.
+fn cell<'a>(cells: &[&'a str], n: usize) -> &'a str {
+    match cells.get(n) {
+        Some(c) => c.trim(),
+        None => "",
+    }
+}
+
+fn int(cell: &str) -> Option<i64> {
+    json::small_int(cell.as_bytes())
+}
+
+pub fn parse(text: &str) -> Vec<Spot> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if !line.starts_with("|") {
+            continue;
+        }
+        let cells: Vec<&str> = line.split('|').collect();
+        // A row "| a | b | ... | g |" splits into ["", a, b, ..., g, ""].
+        if cells.len() < 9 {
+            continue;
+        }
+        let (Some(x), Some(y), Some(z)) = (int(cell(&cells, 4)), int(cell(&cells, 5)), int(cell(&cells, 6))) else {
+            continue;
+        };
+        // Notes may themselves contain "|"; rejoin the cells between the seventh and the last.
+        let mut notes = String::new();
+        for (k, part) in cells.iter().skip(7).take(cells.len().saturating_sub(8)).enumerate() {
+            if k > 0 {
+                notes.push('|');
+            }
+            notes.push_str(part);
+        }
+        out.push(Spot {
+            shot: String::from(cell(&cells, 1)),
+            dim: String::from(cell(&cells, 2)),
+            biome: String::from(cell(&cells, 3)),
+            x,
+            y,
+            z,
+            notes: String::from(notes.trim()),
+        });
+    }
+    out
+}
+
+pub fn to_json(spots: &[Spot]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.push(b'[');
+    for (i, s) in spots.iter().enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        json::raw(&mut out, "{\"shot\":");
+        json::quote(&mut out, s.shot.as_str());
+        json::raw(&mut out, ",\"dim\":");
+        json::quote(&mut out, s.dim.as_str());
+        json::raw(&mut out, ",\"biome\":");
+        json::quote(&mut out, s.biome.as_str());
+        json::raw(&mut out, ",\"x\":");
+        json::int(&mut out, s.x);
+        json::raw(&mut out, ",\"y\":");
+        json::int(&mut out, s.y);
+        json::raw(&mut out, ",\"z\":");
+        json::int(&mut out, s.z);
+        json::raw(&mut out, ",\"notes\":");
+        json::quote(&mut out, s.notes.as_str());
+        out.push(b'}');
+    }
+    out.push(b']');
+    out
+}

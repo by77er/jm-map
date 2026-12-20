@@ -1,5 +1,5 @@
 #!/bin/bash
-# Writes a Rattle module (Rust dialect) that holds files as byte arrays, since Rattle has no
+# Writes a Rattle module (.rt) that holds files as byte arrays, since Rattle has no
 # include_bytes!. Usage: embed.sh OUT [URL_PATH=FILE]...
 # The module has one function, find(path) -> Option<(Vec<u8>, &'static str)>, which gives a
 # file's bytes and its content type. Rattle proves facts about constants of up to 65,536 scalars,

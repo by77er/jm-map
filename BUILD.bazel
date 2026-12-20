@@ -10,7 +10,7 @@ genrule(
         "//web:index.html",
         "//web:style.css",
     ],
-    outs = ["server/assets.rs"],
+    outs = ["server/assets.rt"],
     cmd = """
         for f in $(locations //viewer); do
             case $$f in
@@ -29,20 +29,21 @@ genrule(
 
 # The compiler finds a crate's modules beside its root file, so the sources are copied next to the
 # generated assets module.
-SOURCES = glob(["src/*.rs"])
+SOURCES = glob(["src/*.rt"])
 
 [genrule(
-    name = "copy_" + f.removeprefix("src/").removesuffix(".rs"),
+    name = "copy_" + f.removeprefix("src/").removesuffix(".rt"),
     srcs = [f],
     outs = ["server/" + f.removeprefix("src/")],
     cmd = "cp $< $@",
 ) for f in SOURCES]
 
-# The server, in Rattle's Rust dialect (.rs files), so it carries no contracts of its own.
+# The server, in plain Rattle (.rt files): Rattle proves that no operator, index or cast in it
+# can overflow, go out of bounds or truncate.
 # `bazel run //:jm_map` starts it; settings such as JM_DATA and PORT come from the environment.
 rattle_binary(
     name = "jm_map",
-    root = "server/main.rs",
+    root = "server/main.rt",
     srcs = [":assets"] + ["server/" + f.removeprefix("src/") for f in SOURCES],
     deps = [
         "@rattle//examples/zlib/variants/faster:codec",

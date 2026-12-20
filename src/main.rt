@@ -1,0 +1,410 @@
+//! jm-map: serves a web map of what JourneyMap has saved, plus its waypoints and the screenshot
+//! coordinate log. Written in plain Rattle: no operator, index or cast here can overflow, go out
+//! of bounds or truncate, and Rattle proves it.
+//!
+//! Settings come from the environment:
+//!   JM_DATA      JourneyMap's data folder (…/minecraft/journeymap/data)
+//!   COORDS_FILE  the screenshot log, minecraft-coordinates.md
+//!   CACHE_DIR    where thumbnails are kept (default ~/.cache/jm-map)
+//!   PORT         the port to listen on at 127.0.0.1 (default 8095)
+//!
+//! Routes (GET and HEAD only):
+//!   /, /style.css, /pkg/viewer.js, /pkg/viewer_bg.wasm   the viewer, built into the binary
+//!   /api/layers                      every tile folder and the tiles in it
+//!   /api/waypoints                   JourneyMap's waypoints
+//!   /api/coords                      rows of the screenshot log
+//!   /tiles/<folders…>/<x>,<z>.png    one tile
+//!   /thumbs/<level>/<folders…>/<x>,<z>.png   a tile of 2^level × 2^level tiles, shrunk to one
+
+#![targets("x86_64-linux")]
+
+/// Generated at build time by tools/embed.sh: the page and the viewer, as byte arrays.
+mod assets;
+mod coords;
+mod journeymap;
+mod json;
+mod nbt;
+mod png;
+mod thumbs;
+
+use std::env;
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::time::Duration;
+
+#[derive(Drop)]
+struct Config {
+    jm_data: PathBuf,
+    coords_file: PathBuf,
+    cache_dir: PathBuf,
+}
+
+#[derive(Drop)]
+struct Response {
+    status: &'static str,
+    content_type: &'static str,
+    cache: &'static str,
+    body: Vec<u8>,
+}
+
+#[unconfined]
+fn setting(name: &str, default: &str) -> String {
+    match env::var(name) {
+        Ok(v) => v,
+        Err(_) => String::from(default),
+    }
+}
+
+fn text(status: &'static str, message: &str) -> Response {
+    let mut body = Vec::new();
+    body.extend_from_slice(message.as_bytes());
+    body.push(b'\n');
+    Response { status, content_type: "text/plain; charset=utf-8", cache: "no-store", body }
+}
+
+fn json_response(body: Vec<u8>) -> Response {
+    Response { status: "200 OK", content_type: "application/json", cache: "no-cache", body }
+}
+
+fn file_response(body: Vec<u8>) -> Response {
+    Response { status: "200 OK", content_type: "image/png", cache: "public, max-age=60", body }
+}
+
+fn hex_digit(c: u8) -> Option<u8> {
+    if c >= b'0' && c <= b'9' {
+        Some(c.wrapping_sub(b'0'))
+    } else if c >= b'a' && c <= b'f' {
+        Some(c.wrapping_sub(b'a').wrapping_add(10))
+    } else if c >= b'A' && c <= b'F' {
+        Some(c.wrapping_sub(b'A').wrapping_add(10))
+    } else {
+        None
+    }
+}
+
+/// Decodes %XX escapes in one path segment. Refuses anything that could leave the data folder:
+/// a leading dot (so `..` too), slashes, colons and control characters.
+fn segment(raw: &[u8]) -> Option<String> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut bytes = raw.iter();
+    while let Some(&c) = bytes.next() {
+        if c == b'%' {
+            let hi = hex_digit(*bytes.next()?)?;
+            let lo = hex_digit(*bytes.next()?)?;
+            out.push(hi.wrapping_mul(16).wrapping_add(lo));
+        } else {
+            out.push(c);
+        }
+    }
+    if out.is_empty() || out.first() == Some(&b'.') || out.len() > 200 {
+        return None;
+    }
+    for &c in out.iter() {
+        if c == b'/' || c == b'\\' || c < 0x20 || c == 0x7F || c == b':' {
+            return None;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// What follows `prefix` in `path`, if `path` starts with it.
+fn after<'a>(path: &'a [u8], prefix: &[u8]) -> Option<&'a [u8]> {
+    if path.starts_with(prefix) { path.get(prefix.len()..) } else { None }
+}
+
+/// /tiles/<folders…>/<x>,<z>.png
+#[unconfined]
+fn tile(config: &Config, rest: &[u8]) -> Response {
+    let mut path = config.jm_data.clone();
+    let parts: Vec<&[u8]> = rest.split(|&c| c == b'/').collect();
+    if parts.len() < 2 || parts.len() > 8 {
+        return text("404 Not Found", "no such tile");
+    }
+    let last = parts.len().saturating_sub(1);
+    for (i, part) in parts.iter().enumerate() {
+        let Some(name) = segment(part) else {
+            return text("400 Bad Request", "bad path");
+        };
+        if i == last && journeymap::tile_name(name.as_str()).is_none() {
+            return text("404 Not Found", "no such tile");
+        }
+        path.push(name.as_str());
+    }
+    match fs::read(&path) {
+        Ok(body) => file_response(body),
+        Err(_) => text("404 Not Found", "no such tile"),
+    }
+}
+
+/// /thumbs/<level>/<folders…>/<x>,<z>.png
+#[unconfined]
+fn thumb(config: &Config, rest: &[u8]) -> Response {
+    let parts: Vec<&[u8]> = rest.split(|&c| c == b'/').collect();
+    if parts.len() < 3 || parts.len() > 9 {
+        return text("404 Not Found", "no such tile");
+    }
+    let (Some(first), Some(last)) = (parts.first(), parts.last()) else {
+        return text("404 Not Found", "no such tile");
+    };
+    let level: u32 = match segment(first) {
+        Some(l) => match l.as_str() {
+            "1" => 1,
+            "2" => 2,
+            "3" => 3,
+            "4" => 4,
+            "5" => 5,
+            "6" => 6,
+            _ => return text("404 Not Found", "no such level"),
+        },
+        None => return text("400 Bad Request", "bad path"),
+    };
+    let mut source = config.jm_data.clone();
+    let mut cache = config.cache_dir.clone();
+    for part in parts.iter().skip(1).take(parts.len().saturating_sub(2)) {
+        let Some(folder) = segment(part) else {
+            return text("400 Bad Request", "bad path");
+        };
+        source.push(folder.as_str());
+        cache.push(folder.as_str());
+    }
+    let Some(name) = segment(last) else {
+        return text("400 Bad Request", "bad path");
+    };
+    let Some((x, z)) = journeymap::tile_name(name.as_str()) else {
+        return text("404 Not Found", "no such tile");
+    };
+    match thumbs::get(&source, &cache, level, x, z) {
+        Some(body) => file_response(body),
+        None => text("404 Not Found", "no such tile"),
+    }
+}
+
+#[unconfined]
+fn route(config: &Config, path: &[u8]) -> Response {
+    // Drop the query string and any fragment.
+    let path = match path.split(|&c| c == b'?' || c == b'#').next() {
+        Some(p) => p,
+        None => path,
+    };
+    let page: &[u8] = if path == b"/index.html" { b"/" } else { path };
+    if let Some((body, content_type)) = assets::find(page) {
+        return Response { status: "200 OK", content_type, cache: "no-cache", body };
+    }
+    if path == b"/api/layers" {
+        let layers = journeymap::layers(&config.jm_data);
+        return json_response(journeymap::layers_json(&layers));
+    }
+    if path == b"/api/waypoints" {
+        let points = journeymap::waypoints(&config.jm_data);
+        return json_response(journeymap::waypoints_json(&points));
+    }
+    if path == b"/api/coords" {
+        let spots = match fs::read(&config.coords_file) {
+            Ok(bytes) => match String::from_utf8(bytes) {
+                Ok(s) => coords::parse(s.as_str()),
+                Err(_) => Vec::new(),
+            },
+            Err(_) => Vec::new(),
+        };
+        return json_response(coords::to_json(&spots));
+    }
+    if let Some(rest) = after(path, b"/tiles/") {
+        return tile(config, rest);
+    }
+    if let Some(rest) = after(path, b"/thumbs/") {
+        return thumb(config, rest);
+    }
+    text("404 Not Found", "not found")
+}
+
+/// A 64-bit FNV-1a hash of the body, as a quoted ETag of 16 hexadecimal digits.
+fn etag(body: &[u8]) -> Vec<u8> {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in body {
+        h = (h ^ u64::from(b)).wrapping_mul(0x100000001b3);
+    }
+    let mut out = Vec::new();
+    out.push(b'"');
+    for byte in h.to_be_bytes() {
+        out.push(json::hex_char(byte.wrapping_shr(4)));
+        out.push(json::hex_char(byte));
+    }
+    out.push(b'"');
+    out
+}
+
+fn lower(c: u8) -> u8 {
+    if c >= b'A' && c <= b'Z' { c.wrapping_add(32) } else { c }
+}
+
+fn trim_start(mut s: &[u8]) -> &[u8] {
+    while let Some((&c, rest)) = s.split_first() {
+        if c != b' ' && c != b'\t' {
+            break;
+        }
+        s = rest;
+    }
+    s
+}
+
+fn trim_end(mut s: &[u8]) -> &[u8] {
+    while let Some((&c, rest)) = s.split_last() {
+        if c != b' ' && c != b'\t' && c != b'\r' {
+            break;
+        }
+        s = rest;
+    }
+    s
+}
+
+/// The value of the header `name` (given in lower case), if the request has it.
+fn header<'a>(head: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
+    for line in head.split(|&c| c == b'\n') {
+        let line = trim_end(line);
+        let (Some(key), Some(value)) = (line.get(..name.len()), line.get(name.len()..)) else {
+            continue;
+        };
+        let Some(value) = after(value, b":") else {
+            continue;
+        };
+        if key.len() == name.len() && key.iter().zip(name.iter()).all(|(&a, &b)| lower(a) == b) {
+            return Some(trim_start(value));
+        }
+    }
+    None
+}
+
+/// Whether If-None-Match names this ETag. Cloudflare may weaken ETags (W/"..") when it compresses
+/// a response, so weak and strong forms match alike, as RFC 9110 has for If-None-Match.
+fn matches(if_none_match: &[u8], tag: &[u8]) -> bool {
+    for item in if_none_match.split(|&c| c == b',') {
+        let t = trim_end(trim_start(item));
+        if t == b"*" {
+            return true;
+        }
+        let t = match after(t, b"W/") {
+            Some(strong) => strong,
+            None => t,
+        };
+        if t == tag {
+            return true;
+        }
+    }
+    false
+}
+
+/// Where the request's head ends: the first blank line.
+fn find_end(buf: &[u8]) -> Option<usize> {
+    for i in 0..buf.len() {
+        if let Some(rest) = buf.get(i..) {
+            if rest.starts_with(b"\r\n\r\n") {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+/// Reads the request's head, at most 16 KiB of it.
+#[unconfined]
+fn read_head(stream: &mut TcpStream) -> Option<Vec<u8>> {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 2048];
+    loop {
+        let n = match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => return None,
+            Ok(n) => n,
+        };
+        buf.extend_from_slice(chunk.get(..n)?);
+        if let Some(end) = find_end(&buf) {
+            buf.truncate(end);
+            return Some(buf);
+        }
+        if buf.len() > 16 * 1024 {
+            return None;
+        }
+    }
+}
+
+#[unconfined]
+fn handle(config: &Config, stream: &mut TcpStream) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    let Some(head) = read_head(stream) else {
+        return;
+    };
+    // The request line: METHOD SP PATH SP VERSION
+    let line = match head.split(|&c| c == b'\r').next() {
+        Some(l) => l,
+        None => &head,
+    };
+    let words: Vec<&[u8]> = line.split(|&c| c == b' ').collect();
+    let (method, target) = match (words.len(), words.first(), words.get(1)) {
+        (3, Some(&m), Some(&t)) => (m, t),
+        _ => (&b""[..], &b""[..]),
+    };
+    let (response, is_head) = if words.len() != 3 {
+        (text("400 Bad Request", "bad request"), false)
+    } else if method != b"GET" && method != b"HEAD" {
+        (text("405 Method Not Allowed", "only GET and HEAD"), false)
+    } else if target.first() != Some(&b'/') {
+        (text("400 Bad Request", "bad path"), false)
+    } else {
+        (route(config, target), method == b"HEAD")
+    };
+
+    let ok = response.status == "200 OK";
+    let tag = if ok { etag(&response.body) } else { Vec::new() };
+    let not_modified = ok
+        && match header(&head, b"if-none-match") {
+            Some(v) => matches(v, &tag),
+            None => false,
+        };
+    let status = if not_modified { "304 Not Modified" } else { response.status };
+    let mut out: Vec<u8> = Vec::new();
+    json::raw(&mut out, "HTTP/1.1 ");
+    json::raw(&mut out, status);
+    json::raw(&mut out, "\r\nContent-Type: ");
+    json::raw(&mut out, response.content_type);
+    if !not_modified {
+        json::raw(&mut out, "\r\nContent-Length: ");
+        json::int(&mut out, i64::try_from(response.body.len()).unwrap_or(0));
+    }
+    if ok {
+        json::raw(&mut out, "\r\nETag: ");
+        out.extend_from_slice(&tag);
+    }
+    json::raw(&mut out, "\r\nCache-Control: ");
+    json::raw(&mut out, response.cache);
+    json::raw(&mut out, "\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n");
+    if !is_head && !not_modified {
+        out.extend_from_slice(&response.body);
+    }
+    let _ = stream.write_all(&out);
+    let _ = stream.flush();
+    if let Ok(p) = String::from_utf8(target.to_vec()) {
+        eprintln!("{} {} {}", status, p, if not_modified { 0 } else { response.body.len() });
+    }
+}
+
+#[unconfined]
+fn main() {
+    let config = Config {
+        jm_data: PathBuf::from(setting("JM_DATA", "./journeymap/data")),
+        coords_file: PathBuf::from(setting("COORDS_FILE", "./minecraft-coordinates.md")),
+        cache_dir: PathBuf::from(setting("CACHE_DIR", format!("{}/.cache/jm-map", setting("HOME", ".")).as_str())),
+    };
+    let address = format!("127.0.0.1:{}", setting("PORT", "8095"));
+    let Ok(listener) = TcpListener::bind(address.as_str()) else {
+        eprintln!("jm-map: can't listen on {}", address);
+        std::process::exit(1);
+    };
+    eprintln!("jm-map: listening on http://{}", address);
+    for stream in listener.incoming() {
+        if let Ok(mut stream) = stream {
+            handle(&config, &mut stream);
+        }
+    }
+}
