@@ -173,7 +173,7 @@ fn gunzip(bytes: &[u8]) -> Option<Vec<u8>> {
     }
     let mut out = vec![0u8; size];
     match codec::inflate(&bytes[at..bytes.len() - 8], &mut out) {
-        Ok((_, written)) if written == size => Some(out),
+        Ok((written, _)) if written == size => Some(out),
         _ => None,
     }
 }

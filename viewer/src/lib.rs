@@ -98,6 +98,8 @@ fn pretty(segment: &str) -> String {
         _ => match s.parse::<i64>() {
             // Cave maps are saved per 16-block slice of height.
             Ok(n) => format!("Caves · Y {} to {}", n * 16, n * 16 + 15),
+            // JourneyMap writes a world's spaces as `~` ("The~Hood~of~Sunnyvale"); its casing is the world's own.
+            Err(_) if segment.contains('~') => segment.replace('~', " "),
             Err(_) => {
                 let words: Vec<String> = segment
                     .split(['_', '-'])
@@ -156,7 +158,8 @@ impl Layer {
         Layer {
             label,
             world: json.path.iter().take(2).cloned().collect::<Vec<_>>().join("/"),
-            world_name: json.path.get(1).cloned().unwrap_or_else(|| "World".into()),
+            // JourneyMap writes a world's spaces as `~`.
+            world_name: json.path.get(1).map(|w| w.replace('~', " ")).unwrap_or_else(|| "World".into()),
             dim,
             levels,
             url_path,

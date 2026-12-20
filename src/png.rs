@@ -134,6 +134,7 @@ pub fn decode(file: &[u8]) -> Option<Image> {
         return None;
     }
     // zlib: a 2-byte header (deflate, no preset dictionary), the stream, then Adler-32.
+    // The codec gives (bytes written, bytes read).
     let cmf = zdata[0];
     let flg = zdata[1];
     if cmf & 0x0F != 8 || flg & 0x20 != 0 || ((cmf as u32) * 256 + flg as u32) % 31 != 0 {
@@ -142,7 +143,7 @@ pub fn decode(file: &[u8]) -> Option<Image> {
     let stride = width * channels;
     let mut raw = vec![0u8; height * (stride + 1)];
     let written = match codec::inflate(&zdata[2..], &mut raw) {
-        Ok((_, written)) => written,
+        Ok((written, _)) => written,
         Err(_) => return None,
     };
     if written != raw.len() {
