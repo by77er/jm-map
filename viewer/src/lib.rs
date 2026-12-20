@@ -1236,7 +1236,9 @@ impl App {
         slices.sort();
         let depth: HtmlInputElement = element("depth");
         if let View::Slice(n) = here.view {
-            element::<HtmlElement>("depth-row").set_hidden(slices.len() < 2);
+            // With one slice saved so far, the slider shows where depth will be, but can't move.
+            element::<HtmlElement>("depth-row").set_hidden(false);
+            depth.set_disabled(slices.len() < 2);
             depth.set_max(&(slices.len().saturating_sub(1)).to_string());
             depth.set_value(&slices.iter().position(|&s| s == n).unwrap_or(0).to_string());
             let _ = depth.set_attribute("aria-valuetext", &slice_text(n));
@@ -1698,6 +1700,15 @@ pub async fn start() -> Result<(), JsValue> {
             let Some(i) = button.get_attribute("data-i").and_then(|v| v.parse::<usize>().ok()) else { return };
             let mut a = app.borrow_mut();
             let Some(p) = a.places.get(i).cloned() else { return };
+            // On a phone the list covers the map, so fold it away to show the place.
+            if window().inner_width().ok().and_then(|w| w.as_f64()).unwrap_or(1000.0) <= 640.0 {
+                let places: Element = element("places");
+                let classes = places.class_name();
+                if !classes.split_whitespace().any(|c| c == "collapsed") {
+                    places.set_class_name(&format!("{} collapsed", classes));
+                }
+                let _ = element::<Element>("places-toggle").set_attribute("aria-expanded", "false");
+            }
             let goal = a.scale.log2().max(0.0);
             let (x, z) = a.centre_for(p.x as f64 + 0.5, p.z as f64 + 0.5, goal);
             a.fly_to(x, z, goal);

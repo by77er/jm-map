@@ -190,9 +190,12 @@ h1 { margin: 0; font-size: 16px; font-weight: 650; letter-spacing: 0.01em; white
 @media (max-width: 640px) {
   :root { --gap: 8px; }
   #left { width: auto; right: var(--gap); max-height: calc(100% - 150px); }
-  #title { flex-direction: row; align-items: center; }
-  #title .brand { flex: 1; }
-  #title .select { flex: 1; min-width: 0; }
+  /* Title over its controls, so the world name and the buttons each get the full width. */
+  #title { padding: 10px; gap: 8px; }
+  #views { gap: 6px; }
+  .seg button { padding: 8px 4px; font-size: 13px; }
+  .switch { min-height: 28px; }
+  #depth { height: 24px; }
   .logo { width: 28px; height: 28px; }
   #toggles { top: auto; bottom: var(--gap); right: 58px; left: auto; }
   .chip { padding: 6px 8px; font-size: 12.5px; }
@@ -221,3 +224,4 @@ h1 { margin: 0; font-size: 16px; font-weight: 650; letter-spacing: 0.01em; white
 .depth-head { display: flex; justify-content: space-between; align-items: baseline; font-size: 13px; margin-bottom: 2px; font-variant-numeric: tabular-nums; }
 #depth { width: 100%; margin: 4px 0 0; accent-color: var(--accent); cursor: pointer; }
 .depth-ends { display: flex; justify-content: space-between; font-size: 11px; }
+#depth:disabled { opacity: 0.45; cursor: default; }
