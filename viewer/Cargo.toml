@@ -38,6 +38,8 @@ features = [
   "Location",
   "MouseEvent",
   "PointerEvent",
+    "Text",
+    "TextMetrics",
   "Response",
   "WebGl2RenderingContext",
   "WebGlBuffer",

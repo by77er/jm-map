@@ -1,5 +1,6 @@
 //! The jm-map viewer. JourneyMap's tiles, and the server's thumbnails of them, are drawn with
-//! WebGL2. Pins, labels and the region and chunk grid go on a 2D canvas laid over it.
+//! WebGL2. Pins, labels and the region and chunk grid go on a 2D canvas laid over it, and the
+//! panels around the map are plain HTML that this code fills in.
 //!
 //! Blocks map to the screen as  screen = (block - center) * scale + size / 2,  where `scale` is
 //! device pixels per block. At each zoom the viewer picks the thumbnail level whose tiles are
@@ -8,6 +9,7 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::f64::consts::{FRAC_PI_2, TAU};
 use std::rc::Rc;
 
 use serde::Deserialize;
@@ -15,9 +17,9 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
-    AddEventListenerOptions, CanvasRenderingContext2d, HtmlCanvasElement, HtmlElement, HtmlImageElement,
-    HtmlInputElement, HtmlOptionElement, HtmlSelectElement, KeyboardEvent, PointerEvent, Response,
-    WebGl2RenderingContext as GL, WebGlProgram, WebGlTexture, WebGlUniformLocation, WheelEvent,
+    AddEventListenerOptions, CanvasRenderingContext2d, Document, Element, HtmlCanvasElement, HtmlElement,
+    HtmlImageElement, HtmlInputElement, HtmlOptionElement, HtmlSelectElement, KeyboardEvent, PointerEvent,
+    Response, WebGl2RenderingContext as GL, WebGlProgram, WebGlTexture, WebGlUniformLocation, WheelEvent,
 };
 
 const TILE: f64 = 512.0;
@@ -27,6 +29,11 @@ const MAX_SCALE: f64 = 32.0;
 const MAX_TEXTURES: usize = 384;
 const MAX_LOADING: usize = 12;
 const FADE_MS: f64 = 300.0;
+const FLY_MS: f64 = 650.0;
+// How far (CSS pixels) a press may move and still count as a click.
+const CLICK_SLOP: f64 = 6.0;
+// The colour of screenshot spots, as in style.css.
+const SHOT_COLOR: &str = "#ffcf4a";
 
 #[derive(Deserialize)]
 struct LayerJson {
@@ -65,19 +72,57 @@ enum Dim {
 
 fn dimension_of(text: &str) -> Dim {
     let t = text.to_lowercase();
-    if t.contains("nether") || t == "-1" {
+    if t.contains("nether") || t == "-1" || t.contains("dim-1") {
         Dim::Nether
-    } else if t.contains("end") || t == "1" {
+    } else if t.contains("end") || t == "1" || t.contains("dim1") {
         Dim::End
     } else {
         Dim::Overworld
     }
 }
 
+// A folder name from JourneyMap's data, for people.
+fn pretty(segment: &str) -> String {
+    let s = segment.to_lowercase();
+    let s = s.strip_prefix("minecraft:").unwrap_or(&s).to_string();
+    match s.as_str() {
+        "overworld" => "Overworld".into(),
+        "the_nether" | "nether" | "dim-1" => "Nether".into(),
+        "the_end" | "end" | "dim1" => "The End".into(),
+        "day" => "Day".into(),
+        "night" => "Night".into(),
+        "topo" => "Topography".into(),
+        "biome" => "Biomes".into(),
+        "surface" => "Surface".into(),
+        "underground" | "cave" | "caves" => "Caves".into(),
+        _ => match s.parse::<i64>() {
+            // Cave maps are saved per 16-block slice of height.
+            Ok(n) => format!("Caves · Y {} to {}", n * 16, n * 16 + 15),
+            Err(_) => {
+                let words: Vec<String> = segment
+                    .split(['_', '-'])
+                    .filter(|w| !w.is_empty())
+                    .map(|w| {
+                        let mut c = w.chars();
+                        match c.next() {
+                            Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+                            None => String::new(),
+                        }
+                    })
+                    .collect();
+                words.join(" ")
+            }
+        },
+    }
+}
+
 struct Layer {
     path: Vec<String>,
+    // What the layer shows, such as "Overworld · Day".
     label: String,
+    // The world's folder pair ("mp/Realm"), which waypoints name, and its name for people.
     world: String,
+    world_name: String,
     dim: Dim,
     // levels[L] holds the tiles that exist at level L.
     levels: Vec<HashSet<(i64, i64)>>,
@@ -101,11 +146,18 @@ impl Layer {
             .map(|p| String::from(js_sys::encode_uri_component(p)))
             .collect::<Vec<_>>()
             .join("/");
-        let joined = json.path.join("/");
+        let rest: Vec<&String> = json.path.iter().skip(2).collect();
+        let label = if rest.is_empty() {
+            json.path.iter().map(|p| pretty(p)).collect::<Vec<_>>().join(" · ")
+        } else {
+            rest.iter().map(|p| pretty(p)).collect::<Vec<_>>().join(" · ")
+        };
+        let dim = dimension_of(&rest.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("/"));
         Layer {
-            label: json.path.join(" / "),
+            label,
             world: json.path.iter().take(2).cloned().collect::<Vec<_>>().join("/"),
-            dim: dimension_of(&joined),
+            world_name: json.path.get(1).cloned().unwrap_or_else(|| "World".into()),
+            dim,
             levels,
             url_path,
             path: json.path,
@@ -135,10 +187,37 @@ struct Tex {
 
 type Key = (usize, u32, i64, i64);
 
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Waypoint,
+    Shot,
+}
+
+// Something to pin on the map: a waypoint or a screenshot spot.
+#[derive(Clone)]
+struct Place {
+    kind: Kind,
+    name: String,
+    x: i64,
+    y: i64,
+    z: i64,
+    color: String,
+    // A longer description, for the popup.
+    detail: String,
+    sub: String,
+}
+
+// A pin as drawn this frame: where it can be clicked, and which place it is.
 struct Marker {
     sx: f64,
     sy: f64,
-    lines: Vec<String>,
+    place: usize,
+}
+
+struct Fly {
+    from: (f64, f64, f64),
+    to: (f64, f64, f64),
+    start: f64,
 }
 
 struct App {
@@ -160,29 +239,96 @@ struct App {
     textures: HashMap<Key, Tex>,
     frame: u64,
     dirty: bool,
-    drag: Option<(f64, f64, f64)>,
+    // Pointers that are down, as (id, x, y) in device pixels.
+    pointers: Vec<(i32, f64, f64)>,
+    // How far the current press has moved, in device pixels.
+    moved: f64,
+    // The last two-finger midpoint and spread.
+    pinch: Option<(f64, f64, f64)>,
+    fly: Option<Fly>,
+    // Where a smooth zoom is heading: log2 of the scale, about a screen point.
+    zoom_goal: Option<(f64, f64, f64)>,
+    fit_pending: bool,
     show_waypoints: bool,
     show_spots: bool,
     show_grid: bool,
+    places: Vec<Place>,
     markers: Vec<Marker>,
+    hovered: Option<usize>,
+    selected: Option<usize>,
+    search: String,
     last_hash: String,
+    loading_shown: bool,
 }
 
 fn window() -> web_sys::Window {
     web_sys::window().expect("no window")
 }
 
+fn doc() -> Document {
+    window().document().expect("no document")
+}
+
 fn element<T: JsCast>(id: &str) -> T {
-    window()
-        .document()
-        .and_then(|d| d.get_element_by_id(id))
+    doc()
+        .get_element_by_id(id)
         .unwrap_or_else(|| panic!("no #{}", id))
         .dyn_into::<T>()
         .unwrap_or_else(|_| panic!("#{} has the wrong type", id))
 }
 
+// A new element with a class and text. Text goes in as text, never as HTML.
+fn el(tag: &str, class: &str, text: &str) -> Element {
+    let e = doc().create_element(tag).expect("create_element");
+    if !class.is_empty() {
+        e.set_class_name(class);
+    }
+    if !text.is_empty() {
+        e.set_text_content(Some(text));
+    }
+    e
+}
+
+fn dpr() -> f64 {
+    window().device_pixel_ratio()
+}
+
 fn now() -> f64 {
     js_sys::Date::now()
+}
+
+fn ease(t: f64) -> f64 {
+    if t < 0.5 { 4.0 * t * t * t } else { 1.0 - (-2.0 * t + 2.0).powi(3) / 2.0 }
+}
+
+// The first phrase of a note, as a title: "Village by a lake, savanna nearby." → "Village by a lake".
+fn short_title(notes: &str) -> String {
+    let first = notes
+        .split(|c| c == ';' || c == '.' || c == ',' || c == '(')
+        .map(str::trim)
+        .find(|p| !p.is_empty())
+        .unwrap_or(notes);
+    if first.chars().count() <= 42 {
+        return first.to_string();
+    }
+    let mut out: String = first.chars().take(40).collect();
+    if let Some(space) = out.rfind(' ') {
+        out.truncate(space);
+    }
+    out + "…"
+}
+
+// 12345 as "12,345".
+fn grouped(n: i64) -> String {
+    let digits = n.unsigned_abs().to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    if n < 0 { format!("-{}", out) } else { out }
 }
 
 async fn fetch_text(url: &str) -> Option<String> {
@@ -193,6 +339,18 @@ async fn fetch_text(url: &str) -> Option<String> {
     }
     let text = JsFuture::from(response.text().ok()?).await.ok()?;
     text.as_string()
+}
+
+fn copy_to_clipboard(text: &str) {
+    let clipboard = js_sys::Reflect::get(&window(), &"navigator".into())
+        .and_then(|n| js_sys::Reflect::get(&n, &"clipboard".into()));
+    if let Ok(clipboard) = clipboard {
+        if let Ok(write) = js_sys::Reflect::get(&clipboard, &"writeText".into()) {
+            if let Ok(write) = write.dyn_into::<js_sys::Function>() {
+                let _ = write.call1(&clipboard, &JsValue::from_str(text));
+            }
+        }
+    }
 }
 
 fn compile(gl: &GL, kind: u32, source: &str) -> Result<web_sys::WebGlShader, String> {
@@ -246,6 +404,94 @@ fn program(gl: &GL) -> Result<WebGlProgram, String> {
     }
 }
 
+// Parses the address's #x,z,log2(scale),layer.
+fn parse_hash(hash: &str) -> Option<(f64, f64, f64, Option<usize>)> {
+    let parts: Vec<f64> = hash.trim_start_matches('#').split(',').filter_map(|p| p.trim().parse().ok()).collect();
+    if parts.len() < 3 || parts.iter().any(|p| !p.is_finite()) {
+        return None;
+    }
+    let layer = parts.get(3).filter(|&&l| l >= 0.0).map(|&l| l as usize);
+    Some((parts[0], parts[1], parts[2].clamp(MIN_SCALE.log2(), MAX_SCALE.log2()), layer))
+}
+
+fn round_rect(ctx: &CanvasRenderingContext2d, x: f64, y: f64, w: f64, h: f64, r: f64) {
+    ctx.begin_path();
+    ctx.move_to(x + r, y);
+    let _ = ctx.arc_to(x + w, y, x + w, y + h, r);
+    let _ = ctx.arc_to(x + w, y + h, x, y + h, r);
+    let _ = ctx.arc_to(x, y + h, x, y, r);
+    let _ = ctx.arc_to(x, y, x + w, y, r);
+    ctx.close_path();
+}
+
+fn shadow(ctx: &CanvasRenderingContext2d, on: bool, d: f64) {
+    if on {
+        ctx.set_shadow_color("rgba(0,0,0,0.45)");
+        ctx.set_shadow_blur(6.0 * d);
+        ctx.set_shadow_offset_y(2.0 * d);
+    } else {
+        ctx.set_shadow_color("rgba(0,0,0,0)");
+        ctx.set_shadow_blur(0.0);
+        ctx.set_shadow_offset_y(0.0);
+    }
+}
+
+// The height of a waypoint pin's head above the spot it marks.
+fn pin_height(d: f64, big: bool) -> f64 {
+    18.0 * d * if big { 1.2 } else { 1.0 }
+}
+
+// A teardrop pin whose tip is on (sx, sy).
+fn draw_pin(ctx: &CanvasRenderingContext2d, sx: f64, sy: f64, color: &str, d: f64, big: bool) {
+    let k = if big { 1.2 } else { 1.0 };
+    let r = 7.0 * d * k;
+    let h = pin_height(d, big);
+    let cy = sy - h;
+    ctx.set_fill_style_str("rgba(0,0,0,0.35)");
+    ctx.begin_path();
+    let _ = ctx.ellipse(sx, sy, 4.0 * d * k, 1.8 * d * k, 0.0, 0.0, TAU);
+    ctx.fill();
+    // The sides run from the tip to where they touch the head.
+    let a = (r / h).acos();
+    ctx.begin_path();
+    ctx.move_to(sx, sy);
+    let _ = ctx.arc(sx, cy, r, FRAC_PI_2 + a, FRAC_PI_2 - a + TAU);
+    ctx.close_path();
+    shadow(ctx, true, d);
+    ctx.set_fill_style_str(color);
+    ctx.fill();
+    shadow(ctx, false, d);
+    ctx.set_line_width(2.0 * d);
+    ctx.set_stroke_style_str("rgba(255,255,255,0.95)");
+    ctx.stroke();
+    ctx.begin_path();
+    let _ = ctx.arc(sx, cy, r * 0.38, 0.0, TAU);
+    ctx.set_fill_style_str("#fff");
+    ctx.fill();
+}
+
+// A round yellow badge with a camera on it, centred on (sx, sy).
+fn draw_shot(ctx: &CanvasRenderingContext2d, sx: f64, sy: f64, d: f64, big: bool) {
+    let r = 8.0 * d * if big { 1.2 } else { 1.0 };
+    ctx.begin_path();
+    let _ = ctx.arc(sx, sy, r, 0.0, TAU);
+    shadow(ctx, true, d);
+    ctx.set_fill_style_str(SHOT_COLOR);
+    ctx.fill();
+    shadow(ctx, false, d);
+    ctx.set_line_width(2.0 * d);
+    ctx.set_stroke_style_str("rgba(255,255,255,0.95)");
+    ctx.stroke();
+    ctx.set_fill_style_str("#3b2c05");
+    round_rect(ctx, sx - r * 0.55, sy - r * 0.32, r * 1.1, r * 0.72, r * 0.14);
+    ctx.fill();
+    ctx.fill_rect(sx - r * 0.22, sy - r * 0.48, r * 0.44, r * 0.2);
+    ctx.begin_path();
+    let _ = ctx.arc(sx, sy + r * 0.04, r * 0.2, 0.0, TAU);
+    ctx.set_fill_style_str(SHOT_COLOR);
+    ctx.fill();
+}
+
 impl App {
     fn size(&self) -> (f64, f64) {
         (self.canvas.width() as f64, self.canvas.height() as f64)
@@ -268,6 +514,62 @@ impl App {
         self.cx = bx - (sx - w / 2.0) / self.scale;
         self.cz = bz - (sy - h / 2.0) / self.scale;
         self.dirty = true;
+    }
+
+    // Starts, or extends, a smooth zoom by `steps` doublings about a screen point.
+    fn zoom_by(&mut self, steps: f64, sx: f64, sy: f64) {
+        let from = self.zoom_goal.map(|g| g.0).unwrap_or(self.scale.log2());
+        let goal = (from + steps).clamp(MIN_SCALE.log2(), MAX_SCALE.log2());
+        self.zoom_goal = Some((goal, sx, sy));
+        self.fly = None;
+        self.dirty = true;
+    }
+
+    fn fly_to(&mut self, bx: f64, bz: f64, log_scale: f64) {
+        self.fly = Some(Fly {
+            from: (self.cx, self.cz, self.scale.log2()),
+            to: (bx, bz, log_scale.clamp(MIN_SCALE.log2(), MAX_SCALE.log2())),
+            start: now(),
+        });
+        self.zoom_goal = None;
+        self.dirty = true;
+    }
+
+    // How much of the map's left side the panels cover, in device pixels. On narrow screens they
+    // sit over the map's top instead, and the map keeps its middle.
+    fn left_inset(&self) -> f64 {
+        let width = window().inner_width().ok().and_then(|w| w.as_f64()).unwrap_or(0.0);
+        if width <= 640.0 {
+            return 0.0;
+        }
+        let panel: Element = element("left");
+        (panel.get_bounding_client_rect().right() + 12.0) * dpr()
+    }
+
+    // The block to centre on so that (bx, bz) lands in the middle of the uncovered part.
+    fn centre_for(&self, bx: f64, bz: f64, log_scale: f64) -> (f64, f64) {
+        (bx - self.left_inset() / 2.0 / 2f64.powf(log_scale), bz)
+    }
+
+    // The centre and log2 scale that show all of the current layer.
+    fn fit_view(&self) -> Option<(f64, f64, f64)> {
+        let tiles = &self.layers.get(self.current)?.levels[0];
+        if tiles.is_empty() {
+            return None;
+        }
+        let (mut x0, mut z0, mut x1, mut z1) = (i64::MAX, i64::MAX, i64::MIN, i64::MIN);
+        for &(x, z) in tiles {
+            x0 = x0.min(x);
+            z0 = z0.min(z);
+            x1 = x1.max(x);
+            z1 = z1.max(z);
+        }
+        let (bw, bh) = ((x1 - x0 + 1) as f64 * TILE, (z1 - z0 + 1) as f64 * TILE);
+        let (w, h) = self.size();
+        let room = (w - self.left_inset() - 80.0 * dpr()).max(100.0);
+        let scale = (room / bw).min((h - 80.0 * dpr()) / bh).clamp(MIN_SCALE, MAX_SCALE).log2();
+        let (cx, cz) = self.centre_for((x0 as f64 * TILE) + bw / 2.0, (z0 as f64 * TILE) + bh / 2.0, scale);
+        Some((cx, cz, scale))
     }
 
     // The level whose texels are closest to one device pixel.
@@ -293,6 +595,7 @@ impl App {
             let image = image.clone();
             Closure::once_into_js(move || {
                 let mut a = app.borrow_mut();
+                a.dirty = true;
                 let gl = a.gl.clone();
                 let texture = match gl.create_texture() {
                     Some(t) => t,
@@ -317,7 +620,6 @@ impl App {
                 gl.tex_parameteri(GL::TEXTURE_2D, GL::TEXTURE_WRAP_T, GL::CLAMP_TO_EDGE as i32);
                 let used = a.frame;
                 a.textures.insert(key, Tex { state: TexState::Ready(texture), used });
-                a.dirty = true;
             })
         };
         let on_error = {
@@ -326,6 +628,7 @@ impl App {
                 let mut a = app.borrow_mut();
                 let used = a.frame;
                 a.textures.insert(key, Tex { state: TexState::Missing, used });
+                a.dirty = true;
             })
         };
         image.set_onload(Some(on_load.unchecked_ref()));
@@ -370,8 +673,7 @@ impl App {
         gl.draw_arrays(GL::TRIANGLE_STRIP, 0, 4);
     }
 
-    // Draws one layer, returning whether every visible tile was ready.
-    fn draw_layer(&mut self, me: &Rc<RefCell<App>>, li: usize, alpha: f64) -> bool {
+    fn draw_layer(&mut self, me: &Rc<RefCell<App>>, li: usize, alpha: f64) {
         let level = self.level();
         let span = TILE * (1u64 << level) as f64;
         let (w, h) = self.size();
@@ -379,7 +681,6 @@ impl App {
         let (bx1, bz1) = self.to_block(w, h);
         let (tx0, tz0) = ((bx0 / span).floor() as i64, (bz0 / span).floor() as i64);
         let (tx1, tz1) = ((bx1 / span).floor() as i64, (bz1 / span).floor() as i64);
-        let mut complete = true;
         let mut wanted: Vec<Key> = Vec::new();
         for tz in tz0..=tz1 {
             for tx in tx0..=tx1 {
@@ -407,7 +708,6 @@ impl App {
                     self.quad(sx0, sy0, sx1, sy1, [0.0, 0.0, 1.0, 1.0], &tex, alpha);
                     continue;
                 }
-                complete = false;
                 // Stand in with the part of a coarser tile that covers this one.
                 for up in 1..=3u32 {
                     let parent = level + up;
@@ -437,130 +737,409 @@ impl App {
         for key in wanted {
             self.request(me, key);
         }
-        complete
+    }
+
+    fn draw_grid(&self) {
+        let (w, h) = self.size();
+        let ctx = &self.ctx;
+        let d = dpr();
+        let (bx0, bz0) = self.to_block(0.0, 0.0);
+        let (bx1, bz1) = self.to_block(w, h);
+        for (step, min_px, color) in [(16.0, 12.0 * d, "rgba(255,255,255,0.09)"), (512.0, 24.0 * d, "rgba(255,255,255,0.20)")] {
+            if step * self.scale < min_px {
+                continue;
+            }
+            ctx.set_stroke_style_str(color);
+            ctx.set_line_width(1.0);
+            ctx.begin_path();
+            let mut x = (bx0 / step).floor() * step;
+            while x <= bx1 {
+                let (sx, _) = self.to_screen(x, 0.0);
+                ctx.move_to(sx.round() + 0.5, 0.0);
+                ctx.line_to(sx.round() + 0.5, h);
+                x += step;
+            }
+            let mut z = (bz0 / step).floor() * step;
+            while z <= bz1 {
+                let (_, sy) = self.to_screen(0.0, z);
+                ctx.move_to(0.0, sy.round() + 0.5);
+                ctx.line_to(w, sy.round() + 0.5);
+                z += step;
+            }
+            ctx.stroke();
+        }
+        // Name the regions once they're big enough to read.
+        if 512.0 * self.scale >= 150.0 * d {
+            ctx.set_font(&format!("600 {}px ui-sans-serif, system-ui, sans-serif", (11.0 * d).round()));
+            ctx.set_text_baseline("top");
+            ctx.set_fill_style_str("rgba(255,255,255,0.38)");
+            let mut rz = (bz0 / 512.0).floor();
+            while rz * 512.0 <= bz1 {
+                let mut rx = (bx0 / 512.0).floor();
+                while rx * 512.0 <= bx1 {
+                    let (sx, sy) = self.to_screen(rx * 512.0, rz * 512.0);
+                    let _ = ctx.fill_text(&format!("r.{}.{}", rx, rz), sx + 6.0 * d, sy + 6.0 * d);
+                    rx += 1.0;
+                }
+                rz += 1.0;
+            }
+        }
+    }
+
+    // Where a place's pin is drawn, and where it is clicked.
+    fn anchor(&self, p: &Place, big: bool) -> (f64, f64, f64, f64) {
+        let (sx, sy) = self.to_screen(p.x as f64 + 0.5, p.z as f64 + 0.5);
+        match p.kind {
+            Kind::Waypoint => (sx, sy, sx, sy - pin_height(dpr(), big)),
+            Kind::Shot => (sx, sy, sx, sy),
+        }
     }
 
     fn draw_overlay(&mut self) {
         let (w, h) = self.size();
-        let ctx = &self.ctx;
-        ctx.clear_rect(0.0, 0.0, w, h);
-        let dpr = window().device_pixel_ratio();
-
+        self.ctx.clear_rect(0.0, 0.0, w, h);
         if self.show_grid {
-            let (bx0, bz0) = self.to_block(0.0, 0.0);
-            let (bx1, bz1) = self.to_block(w, h);
-            for (step, min_px, color) in [(16.0, 10.0, "rgba(255,255,255,0.10)"), (512.0, 40.0, "rgba(255,255,255,0.28)")] {
-                if step * self.scale < min_px {
-                    continue;
-                }
-                ctx.set_stroke_style_str(color);
-                ctx.set_line_width(1.0);
-                ctx.begin_path();
-                let mut x = (bx0 / step).floor() * step;
-                while x <= bx1 {
-                    let (sx, _) = self.to_screen(x, 0.0);
-                    ctx.move_to(sx.round() + 0.5, 0.0);
-                    ctx.line_to(sx.round() + 0.5, h);
-                    x += step;
-                }
-                let mut z = (bz0 / step).floor() * step;
-                while z <= bz1 {
-                    let (_, sy) = self.to_screen(0.0, z);
-                    ctx.move_to(0.0, sy.round() + 0.5);
-                    ctx.line_to(w, sy.round() + 0.5);
-                    z += step;
-                }
-                ctx.stroke();
-            }
+            self.draw_grid();
         }
-
         self.markers.clear();
-        if self.layers.is_empty() {
-            return;
-        }
-        let layer = &self.layers[self.current];
-        let dim = layer.dim;
-        let world = layer.world.clone();
-        let labels = self.scale >= 1.0 / 8.0;
-        ctx.set_font(&format!("{}px system-ui, sans-serif", (12.0 * dpr).round()));
-        let r = 6.0 * dpr;
+        let d = dpr();
+        let ctx = self.ctx.clone();
 
-        if self.show_waypoints {
-            for wp in self.waypoints.clone() {
-                if wp.world != world {
-                    continue;
+        // Screenshot spots go under waypoints, and the pin under the pointer on top of all.
+        let mut order: Vec<usize> = (0..self.places.len()).collect();
+        order.sort_by_key(|&i| {
+            let p = &self.places[i];
+            let lift = Some(i) == self.hovered || Some(i) == self.selected;
+            (lift, p.kind == Kind::Waypoint, p.z)
+        });
+        for &i in &order {
+            let p = &self.places[i];
+            let big = Some(i) == self.hovered || Some(i) == self.selected;
+            let (sx, sy, hx, hy) = self.anchor(p, big);
+            if sx < -60.0 || sy < -60.0 || sx > w + 60.0 || sy > h + 60.0 {
+                continue;
+            }
+            match p.kind {
+                Kind::Waypoint => draw_pin(&ctx, sx, sy, &p.color, d, big),
+                Kind::Shot => draw_shot(&ctx, sx, sy, d, big),
+            }
+            self.markers.push(Marker { sx: hx, sy: hy, place: i });
+        }
+
+        // Labels: the hovered and selected pins always, other waypoints while there's room.
+        ctx.set_font(&format!("600 {}px ui-sans-serif, system-ui, sans-serif", (12.0 * d).round()));
+        ctx.set_text_baseline("middle");
+        let mut taken: Vec<(f64, f64, f64, f64)> = Vec::new();
+        let mut labelled: Vec<usize> = Vec::new();
+        if let Some(i) = self.hovered.filter(|&i| Some(i) != self.selected) {
+            labelled.push(i);
+        }
+        if self.scale >= 1.0 / 16.0 {
+            for m in self.markers.iter().rev() {
+                if self.places[m.place].kind == Kind::Waypoint && !labelled.contains(&m.place) && Some(m.place) != self.selected {
+                    labelled.push(m.place);
                 }
-                let dims: Vec<Dim> = if wp.dims.is_empty() {
-                    vec![Dim::Overworld]
-                } else {
-                    wp.dims.iter().map(|d| dimension_of(d)).collect()
-                };
-                if !dims.contains(&dim) {
-                    continue;
-                }
-                let (sx, sy) = self.to_screen(wp.x as f64 + 0.5, wp.z as f64 + 0.5);
-                if sx < -50.0 || sy < -50.0 || sx > w + 50.0 || sy > h + 50.0 {
-                    continue;
-                }
-                ctx.begin_path();
-                let _ = ctx.arc(sx, sy, r, 0.0, std::f64::consts::TAU);
-                ctx.set_fill_style_str(&format!("#{:06x}", wp.color & 0xFFFFFF));
-                ctx.fill();
-                ctx.set_stroke_style_str("#000");
-                ctx.set_line_width(2.0 * dpr);
-                ctx.stroke();
-                if labels {
-                    label(ctx, &wp.name, sx + r + 3.0 * dpr, sy + 4.0 * dpr, dpr);
-                }
-                self.markers.push(Marker { sx, sy, lines: vec![wp.name.clone(), format!("{}, {}, {}", wp.x, wp.y, wp.z)] });
             }
         }
-        if self.show_spots {
-            for s in self.spots.clone() {
-                if dimension_of(&s.dim) != dim {
-                    continue;
-                }
-                let (sx, sy) = self.to_screen(s.x as f64 + 0.5, s.z as f64 + 0.5);
-                if sx < -50.0 || sy < -50.0 || sx > w + 50.0 || sy > h + 50.0 {
-                    continue;
-                }
-                ctx.begin_path();
-                ctx.move_to(sx, sy - r);
-                ctx.line_to(sx + r, sy);
-                ctx.line_to(sx, sy + r);
-                ctx.line_to(sx - r, sy);
-                ctx.close_path();
-                ctx.set_fill_style_str("#ffd54a");
-                ctx.fill();
-                ctx.set_stroke_style_str("#000");
-                ctx.set_line_width(2.0 * dpr);
-                ctx.stroke();
-                let title = if s.notes.is_empty() { s.shot.clone() } else { s.notes.clone() };
-                self.markers.push(Marker {
-                    sx,
-                    sy,
-                    lines: vec![title, format!("{}, {}, {}", s.x, s.y, s.z), format!("{} · {}", s.biome, s.shot)],
-                });
+        for i in labelled {
+            let Some(m) = self.markers.iter().find(|m| m.place == i) else { continue };
+            let p = &self.places[i];
+            let tw = ctx.measure_text(&p.name).map(|t| t.width()).unwrap_or(0.0);
+            let (pad, lh) = (7.0 * d, 20.0 * d);
+            let x = m.sx + 13.0 * d;
+            let y = m.sy - lh / 2.0;
+            let rect = (x, y, x + tw + pad * 2.0, y + lh);
+            let forced = Some(i) == self.hovered;
+            if !forced && taken.iter().any(|r| rect.0 < r.2 && rect.2 > r.0 && rect.1 < r.3 && rect.3 > r.1) {
+                continue;
             }
+            taken.push(rect);
+            shadow(&ctx, true, d);
+            ctx.set_fill_style_str("rgba(16,18,25,0.86)");
+            round_rect(&ctx, rect.0, rect.1, rect.2 - rect.0, lh, lh / 2.0);
+            ctx.fill();
+            shadow(&ctx, false, d);
+            ctx.set_fill_style_str("#f3f5fa");
+            let _ = ctx.fill_text(&p.name, x + pad, m.sy + 0.5 * d);
         }
     }
 
+    // Recomputes what to pin for the current layer and the toggles.
+    fn refresh_places(&mut self) {
+        self.places.clear();
+        self.hovered = None;
+        self.select(None);
+        if let Some(layer) = self.layers.get(self.current) {
+            let (dim, world) = (layer.dim, layer.world.clone());
+            if self.show_waypoints {
+                for wp in &self.waypoints {
+                    let dims: Vec<Dim> = if wp.dims.is_empty() {
+                        vec![Dim::Overworld]
+                    } else {
+                        wp.dims.iter().map(|d| dimension_of(d)).collect()
+                    };
+                    if wp.world != world || !dims.contains(&dim) {
+                        continue;
+                    }
+                    self.places.push(Place {
+                        kind: Kind::Waypoint,
+                        name: if wp.name.trim().is_empty() { "Waypoint".into() } else { wp.name.clone() },
+                        x: wp.x,
+                        y: wp.y,
+                        z: wp.z,
+                        color: format!("#{:06x}", wp.color & 0xFFFFFF),
+                        detail: String::new(),
+                        sub: String::new(),
+                    });
+                }
+            }
+            if self.show_spots {
+                for s in &self.spots {
+                    if dimension_of(&s.dim) != dim {
+                        continue;
+                    }
+                    let notes = s.notes.trim();
+                    let biome = if s.biome.trim().is_empty() || s.biome == "—" { "" } else { s.biome.trim() };
+                    let name = if !notes.is_empty() {
+                        short_title(notes)
+                    } else if !biome.is_empty() {
+                        format!("Screenshot in {}", pretty(biome).to_lowercase())
+                    } else {
+                        "Screenshot".into()
+                    };
+                    let detail = if name == notes { String::new() } else { notes.to_string() };
+                    let sub = if biome.is_empty() { s.shot.clone() } else { format!("{} · {}", pretty(biome), s.shot) };
+                    self.places.push(Place {
+                        kind: Kind::Shot,
+                        name,
+                        x: s.x,
+                        y: s.y,
+                        z: s.z,
+                        color: SHOT_COLOR.into(),
+                        detail,
+                        sub,
+                    });
+                }
+            }
+        }
+        self.render_list();
+        self.dirty = true;
+    }
+
+    fn render_list(&self) {
+        let list: Element = element("place-list");
+        list.set_inner_html("");
+        let q = self.search.trim().to_lowercase();
+        let mut shown = 0;
+        for (i, p) in self.places.iter().enumerate() {
+            let haystack = format!("{} {} {}", p.name, p.detail, p.sub).to_lowercase();
+            if !q.is_empty() && !haystack.contains(&q) {
+                continue;
+            }
+            let item = el("li", "", "");
+            let button = el("button", if Some(i) == self.selected { "place active" } else { "place" }, "");
+            let _ = button.set_attribute("type", "button");
+            let _ = button.set_attribute("data-i", &i.to_string());
+            let swatch = el("span", if p.kind == Kind::Shot { "swatch spot" } else { "swatch" }, "");
+            let _ = swatch.set_attribute("style", &format!("background:{}", p.color));
+            let text = el("span", "place-text", "");
+            let _ = text.append_child(&el("span", "place-name", &p.name));
+            let _ = text.append_child(&el("span", "place-xyz", &format!("{}, {}, {}", p.x, p.y, p.z)));
+            let _ = button.append_child(&swatch);
+            let _ = button.append_child(&text);
+            let _ = item.append_child(&button);
+            let _ = list.append_child(&item);
+            shown += 1;
+        }
+        if shown == 0 {
+            let text = if self.places.is_empty() { "Nothing pinned here yet" } else { "No matches" };
+            let _ = list.append_child(&el("li", "place-empty", text));
+        }
+        element::<Element>("places-count").set_text_content(Some(&self.places.len().to_string()));
+    }
+
+    // Opens the popup for a place, or closes it.
+    fn select(&mut self, i: Option<usize>) {
+        let changed = self.selected != i;
+        self.selected = i.filter(|&i| i < self.places.len());
+        self.dirty = true;
+        let info: HtmlElement = element("info");
+        let Some(i) = self.selected else {
+            info.set_hidden(true);
+            if changed {
+                self.render_list();
+            }
+            return;
+        };
+        info.set_inner_html("");
+        let p = self.places[i].clone();
+        let head = el("div", "pop-head", "");
+        let swatch = el("span", if p.kind == Kind::Shot { "swatch spot" } else { "swatch" }, "");
+        let _ = swatch.set_attribute("style", &format!("background:{}", p.color));
+        let close = el("button", "pop-close", "×");
+        let _ = close.set_attribute("type", "button");
+        let _ = close.set_attribute("aria-label", "Close");
+        let _ = close.set_attribute("data-close", "");
+        let _ = head.append_child(&swatch);
+        let _ = head.append_child(&el("strong", "", &p.name));
+        let _ = head.append_child(&close);
+        let _ = info.append_child(&head);
+        let xyz = el("div", "pop-xyz", "");
+        for (axis, v) in [("X", p.x), ("Y", p.y), ("Z", p.z)] {
+            let part = el("span", "", "");
+            let _ = part.append_child(&el("b", "", axis));
+            let _ = part.append_child(&doc().create_text_node(&v.to_string()));
+            let _ = xyz.append_child(&part);
+        }
+        let _ = info.append_child(&xyz);
+        if !p.detail.is_empty() {
+            let _ = info.append_child(&el("div", "pop-detail", &p.detail));
+        }
+        if !p.sub.is_empty() {
+            let _ = info.append_child(&el("div", "pop-sub", &p.sub));
+        }
+        if self.layers.get(self.current).map(|l| l.dim) == Some(Dim::Nether) {
+            let text = format!("Overworld ≈ {}, {}", p.x * 8, p.z * 8);
+            let _ = info.append_child(&el("div", "pop-sub", &text));
+        }
+        let actions = el("div", "pop-actions", "");
+        for (label, text) in [
+            ("Copy coordinates", format!("{} {} {}", p.x, p.y, p.z)),
+            ("Copy /tp", format!("/tp @s {} {} {}", p.x, p.y, p.z)),
+        ] {
+            let b = el("button", "", label);
+            let _ = b.set_attribute("type", "button");
+            let _ = b.set_attribute("data-copy", &text);
+            let _ = actions.append_child(&b);
+        }
+        let _ = info.append_child(&actions);
+        info.set_hidden(false);
+        self.place_popup();
+        if changed {
+            self.render_list();
+        }
+    }
+
+    // Keeps the popup over its pin as the map moves.
+    fn place_popup(&self) {
+        let Some(i) = self.selected else { return };
+        let info: HtmlElement = element("info");
+        let d = dpr();
+        let (_, _, hx, hy) = self.anchor(&self.places[i], true);
+        let lift = if self.places[i].kind == Kind::Waypoint { 9.0 } else { 10.0 };
+        let style = info.style();
+        let _ = style.set_property("left", &format!("{}px", hx / d));
+        let _ = style.set_property("top", &format!("{}px", hy / d - lift));
+    }
+
+    fn hit(&self, sx: f64, sy: f64) -> Option<usize> {
+        let reach = 14.0 * dpr();
+        let mut best: Option<(usize, f64)> = None;
+        for m in self.markers.iter() {
+            let d = ((m.sx - sx).powi(2) + (m.sy - sy).powi(2)).sqrt();
+            if d <= reach && best.map(|(_, bd)| d <= bd).unwrap_or(true) {
+                best = Some((m.place, d));
+            }
+        }
+        best.map(|(i, _)| i)
+    }
+
+    fn hover(&mut self, sx: f64, sy: f64) {
+        let hit = self.hit(sx, sy);
+        if hit != self.hovered {
+            self.hovered = hit;
+            self.dirty = true;
+            let _ = self.canvas.style().set_property("cursor", if hit.is_some() { "pointer" } else { "" });
+        }
+    }
+
+    fn show_cursor(&self, sx: f64, sy: f64) {
+        let (bx, bz) = self.to_block(sx, sy);
+        let (x, z) = (bx.floor() as i64, bz.floor() as i64);
+        element::<HtmlElement>("cursor").set_inner_text(&format!("X {}   Z {}", grouped(x), grouped(z)));
+        element::<HtmlElement>("cursor-sub").set_inner_text(&format!(
+            "Chunk {}, {}  ·  Region {}, {}",
+            x.div_euclid(16),
+            z.div_euclid(16),
+            x.div_euclid(512),
+            z.div_euclid(512)
+        ));
+    }
+
+    fn update_scale_bar(&self) {
+        let css_per_block = self.scale / dpr();
+        let target = 90.0 / css_per_block;
+        let p = 10f64.powf(target.log10().floor());
+        let nice = [5.0, 2.0, 1.0].iter().map(|m| m * p).find(|v| *v <= target).unwrap_or(p).max(1.0);
+        let bar: HtmlElement = element("scale-bar");
+        let _ = bar.style().set_property("width", &format!("{}px", (nice * css_per_block).round()));
+        let n = nice.round() as i64;
+        let text = if n == 1 { "1 block".to_string() } else { format!("{} blocks", grouped(n)) };
+        element::<HtmlElement>("scale-text").set_inner_text(&text);
+    }
+
+    fn update_titles(&self) {
+        let Some(layer) = self.layers.get(self.current) else { return };
+        element::<HtmlElement>("world").set_inner_text(&layer.world_name);
+        element::<HtmlElement>("dim-label").set_inner_text(&layer.label);
+        doc().set_title(&format!("{} · Realm map", layer.world_name));
+    }
+
+    fn set_layer(&mut self, i: usize) {
+        if i >= self.layers.len() || i == self.current {
+            return;
+        }
+        self.fading_from = Some((self.current, now()));
+        self.current = i;
+        element::<HtmlSelectElement>("layer").set_value(&i.to_string());
+        self.update_titles();
+        self.refresh_places();
+    }
+
     fn render(&mut self, me: &Rc<RefCell<App>>) {
-        // Keep the canvases at the element's size in device pixels.
-        let dpr = window().device_pixel_ratio();
-        // Measure the container, not the canvas, so the canvas's own size can't feed back into it.
+        // Keep the canvases at the element's size in device pixels. Measure the container, not
+        // the canvas, so the canvas's own size can't feed back into it.
+        let d = dpr();
         let (pw, ph) = match self.canvas.parent_element() {
             Some(p) => (p.client_width(), p.client_height()),
             None => (self.canvas.client_width(), self.canvas.client_height()),
         };
-        let cw = ((pw.max(1) as f64) * dpr).round().min(8192.0) as u32;
-        let ch = ((ph.max(1) as f64) * dpr).round().min(8192.0) as u32;
+        let cw = ((pw.max(1) as f64) * d).round().min(8192.0) as u32;
+        let ch = ((ph.max(1) as f64) * d).round().min(8192.0) as u32;
         if cw != self.canvas.width() || ch != self.canvas.height() {
             self.canvas.set_width(cw);
             self.canvas.set_height(ch);
             self.overlay.set_width(cw);
             self.overlay.set_height(ch);
             self.dirty = true;
+        }
+        if self.fit_pending && pw > 1 {
+            self.fit_pending = false;
+            if let Some((x, z, s)) = self.fit_view() {
+                self.cx = x;
+                self.cz = z;
+                self.scale = 2f64.powf(s);
+            }
+        }
+        if let Some(f) = &self.fly {
+            let t = ((now() - f.start) / FLY_MS).min(1.0);
+            let e = ease(t);
+            self.cx = f.from.0 + (f.to.0 - f.from.0) * e;
+            self.cz = f.from.1 + (f.to.1 - f.from.1) * e;
+            self.scale = 2f64.powf(f.from.2 + (f.to.2 - f.from.2) * e);
+            if t >= 1.0 {
+                self.fly = None;
+            }
+            self.dirty = true;
+        }
+        if let Some((goal, sx, sy)) = self.zoom_goal {
+            let cur = self.scale.log2();
+            let gap = goal - cur;
+            let next = if gap.abs() < 0.004 { goal } else { cur + gap * 0.3 };
+            self.zoom_at(sx, sy, 2f64.powf(next - cur));
+            if next == goal {
+                self.zoom_goal = None;
+            }
         }
         let fading = match self.fading_from {
             Some((_, start)) => now() - start < FADE_MS,
@@ -573,74 +1152,43 @@ impl App {
         self.frame += 1;
         let gl = self.gl.clone();
         gl.viewport(0, 0, cw as i32, ch as i32);
-        gl.clear_color(0.04, 0.04, 0.05, 1.0);
+        gl.clear_color(0.047, 0.055, 0.075, 1.0);
         gl.clear(GL::COLOR_BUFFER_BIT);
         if !self.layers.is_empty() {
-            let mut complete = true;
             match self.fading_from {
                 Some((from, start)) if fading => {
                     let t = ((now() - start) / FADE_MS).clamp(0.0, 1.0);
-                    complete &= self.draw_layer(me, from, 1.0);
-                    complete &= self.draw_layer(me, self.current, t);
+                    self.draw_layer(me, from, 1.0);
+                    self.draw_layer(me, self.current, ease(t));
                 }
                 _ => {
                     self.fading_from = None;
-                    complete &= self.draw_layer(me, self.current, 1.0);
+                    self.draw_layer(me, self.current, 1.0);
                 }
-            }
-            if !complete {
-                // Draw again once tiles arrive; their loads set `dirty`.
             }
         }
         self.draw_overlay();
+        self.place_popup();
+        self.update_scale_bar();
+        let loading = self.textures.values().any(|t| matches!(t.state, TexState::Loading));
+        if loading != self.loading_shown {
+            self.loading_shown = loading;
+            element::<Element>("progress").set_class_name(if loading { "on" } else { "" });
+        }
         self.evict();
         self.save_hash();
     }
 
     fn save_hash(&mut self) {
+        if self.fly.is_some() || self.zoom_goal.is_some() {
+            return;
+        }
         let hash = format!("#{:.0},{:.0},{:.2},{}", self.cx, self.cz, self.scale.log2(), self.current);
         if hash != self.last_hash {
             let _ = window().history().and_then(|h| h.replace_state_with_url(&JsValue::NULL, "", Some(&hash)));
             self.last_hash = hash;
         }
     }
-
-    fn click(&self, sx: f64, sy: f64) {
-        let info: HtmlElement = element("info");
-        let dpr = window().device_pixel_ratio();
-        let reach = 10.0 * dpr;
-        let mut best: Option<(&Marker, f64)> = None;
-        for m in self.markers.iter() {
-            let d = ((m.sx - sx).powi(2) + (m.sy - sy).powi(2)).sqrt();
-            if d <= reach && best.map(|(_, bd)| d < bd).unwrap_or(true) {
-                best = Some((m, d));
-            }
-        }
-        match best {
-            Some((m, _)) => {
-                info.set_inner_text("");
-                let document = window().document().unwrap();
-                for (i, line) in m.lines.iter().enumerate() {
-                    if let Ok(e) = document.create_element(if i == 0 { "strong" } else { "div" }) {
-                        e.set_text_content(Some(line));
-                        let _ = info.append_child(&e);
-                    }
-                }
-                let _ = info.style().set_property("left", &format!("{}px", m.sx / dpr + 12.0));
-                let _ = info.style().set_property("top", &format!("{}px", m.sy / dpr + 12.0));
-                info.set_hidden(false);
-            }
-            None => info.set_hidden(true),
-        }
-    }
-}
-
-fn label(ctx: &CanvasRenderingContext2d, text: &str, x: f64, y: f64, dpr: f64) {
-    ctx.set_line_width(3.0 * dpr);
-    ctx.set_stroke_style_str("rgba(0,0,0,0.85)");
-    let _ = ctx.stroke_text(text, x, y);
-    ctx.set_fill_style_str("#fff");
-    let _ = ctx.fill_text(text, x, y);
 }
 
 fn listen<E: wasm_bindgen::convert::FromWasmAbi + 'static>(target: &web_sys::EventTarget, kind: &str, passive: bool, f: impl FnMut(E) + 'static) {
@@ -649,6 +1197,16 @@ fn listen<E: wasm_bindgen::convert::FromWasmAbi + 'static>(target: &web_sys::Eve
     options.set_passive(passive);
     let _ = target.add_event_listener_with_callback_and_add_event_listener_options(kind, closure.as_ref().unchecked_ref(), &options);
     closure.forget();
+}
+
+fn on_click(id: &str, f: impl FnMut(web_sys::MouseEvent) + 'static) {
+    let target: web_sys::EventTarget = element::<Element>(id).into();
+    listen(&target, "click", true, f);
+}
+
+// The element under an event that carries `attribute`, if any.
+fn target_with(e: &web_sys::Event, attribute: &str) -> Option<Element> {
+    e.target()?.dyn_into::<Element>().ok()?.closest(&format!("[{}]", attribute)).ok().flatten()
 }
 
 fn start_loop(app: Rc<RefCell<App>>) {
@@ -690,13 +1248,10 @@ pub async fn start() -> Result<(), JsValue> {
     gl.blend_func(GL::SRC_ALPHA, GL::ONE_MINUS_SRC_ALPHA);
     gl.uniform1i(gl.get_uniform_location(&prog, "tile").as_ref(), 0);
 
-    let (layers, waypoints, spots) = futures_join().await;
+    let (layers, waypoints, spots) = fetch_all().await;
     let mut layers: Vec<Layer> = layers.into_iter().map(Layer::new).collect();
-    layers.sort_by(|a, b| a.label.cmp(&b.label));
+    layers.sort_by(|a, b| (&a.world_name, a.dim as u8, &a.label).cmp(&(&b.world_name, b.dim as u8, &b.label)));
 
-    // Restore the view from the address, as #x,z,log2(scale),layer.
-    let hash = window().location().hash().unwrap_or_default();
-    let parts: Vec<f64> = hash.trim_start_matches('#').split(',').filter_map(|p| p.parse().ok()).collect();
     let preferred = layers
         .iter()
         .position(|l| {
@@ -704,32 +1259,40 @@ pub async fn start() -> Result<(), JsValue> {
             p.contains("overworld") && p.ends_with("day")
         })
         .unwrap_or(0);
-    let current = match parts.get(3) {
-        Some(&i) if (i as usize) < layers.len() => i as usize,
+    let hash = parse_hash(&window().location().hash().unwrap_or_default());
+    let current = match hash.and_then(|h| h.3) {
+        Some(i) if i < layers.len() => i,
         _ => preferred,
     };
-    let (mut cx, mut cz, mut scale) = (0.0, 0.0, 0.25);
-    if parts.len() >= 3 {
-        cx = parts[0];
-        cz = parts[1];
-        scale = 2f64.powf(parts[2]).clamp(MIN_SCALE, MAX_SCALE);
-    } else if let Some(layer) = layers.get(current) {
-        let n = layer.levels[0].len().max(1) as f64;
-        cx = layer.levels[0].iter().map(|t| (t.0 as f64 + 0.5) * TILE).sum::<f64>() / n;
-        cz = layer.levels[0].iter().map(|t| (t.1 as f64 + 0.5) * TILE).sum::<f64>() / n;
-    }
 
+    // The layer menu, grouped by world when there's more than one.
     let select: HtmlSelectElement = element("layer");
-    for (i, layer) in layers.iter().enumerate() {
-        let option = HtmlOptionElement::new_with_text_and_value(
-            &format!("{} ({})", layer.label, layer.levels[0].len()),
-            &i.to_string(),
-        )?;
-        select.add_with_html_option_element(&option)?;
+    let mut worlds: Vec<String> = Vec::new();
+    for l in &layers {
+        if !worlds.contains(&l.world_name) {
+            worlds.push(l.world_name.clone());
+        }
+    }
+    for world in &worlds {
+        let parent: Element = if worlds.len() > 1 {
+            let group = doc().create_element("optgroup")?;
+            group.set_attribute("label", world)?;
+            select.append_child(&group)?;
+            group
+        } else {
+            select.clone().into()
+        };
+        for (i, layer) in layers.iter().enumerate().filter(|(_, l)| &l.world_name == world) {
+            let option = HtmlOptionElement::new_with_text_and_value(&layer.label, &i.to_string())?;
+            parent.append_child(&option)?;
+        }
     }
     select.set_value(&current.to_string());
     let empty: HtmlElement = element("empty");
     empty.set_hidden(!layers.is_empty());
+    if layers.is_empty() {
+        element::<HtmlElement>("dim-label").set_inner_text("No map data yet");
+    }
 
     let app = Rc::new(RefCell::new(App {
         canvas: canvas.clone(),
@@ -744,34 +1307,49 @@ pub async fn start() -> Result<(), JsValue> {
         spots,
         current,
         fading_from: None,
-        cx,
-        cz,
-        scale,
+        cx: hash.map(|h| h.0).unwrap_or(0.0),
+        cz: hash.map(|h| h.1).unwrap_or(0.0),
+        scale: hash.map(|h| 2f64.powf(h.2)).unwrap_or(0.25),
         textures: HashMap::new(),
         frame: 0,
         dirty: true,
-        drag: None,
+        pointers: Vec::new(),
+        moved: 0.0,
+        pinch: None,
+        fly: None,
+        zoom_goal: None,
+        fit_pending: hash.is_none(),
         show_waypoints: true,
         show_spots: true,
         show_grid: true,
+        places: Vec::new(),
         markers: Vec::new(),
+        hovered: None,
+        selected: None,
+        search: String::new(),
         last_hash: String::new(),
+        loading_shown: false,
     }));
+    {
+        let mut a = app.borrow_mut();
+        a.update_titles();
+        a.refresh_places();
+    }
 
     let target: &web_sys::EventTarget = canvas.as_ref();
     {
         let app = app.clone();
         listen(target, "wheel", false, move |e: WheelEvent| {
             e.prevent_default();
-            let dpr = window().device_pixel_ratio();
+            let d = dpr();
             let delta = match e.delta_mode() {
                 1 => e.delta_y() * 16.0,
                 2 => e.delta_y() * 400.0,
                 _ => e.delta_y(),
             };
-            app.borrow_mut().zoom_at(e.offset_x() as f64 * dpr, e.offset_y() as f64 * dpr, (-delta * 0.0015).exp());
-            let info: HtmlElement = element("info");
-            info.set_hidden(true);
+            // Trackpad pinches arrive as wheel events with ctrl held, in small steps.
+            let rate = if e.ctrl_key() { 0.012 } else { 0.0022 };
+            app.borrow_mut().zoom_by(-delta * rate, e.offset_x() as f64 * d, e.offset_y() as f64 * d);
         });
     }
     {
@@ -779,64 +1357,188 @@ pub async fn start() -> Result<(), JsValue> {
         let canvas = canvas.clone();
         listen(target, "pointerdown", true, move |e: PointerEvent| {
             let _ = canvas.set_pointer_capture(e.pointer_id());
-            let dpr = window().device_pixel_ratio();
-            app.borrow_mut().drag = Some((e.offset_x() as f64 * dpr, e.offset_y() as f64 * dpr, 0.0));
+            let d = dpr();
+            let mut a = app.borrow_mut();
+            let id = e.pointer_id();
+            a.pointers.retain(|p| p.0 != id);
+            a.pointers.push((id, e.offset_x() as f64 * d, e.offset_y() as f64 * d));
+            a.pinch = None;
+            a.fly = None;
+            a.zoom_goal = None;
+            // A second finger makes this a pinch, never a click.
+            a.moved = if a.pointers.len() == 1 { 0.0 } else { f64::INFINITY };
         });
     }
     {
         let app = app.clone();
         listen(target, "pointermove", true, move |e: PointerEvent| {
-            let dpr = window().device_pixel_ratio();
-            let (sx, sy) = (e.offset_x() as f64 * dpr, e.offset_y() as f64 * dpr);
+            let d = dpr();
+            let (sx, sy) = (e.offset_x() as f64 * d, e.offset_y() as f64 * d);
             let mut a = app.borrow_mut();
-            if let Some((px, py, moved)) = a.drag {
-                let scale = a.scale;
-                a.cx -= (sx - px) / scale;
-                a.cz -= (sy - py) / scale;
-                let moved = moved + (sx - px).abs() + (sy - py).abs();
-                a.drag = Some((sx, sy, moved));
-                a.dirty = true;
-                if moved >= 6.0 * dpr {
-                    // A popup would no longer point at its pin.
-                    let info: HtmlElement = element("info");
-                    info.set_hidden(true);
+            let id = e.pointer_id();
+            if let Some(k) = a.pointers.iter().position(|p| p.0 == id) {
+                let (_, px, py) = a.pointers[k];
+                a.pointers[k] = (id, sx, sy);
+                if a.pointers.len() == 1 {
+                    let scale = a.scale;
+                    a.cx -= (sx - px) / scale;
+                    a.cz -= (sy - py) / scale;
+                    a.moved += (sx - px).abs() + (sy - py).abs();
+                    a.dirty = true;
+                } else {
+                    let (_, x0, y0) = a.pointers[0];
+                    let (_, x1, y1) = a.pointers[1];
+                    let (mx, my) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
+                    let spread = ((x1 - x0).powi(2) + (y1 - y0).powi(2)).sqrt().max(1.0);
+                    if let Some((lx, ly, ls)) = a.pinch {
+                        let scale = a.scale;
+                        a.cx -= (mx - lx) / scale;
+                        a.cz -= (my - ly) / scale;
+                        a.zoom_at(mx, my, spread / ls);
+                    }
+                    a.pinch = Some((mx, my, spread));
                 }
+            } else {
+                a.hover(sx, sy);
             }
-            let (bx, bz) = a.to_block(sx, sy);
-            let cursor: HtmlElement = element("cursor");
-            cursor.set_inner_text(&format!("X {}  Z {}", bx.floor(), bz.floor()));
+            a.show_cursor(sx, sy);
+        });
+    }
+    for kind in ["pointerup", "pointercancel"] {
+        let app = app.clone();
+        listen(target, kind, true, move |e: PointerEvent| {
+            let d = dpr();
+            let mut a = app.borrow_mut();
+            let id = e.pointer_id();
+            let was = a.pointers.len();
+            a.pointers.retain(|p| p.0 != id);
+            a.pinch = None;
+            if was == 1 && a.pointers.is_empty() && a.moved < CLICK_SLOP * d && e.type_() == "pointerup" {
+                let (sx, sy) = (e.offset_x() as f64 * d, e.offset_y() as f64 * d);
+                let hit = a.hit(sx, sy);
+                a.select(hit);
+            }
+            if !a.pointers.is_empty() {
+                a.moved = f64::INFINITY;
+            }
         });
     }
     {
         let app = app.clone();
-        listen(target, "pointerup", true, move |e: PointerEvent| {
-            let dpr = window().device_pixel_ratio();
+        listen(target, "pointerleave", true, move |_: PointerEvent| {
             let mut a = app.borrow_mut();
-            if let Some((_, _, moved)) = a.drag.take() {
-                if moved < 6.0 * dpr {
-                    a.click(e.offset_x() as f64 * dpr, e.offset_y() as f64 * dpr);
-                }
+            if a.pointers.is_empty() && a.hovered.is_some() {
+                a.hovered = None;
+                a.dirty = true;
             }
         });
     }
     {
         let app = app.clone();
         listen(target, "dblclick", true, move |e: web_sys::MouseEvent| {
-            let dpr = window().device_pixel_ratio();
-            app.borrow_mut().zoom_at(e.offset_x() as f64 * dpr, e.offset_y() as f64 * dpr, 2.0);
+            let d = dpr();
+            app.borrow_mut().zoom_by(1.0, e.offset_x() as f64 * d, e.offset_y() as f64 * d);
         });
     }
     {
         let app = app.clone();
-        let doc: web_sys::EventTarget = window().document().unwrap().into();
-        listen(&doc, "keydown", true, move |e: KeyboardEvent| {
+        let target: web_sys::EventTarget = doc().into();
+        listen(&target, "keydown", true, move |e: KeyboardEvent| {
+            let typing = doc()
+                .active_element()
+                .map(|el| matches!(el.tag_name().as_str(), "INPUT" | "SELECT" | "TEXTAREA"))
+                .unwrap_or(false);
+            if typing || e.ctrl_key() || e.meta_key() || e.alt_key() {
+                return;
+            }
             let mut a = app.borrow_mut();
             let (w, h) = a.size();
+            let step = 120.0 * dpr() / a.scale;
             match e.key().as_str() {
-                "+" | "=" => a.zoom_at(w / 2.0, h / 2.0, 1.5),
-                "-" | "_" => a.zoom_at(w / 2.0, h / 2.0, 1.0 / 1.5),
-                _ => {}
+                "+" | "=" => a.zoom_by(0.5, w / 2.0, h / 2.0),
+                "-" | "_" => a.zoom_by(-0.5, w / 2.0, h / 2.0),
+                "ArrowLeft" => a.cx -= step,
+                "ArrowRight" => a.cx += step,
+                "ArrowUp" => a.cz -= step,
+                "ArrowDown" => a.cz += step,
+                "0" => {
+                    if let Some((x, z, s)) = a.fit_view() {
+                        a.fly_to(x, z, s);
+                    }
+                }
+                "Escape" => a.select(None),
+                _ => return,
             }
+            a.dirty = true;
+        });
+    }
+    {
+        let app = app.clone();
+        on_click("zoom-in", move |_| {
+            let mut a = app.borrow_mut();
+            let (w, h) = a.size();
+            a.zoom_by(1.0, w / 2.0, h / 2.0);
+        });
+    }
+    {
+        let app = app.clone();
+        on_click("zoom-out", move |_| {
+            let mut a = app.borrow_mut();
+            let (w, h) = a.size();
+            a.zoom_by(-1.0, w / 2.0, h / 2.0);
+        });
+    }
+    {
+        let app = app.clone();
+        on_click("fit", move |_| {
+            let mut a = app.borrow_mut();
+            if let Some((x, z, s)) = a.fit_view() {
+                a.fly_to(x, z, s);
+            }
+        });
+    }
+    {
+        // A place in the list: fly there and open its popup.
+        let app = app.clone();
+        on_click("place-list", move |e| {
+            let Some(button) = target_with(&e, "data-i") else { return };
+            let Some(i) = button.get_attribute("data-i").and_then(|v| v.parse::<usize>().ok()) else { return };
+            let mut a = app.borrow_mut();
+            let Some(p) = a.places.get(i).cloned() else { return };
+            let goal = a.scale.log2().max(0.0);
+            let (x, z) = a.centre_for(p.x as f64 + 0.5, p.z as f64 + 0.5, goal);
+            a.fly_to(x, z, goal);
+            a.select(Some(i));
+        });
+    }
+    {
+        let app = app.clone();
+        on_click("info", move |e| {
+            if target_with(&e, "data-close").is_some() {
+                app.borrow_mut().select(None);
+                return;
+            }
+            let Some(button) = target_with(&e, "data-copy") else { return };
+            copy_to_clipboard(&button.get_attribute("data-copy").unwrap_or_default());
+            let label = button.text_content().unwrap_or_default();
+            button.set_text_content(Some("Copied"));
+            button.set_class_name("done");
+            let restore = Closure::once_into_js(move || {
+                button.set_text_content(Some(&label));
+                button.set_class_name("");
+            });
+            let _ = window().set_timeout_with_callback_and_timeout_and_arguments_0(restore.unchecked_ref(), 1200);
+        });
+    }
+    {
+        let app = app.clone();
+        let input: HtmlInputElement = element("search");
+        let i2 = input.clone();
+        let target: &web_sys::EventTarget = input.as_ref();
+        listen(target, "input", true, move |_: web_sys::Event| {
+            let mut a = app.borrow_mut();
+            a.search = i2.value();
+            a.render_list();
         });
     }
     {
@@ -844,13 +1546,27 @@ pub async fn start() -> Result<(), JsValue> {
         let s = select.clone();
         let target: &web_sys::EventTarget = select.as_ref();
         listen(target, "change", true, move |_: web_sys::Event| {
-            let mut a = app.borrow_mut();
             if let Ok(i) = s.value().parse::<usize>() {
-                if i < a.layers.len() && i != a.current {
-                    a.fading_from = Some((a.current, now()));
-                    a.current = i;
-                    a.dirty = true;
+                app.borrow_mut().set_layer(i);
+            }
+            let _ = s.blur();
+        });
+    }
+    {
+        // Someone edited or pasted a #x,z,zoom,layer address into this page.
+        let app = app.clone();
+        let target: web_sys::EventTarget = window().into();
+        listen(&target, "hashchange", true, move |_: web_sys::Event| {
+            let hash = window().location().hash().unwrap_or_default();
+            let mut a = app.borrow_mut();
+            if hash == a.last_hash {
+                return;
+            }
+            if let Some((x, z, s, layer)) = parse_hash(&hash) {
+                if let Some(l) = layer {
+                    a.set_layer(l);
                 }
+                a.fly_to(x, z, s);
             }
         });
     }
@@ -867,6 +1583,9 @@ pub async fn start() -> Result<(), JsValue> {
                 1 => a.show_spots = on,
                 _ => a.show_grid = on,
             }
+            if which < 2 {
+                a.refresh_places();
+            }
             a.dirty = true;
         });
     }
@@ -875,7 +1594,7 @@ pub async fn start() -> Result<(), JsValue> {
     Ok(())
 }
 
-async fn futures_join() -> (Vec<LayerJson>, Vec<Waypoint>, Vec<Spot>) {
+async fn fetch_all() -> (Vec<LayerJson>, Vec<Waypoint>, Vec<Spot>) {
     let layers = fetch_text("/api/layers").await.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
     let waypoints = fetch_text("/api/waypoints").await.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
     let spots = fetch_text("/api/coords").await.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();

@@ -2,31 +2,89 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
 <title>Realm map</title>
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
-<header>
-  <strong>Realm map</strong>
-  <label>Map <select id="layer"></select></label>
-  <label><input type="checkbox" id="show-waypoints" checked> Waypoints</label>
-  <label><input type="checkbox" id="show-shots" checked> Screenshot spots</label>
-  <label><input type="checkbox" id="show-grid" checked> Grid</label>
-  <span id="cursor"></span>
-</header>
-<main>
-  <canvas id="map"></canvas>
+<main id="stage">
+  <canvas id="map" aria-label="Map"></canvas>
   <canvas id="overlay"></canvas>
+  <div id="progress" aria-hidden="true"></div>
+
+  <div id="left">
+    <section class="panel" id="title">
+      <div class="brand">
+        <span class="logo" aria-hidden="true"></span>
+        <div class="brand-text">
+          <h1 id="world">Realm map</h1>
+          <div id="dim-label" class="muted">Loading…</div>
+        </div>
+      </div>
+      <label class="select">
+        <span class="visually-hidden">Map layer</span>
+        <select id="layer"></select>
+      </label>
+    </section>
+
+    <section class="panel" id="places">
+      <button type="button" id="places-toggle" class="places-head" aria-expanded="true">
+        <span>Places</span>
+        <span id="places-count" class="count">0</span>
+        <span class="chev" aria-hidden="true"></span>
+      </button>
+      <div class="places-body">
+        <input id="search" type="search" placeholder="Search places" autocomplete="off" spellcheck="false">
+        <ul id="place-list"></ul>
+      </div>
+    </section>
+  </div>
+
+  <section class="panel" id="toggles" aria-label="Show on map">
+    <label class="chip"><input type="checkbox" id="show-waypoints" checked><span class="chip-dot wp"></span>Waypoints</label>
+    <label class="chip"><input type="checkbox" id="show-shots" checked><span class="chip-dot shot"></span>Screenshots</label>
+    <label class="chip"><input type="checkbox" id="show-grid" checked><span class="chip-dot grid"></span>Grid</label>
+  </section>
+
+  <section class="panel" id="readout">
+    <div id="cursor">X —  Z —</div>
+    <div id="cursor-sub" class="muted">Move over the map</div>
+    <div id="scale"><span id="scale-bar"></span><span id="scale-text"></span></div>
+  </section>
+
+  <section class="panel" id="zoom" aria-label="Zoom">
+    <button type="button" id="zoom-in" title="Zoom in (+)">+</button>
+    <button type="button" id="zoom-out" title="Zoom out (−)">−</button>
+    <button type="button" id="fit" title="Show everything (0)"><span class="fit-icon" aria-hidden="true"></span></button>
+  </section>
+
   <div id="info" hidden></div>
-  <p id="empty" hidden>No JourneyMap tiles yet. Play a while with JourneyMap installed, then reload.</p>
+
+  <div id="empty" class="panel" hidden>
+    <strong>No map yet</strong>
+    <p>Play a while with JourneyMap installed, then reload this page.</p>
+  </div>
 </main>
 <script type="module">
+  // Collapsing the places list is pure presentation, so it lives here; the map itself is Rust.
+  const places = document.getElementById('places');
+  const toggle = document.getElementById('places-toggle');
+  if (matchMedia('(max-width: 640px)').matches) {
+    places.classList.add('collapsed');
+    toggle.setAttribute('aria-expanded', 'false');
+  }
+  toggle.addEventListener('click', () => {
+    const collapsed = places.classList.toggle('collapsed');
+    toggle.setAttribute('aria-expanded', String(!collapsed));
+  });
+
   import init from '/pkg/viewer.js';
   init().catch((e) => {
-    const p = document.getElementById('empty');
-    p.textContent = 'The map viewer could not start: ' + e;
-    p.hidden = false;
+    const box = document.getElementById('empty');
+    box.querySelector('strong').textContent = 'The map viewer could not start';
+    box.querySelector('p').textContent = String(e);
+    box.hidden = false;
   });
 </script>
 </body>
