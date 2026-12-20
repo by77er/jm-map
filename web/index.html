@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Realm map</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header>
+  <strong>Realm map</strong>
+  <label>Map <select id="layer"></select></label>
+  <label><input type="checkbox" id="show-waypoints" checked> Waypoints</label>
+  <label><input type="checkbox" id="show-shots" checked> Screenshot spots</label>
+  <label><input type="checkbox" id="show-grid" checked> Grid</label>
+  <span id="cursor"></span>
+</header>
+<main>
+  <canvas id="map"></canvas>
+  <canvas id="overlay"></canvas>
+  <div id="info" hidden></div>
+  <p id="empty" hidden>No JourneyMap tiles yet. Play a while with JourneyMap installed, then reload.</p>
+</main>
+<script type="module">
+  import init from '/pkg/viewer.js';
+  init().catch((e) => {
+    const p = document.getElementById('empty');
+    p.textContent = 'The map viewer could not start: ' + e;
+    p.hidden = false;
+  });
+</script>
+</body>
+</html>

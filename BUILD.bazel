@@ -1,0 +1,56 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
+
+# The page and the viewer as a Rattle module of byte arrays, so the server is one self-contained
+# binary. Rattle has no include_bytes!, so tools/embed.sh writes the arrays out.
+genrule(
+    name = "assets",
+    srcs = [
+        "//viewer",
+        "//web:index.html",
+        "//web:style.css",
+    ],
+    outs = ["src/assets.rs"],
+    cmd = """
+        for f in $(locations //viewer); do
+            case $$f in
+                *.js) js=$$f ;;
+                *.wasm) wasm=$$f ;;
+            esac
+        done
+        $(location //tools:embed.sh) $@ \
+            /=$(location //web:index.html) \
+            /style.css=$(location //web:style.css) \
+            /pkg/viewer.js=$$js \
+            /pkg/viewer_bg.wasm=$$wasm
+    """,
+    tools = ["//tools:embed.sh"],
+)
+
+# The server, in Rattle's Rust dialect (.rs files), so it carries no contracts of its own.
+# `bazel run //:jm-map` starts it; settings such as JM_DATA and PORT come from the environment.
+rattle_binary(
+    name = "jm-map",
+    srcs = glob(["src/**"]) + [":assets"],
+    deps = [
+        "@rattle//examples/zlib/variants/faster:codec",
+        "@rattle//library/std",
+    ],
+)
+
+# The Python stand-in, serving the same page and viewer from runfiles. Needs python3 on PATH.
+sh_binary(
+    name = "mock",
+    srcs = ["run.sh"],
+    args = [
+        "dev/mock_server.py",
+        "$(rootpath //web:index.html)",
+        "$(rootpaths //viewer)",
+    ],
+    data = [
+        "dev/mock_server.py",
+        "//viewer",
+        "//web:files",
+        "//web:index.html",
+    ],
+)

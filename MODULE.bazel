@@ -1,0 +1,59 @@
+"""jm-map: a web map of JourneyMap's tiles and waypoints.
+
+One workspace builds all of it:
+  //:jm-map         the server, a Rattle program (rattle_binary)
+  //viewer:viewer   the viewer, Rust compiled to WebAssembly, then wasm-bindgen for the browser
+  //:map            runs the server over the files above (bazel run //:map)
+  //:mock           runs the Python stand-in server over the same web files
+"""
+
+module(name = "jm_map")
+
+# Rattle, from the local checkout, which has its compiler built at build/rattle.
+bazel_dep(name = "rattle")
+local_path_override(
+    module_name = "rattle",
+    path = "/home/bit/Code/ext/rattle/rattle",
+)
+
+# Keep these in step with Rattle's MODULE.bazel.
+bazel_dep(name = "rules_rust", version = "0.74.0")
+bazel_dep(name = "rules_shell", version = "0.8.0")
+bazel_dep(name = "platforms", version = "1.1.0")
+
+# Its wasm-bindgen CLI is 0.2.121, so viewer/Cargo.toml pins the crate to the same version.
+bazel_dep(name = "rules_rust_wasm_bindgen", version = "0.74.0")
+
+# rules_rust reads only the root module's toolchain, so this one has to serve Rattle's own Rust
+# (its AnTT prover) as Rattle sets it up, and also compile the viewer for wasm32.
+rust = use_extension("@rules_rust//rust:extensions.bzl", "rust")
+rust.toolchain(
+    edition = "2024",
+    extra_exec_rustc_flags = ["-Clink-arg=-fuse-ld=bfd"],
+    # Rattle's flags, for Linux only: a wasm32 link can't take a bfd linker argument.
+    extra_rustc_flags_triples = {
+        "x86_64-unknown-linux-gnu": [
+            "-Copt-level=3",
+            "-Clink-arg=-fuse-ld=bfd",
+            "-Clink-arg=-Wl,--build-id=sha1",
+        ],
+    },
+    extra_target_triples = ["wasm32-unknown-unknown"],
+    versions = ["nightly/2026-08-15"],
+)
+use_repo(rust, "rust_toolchains")
+
+register_toolchains("@rust_toolchains//:all")
+
+# The viewer's crates, from its Cargo.lock.
+crate = use_extension("@rules_rust//crate_universe:extensions.bzl", "crate")
+crate.from_cargo(
+    name = "crates",
+    cargo_lockfile = "//viewer:Cargo.lock",
+    manifests = ["//viewer:Cargo.toml"],
+    supported_platform_triples = [
+        "wasm32-unknown-unknown",
+        "x86_64-unknown-linux-gnu",
+    ],
+)
+use_repo(crate, "crates")

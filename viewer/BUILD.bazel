@@ -1,0 +1,33 @@
+load("@crates//:defs.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_shared_library")
+load("@rules_rust_wasm_bindgen//:defs.bzl", "rust_wasm_bindgen")
+
+exports_files([
+    "Cargo.lock",
+    "Cargo.toml",
+])
+
+rust_shared_library(
+    name = "viewer_lib",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "viewer",
+    edition = "2021",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    # Small and fast whatever --compilation_mode is, like Cargo.toml's release profile.
+    rustc_flags = [
+        "-Copt-level=s",
+        "-Ccodegen-units=1",
+        "-Cdebuginfo=0",
+        "-Cstrip=debuginfo",
+    ],
+    deps = all_crate_deps(normal = True),
+)
+
+# viewer.js and viewer_bg.wasm, for <script type="module">. rust_wasm_bindgen builds viewer_lib
+# for wasm32 itself.
+rust_wasm_bindgen(
+    name = "viewer",
+    target = "web",
+    visibility = ["//visibility:public"],
+    wasm_file = ":viewer_lib",
+)

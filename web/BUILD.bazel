@@ -1,0 +1,13 @@
+exports_files([
+    "index.html",
+    "style.css",
+])
+
+filegroup(
+    name = "files",
+    srcs = [
+        "index.html",
+        "style.css",
+    ],
+    visibility = ["//visibility:public"],
+)
