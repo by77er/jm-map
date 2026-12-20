@@ -22,10 +22,24 @@
           <div id="dim-label" class="muted">Loading…</div>
         </div>
       </div>
-      <label class="select">
-        <span class="visually-hidden">Map layer</span>
-        <select id="layer"></select>
-      </label>
+      <div id="views">
+        <label class="select" id="world-pick" hidden>
+          <span class="visually-hidden">World</span>
+          <select id="world-select"></select>
+        </label>
+        <div class="seg" id="dims" role="group" aria-label="Dimension" hidden></div>
+        <div class="seg" id="styles" role="group" aria-label="Map type" hidden></div>
+        <label class="switch" id="night-row" title="Night (N)" hidden>
+          <input type="checkbox" id="night" role="switch">
+          <span class="track" aria-hidden="true"></span>
+          <span>Night</span>
+        </label>
+        <div id="depth-row" hidden>
+          <div class="depth-head"><span>Depth</span><span id="depth-text" class="muted"></span></div>
+          <input type="range" id="depth" min="0" max="0" step="1" value="0" aria-label="Cave depth" title="Depth ([ and ])">
+          <div class="depth-ends muted" aria-hidden="true"><span>Deeper</span><span>Higher</span></div>
+        </div>
+      </div>
     </section>
 
     <section class="panel" id="places">

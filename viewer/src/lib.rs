@@ -81,6 +81,58 @@ fn dimension_of(text: &str) -> Dim {
     }
 }
 
+impl Dim {
+    fn name(self) -> &'static str {
+        match self {
+            Dim::Overworld => "Overworld",
+            Dim::Nether => "Nether",
+            Dim::End => "The End",
+        }
+    }
+}
+
+// What a layer shows, from its folder's name. JourneyMap saves the surface by day and by night,
+// a topographic map, a biome map, and caves as one map per 16-block slice of height.
+#[derive(Clone, Copy, PartialEq)]
+enum View {
+    Day,
+    Night,
+    Topo,
+    Biome,
+    Slice(i64),
+    Other,
+}
+
+impl View {
+    fn of(folder: &str) -> View {
+        match folder.to_lowercase().as_str() {
+            "day" | "surface" => View::Day,
+            "night" => View::Night,
+            "topo" => View::Topo,
+            "biome" => View::Biome,
+            other => match other.parse::<i64>() {
+                Ok(n) => View::Slice(n),
+                Err(_) => View::Other,
+            },
+        }
+    }
+
+    // The map type that the type buttons offer: day and night are one, and so are all the slices.
+    fn style(self) -> &'static str {
+        match self {
+            View::Day | View::Night => "Surface",
+            View::Topo => "Topo",
+            View::Biome => "Biomes",
+            View::Slice(_) => "Caves",
+            View::Other => "Other",
+        }
+    }
+}
+
+fn slice_text(n: i64) -> String {
+    format!("Y {} to {}", n * 16, n * 16 + 15)
+}
+
 // A folder name from JourneyMap's data, for people.
 fn pretty(segment: &str) -> String {
     let s = segment.to_lowercase();
@@ -126,6 +178,7 @@ struct Layer {
     world: String,
     world_name: String,
     dim: Dim,
+    view: View,
     // levels[L] holds the tiles that exist at level L.
     levels: Vec<HashSet<(i64, i64)>>,
     // The URL folders after /tiles/ or /thumbs/<L>/, percent-encoded.
@@ -155,12 +208,14 @@ impl Layer {
             rest.iter().map(|p| pretty(p)).collect::<Vec<_>>().join(" · ")
         };
         let dim = dimension_of(&rest.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("/"));
+        let view = json.path.last().map(|f| View::of(f)).unwrap_or(View::Other);
         Layer {
             label,
             world: json.path.iter().take(2).cloned().collect::<Vec<_>>().join("/"),
             // JourneyMap writes a world's spaces as `~`.
             world_name: json.path.get(1).map(|w| w.replace('~', " ")).unwrap_or_else(|| "World".into()),
             dim,
+            view,
             levels,
             url_path,
             path: json.path,
@@ -262,6 +317,8 @@ struct App {
     search: String,
     last_hash: String,
     loading_shown: bool,
+    // The cave slice last looked at, so leaving the caves and coming back keeps the depth.
+    last_slice: Option<i64>,
 }
 
 fn window() -> web_sys::Window {
@@ -281,6 +338,20 @@ fn element<T: JsCast>(id: &str) -> T {
 }
 
 // A new element with a class and text. Text goes in as text, never as HTML.
+// Fills a row of buttons, one of them pressed. The row hides itself when there's nothing to choose.
+fn segmented(id: &str, items: Vec<(String, bool)>) {
+    let row: HtmlElement = element(id);
+    row.set_inner_html("");
+    for (text, on) in &items {
+        let b = el("button", "", text);
+        let _ = b.set_attribute("type", "button");
+        let _ = b.set_attribute("data-value", text);
+        let _ = b.set_attribute("aria-pressed", if *on { "true" } else { "false" });
+        let _ = row.append_child(&b);
+    }
+    row.set_hidden(items.len() < 2);
+}
+
 fn el(tag: &str, class: &str, text: &str) -> Element {
     let e = doc().create_element(tag).expect("create_element");
     if !class.is_empty() {
@@ -1088,13 +1159,131 @@ impl App {
         doc().set_title(&format!("{} · Realm map", layer.world_name));
     }
 
+    // Picks the layer that best fits what was asked for, keeping the rest of the view: the same
+    // world and dimension, the same map type, day or night, and the nearest cave slice.
+    fn choose(&mut self, world: Option<String>, dim: Option<Dim>, style: Option<&str>, night: Option<bool>, slice: Option<i64>) {
+        let Some(here) = self.layers.get(self.current) else { return };
+        let world = world.unwrap_or_else(|| here.world.clone());
+        let dim = dim.unwrap_or(here.dim);
+        let style = style.unwrap_or(here.view.style()).to_string();
+        let night = night.unwrap_or(here.view == View::Night);
+        let slice = slice.or(self.last_slice).unwrap_or(3);
+        let score = |l: &Layer| -> i64 {
+            let mut s = 0;
+            if l.world == world {
+                s += 1_000_000;
+            }
+            if l.dim == dim {
+                s += 100_000;
+            }
+            if l.view.style() == style {
+                s += 10_000;
+            } else if l.view == View::Day {
+                // Failing the type asked for, the surface by day.
+                s += 5_000;
+            }
+            match l.view {
+                View::Day if !night => s += 100,
+                View::Night if night => s += 100,
+                View::Slice(n) => s -= (n - slice).abs().min(99),
+                _ => {}
+            }
+            s
+        };
+        if let Some(best) = (0..self.layers.len()).max_by_key(|&i| (score(&self.layers[i]), std::cmp::Reverse(i))) {
+            self.set_layer(best);
+        }
+    }
+
+    // Shows the controls for what the current world and dimension have: dimension buttons, map
+    // type buttons, a night switch for the surface and a depth slider for the caves.
+    fn update_controls(&self) {
+        let Some(here) = self.layers.get(self.current) else { return };
+        let same_world: Vec<&Layer> = self.layers.iter().filter(|l| l.world == here.world).collect();
+        let here_too: Vec<&Layer> = same_world.iter().copied().filter(|l| l.dim == here.dim).collect();
+
+        let mut dims: Vec<Dim> = Vec::new();
+        for l in &same_world {
+            if !dims.contains(&l.dim) {
+                dims.push(l.dim);
+            }
+        }
+        dims.sort_by_key(|d| *d as u8);
+        segmented("dims", dims.iter().map(|d| (d.name().to_string(), *d == here.dim)).collect());
+
+        let mut styles: Vec<&str> = Vec::new();
+        for l in &here_too {
+            if !styles.contains(&l.view.style()) {
+                styles.push(l.view.style());
+            }
+        }
+        let order = ["Surface", "Topo", "Biomes", "Caves", "Other"];
+        styles.sort_by_key(|s| order.iter().position(|o| o == s));
+        segmented("styles", styles.iter().map(|s| (s.to_string(), *s == here.view.style())).collect());
+
+        let has = |v: View| here_too.iter().any(|l| l.view == v);
+        let surface = matches!(here.view, View::Day | View::Night);
+        element::<HtmlElement>("night-row").set_hidden(!(surface && has(View::Day) && has(View::Night)));
+        element::<HtmlInputElement>("night").set_checked(here.view == View::Night);
+
+        let mut slices: Vec<i64> = here_too
+            .iter()
+            .filter_map(|l| match l.view {
+                View::Slice(n) => Some(n),
+                _ => None,
+            })
+            .collect();
+        slices.sort();
+        let depth: HtmlInputElement = element("depth");
+        if let View::Slice(n) = here.view {
+            element::<HtmlElement>("depth-row").set_hidden(slices.len() < 2);
+            depth.set_max(&(slices.len().saturating_sub(1)).to_string());
+            depth.set_value(&slices.iter().position(|&s| s == n).unwrap_or(0).to_string());
+            let _ = depth.set_attribute("aria-valuetext", &slice_text(n));
+            element::<HtmlElement>("depth-text").set_inner_text(&slice_text(n));
+        } else {
+            element::<HtmlElement>("depth-row").set_hidden(true);
+        }
+
+        let worlds: HtmlSelectElement = element("world-select");
+        worlds.set_value(&here.world);
+    }
+
+    // The cave slices of the current world and dimension, from the deepest up.
+    fn slices(&self) -> Vec<i64> {
+        let Some(here) = self.layers.get(self.current) else { return Vec::new() };
+        let mut out: Vec<i64> = self
+            .layers
+            .iter()
+            .filter(|l| l.world == here.world && l.dim == here.dim)
+            .filter_map(|l| match l.view {
+                View::Slice(n) => Some(n),
+                _ => None,
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    // One slice up (+1) or down (-1), in the caves.
+    fn step_depth(&mut self, by: i64) {
+        let Some(View::Slice(n)) = self.layers.get(self.current).map(|l| l.view) else { return };
+        let slices = self.slices();
+        let Some(at) = slices.iter().position(|&s| s == n) else { return };
+        let next = (at as i64 + by).clamp(0, slices.len() as i64 - 1) as usize;
+        self.choose(None, None, Some("Caves"), None, Some(slices[next]));
+    }
+
     fn set_layer(&mut self, i: usize) {
         if i >= self.layers.len() || i == self.current {
             return;
         }
         self.fading_from = Some((self.current, now()));
         self.current = i;
-        element::<HtmlSelectElement>("layer").set_value(&i.to_string());
+        if let View::Slice(n) = self.layers[i].view {
+            self.last_slice = Some(n);
+        }
+        self.update_controls();
         self.update_titles();
         self.refresh_places();
     }
@@ -1268,29 +1457,19 @@ pub async fn start() -> Result<(), JsValue> {
         _ => preferred,
     };
 
-    // The layer menu, grouped by world when there's more than one.
-    let select: HtmlSelectElement = element("layer");
-    let mut worlds: Vec<String> = Vec::new();
+    // The world menu, shown only when JourneyMap has more than one world.
+    let select: HtmlSelectElement = element("world-select");
+    let mut worlds: Vec<(String, String)> = Vec::new();
     for l in &layers {
-        if !worlds.contains(&l.world_name) {
-            worlds.push(l.world_name.clone());
+        if !worlds.iter().any(|(w, _)| w == &l.world) {
+            worlds.push((l.world.clone(), l.world_name.clone()));
         }
     }
-    for world in &worlds {
-        let parent: Element = if worlds.len() > 1 {
-            let group = doc().create_element("optgroup")?;
-            group.set_attribute("label", world)?;
-            select.append_child(&group)?;
-            group
-        } else {
-            select.clone().into()
-        };
-        for (i, layer) in layers.iter().enumerate().filter(|(_, l)| &l.world_name == world) {
-            let option = HtmlOptionElement::new_with_text_and_value(&layer.label, &i.to_string())?;
-            parent.append_child(&option)?;
-        }
+    for (world, name) in &worlds {
+        let option = HtmlOptionElement::new_with_text_and_value(name, world)?;
+        select.append_child(&option)?;
     }
-    select.set_value(&current.to_string());
+    element::<HtmlElement>("world-pick").set_hidden(worlds.len() < 2);
     let empty: HtmlElement = element("empty");
     empty.set_hidden(!layers.is_empty());
     if layers.is_empty() {
@@ -1331,10 +1510,15 @@ pub async fn start() -> Result<(), JsValue> {
         selected: None,
         search: String::new(),
         last_hash: String::new(),
+        last_slice: None,
         loading_shown: false,
     }));
     {
         let mut a = app.borrow_mut();
+        if let Some(View::Slice(n)) = a.layers.get(a.current).map(|l| l.view) {
+            a.last_slice = Some(n);
+        }
+        a.update_controls();
         a.update_titles();
         a.refresh_places();
     }
@@ -1470,6 +1654,12 @@ pub async fn start() -> Result<(), JsValue> {
                     }
                 }
                 "Escape" => a.select(None),
+                "n" | "N" => {
+                    let night = a.layers.get(a.current).map(|l| l.view == View::Night).unwrap_or(false);
+                    a.choose(None, None, Some("Surface"), Some(!night), None);
+                }
+                "[" => a.step_depth(-1),
+                "]" => a.step_depth(1),
                 _ => return,
             }
             a.dirty = true;
@@ -1549,10 +1739,52 @@ pub async fn start() -> Result<(), JsValue> {
         let s = select.clone();
         let target: &web_sys::EventTarget = select.as_ref();
         listen(target, "change", true, move |_: web_sys::Event| {
-            if let Ok(i) = s.value().parse::<usize>() {
-                app.borrow_mut().set_layer(i);
-            }
+            app.borrow_mut().choose(Some(s.value()), None, None, None, None);
             let _ = s.blur();
+        });
+    }
+    for id in ["dims", "styles"] {
+        let app = app.clone();
+        let row: HtmlElement = element(id);
+        let target: &web_sys::EventTarget = row.as_ref();
+        listen(target, "click", true, move |e: web_sys::Event| {
+            let Some(button) = e
+                .target()
+                .and_then(|t| t.dyn_into::<Element>().ok())
+                .and_then(|t| t.closest("button[data-value]").ok().flatten())
+            else {
+                return;
+            };
+            let value = button.get_attribute("data-value").unwrap_or_default();
+            let mut a = app.borrow_mut();
+            if id == "dims" {
+                let dim = [Dim::Overworld, Dim::Nether, Dim::End].into_iter().find(|d| d.name() == value);
+                a.choose(None, dim, None, None, None);
+            } else {
+                a.choose(None, None, Some(value.as_str()), None, None);
+            }
+        });
+    }
+    {
+        let app = app.clone();
+        let input: HtmlInputElement = element("night");
+        let i2 = input.clone();
+        let target: &web_sys::EventTarget = input.as_ref();
+        listen(target, "change", true, move |_: web_sys::Event| {
+            app.borrow_mut().choose(None, None, Some("Surface"), Some(i2.checked()), None);
+        });
+    }
+    {
+        let app = app.clone();
+        let input: HtmlInputElement = element("depth");
+        let i2 = input.clone();
+        let target: &web_sys::EventTarget = input.as_ref();
+        listen(target, "input", true, move |_: web_sys::Event| {
+            let mut a = app.borrow_mut();
+            let slices = a.slices();
+            if let Some(&n) = i2.value().parse::<usize>().ok().and_then(|k| slices.get(k)) {
+                a.choose(None, None, Some("Caves"), None, Some(n));
+            }
         });
     }
     {
