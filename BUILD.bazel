@@ -10,7 +10,7 @@ genrule(
         "//web:index.html",
         "//web:style.css",
     ],
-    outs = ["src/assets.rs"],
+    outs = ["server/assets.rs"],
     cmd = """
         for f in $(locations //viewer); do
             case $$f in
@@ -27,11 +27,23 @@ genrule(
     tools = ["//tools:embed.sh"],
 )
 
+# The compiler finds a crate's modules beside its root file, so the sources are copied next to the
+# generated assets module.
+SOURCES = glob(["src/*.rs"])
+
+[genrule(
+    name = "copy_" + f.removeprefix("src/").removesuffix(".rs"),
+    srcs = [f],
+    outs = ["server/" + f.removeprefix("src/")],
+    cmd = "cp $< $@",
+) for f in SOURCES]
+
 # The server, in Rattle's Rust dialect (.rs files), so it carries no contracts of its own.
-# `bazel run //:jm-map` starts it; settings such as JM_DATA and PORT come from the environment.
+# `bazel run //:jm_map` starts it; settings such as JM_DATA and PORT come from the environment.
 rattle_binary(
-    name = "jm-map",
-    srcs = glob(["src/**"]) + [":assets"],
+    name = "jm_map",
+    root = "server/main.rs",
+    srcs = [":assets"] + ["server/" + f.removeprefix("src/") for f in SOURCES],
     deps = [
         "@rattle//examples/zlib/variants/faster:codec",
         "@rattle//library/std",

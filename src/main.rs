@@ -20,6 +20,7 @@ mod assets;
 mod coords;
 mod journeymap;
 mod json;
+mod nbt;
 mod png;
 mod thumbs;
 
@@ -180,7 +181,7 @@ fn route(config: &Config, path: &[u8]) -> Response {
     let path = &path[..end];
     let page: &[u8] = if path == b"/index.html" { b"/" } else { path };
     if let Some((body, content_type)) = assets::find(page) {
-        return Response { status: "200 OK", content_type, cache: "no-cache", body: body.to_vec() };
+        return Response { status: "200 OK", content_type, cache: "no-cache", body };
     }
     if path == b"/api/layers" {
         let layers = journeymap::layers(&config.jm_data);

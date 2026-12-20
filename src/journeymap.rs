@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use crate::json;
 use crate::json::Value;
+use crate::nbt;
 
 pub struct Layer {
     // Folder names from the data root down to the tile folder, e.g. ["mp", "My Realm", "overworld", "day"].
@@ -149,14 +150,25 @@ fn walk_waypoints(dir: &Path, world: &str, depth: usize, inside: bool, out: &mut
     }
     for (child, name, is_dir) in children(dir) {
         if is_dir {
+            // JourneyMap keeps dated copies under waypoints/backup/, which would show up twice.
+            if name.as_str() == "backup" || name.starts_with(".") {
+                continue;
+            }
             let here = inside || name.as_str() == "waypoints";
             walk_waypoints(&child, world, depth + 1, here, out);
-        } else if name.ends_with(".json") && (inside || name.contains("aypoint")) {
-            if let Ok(bytes) = fs::read(&child) {
-                if bytes.len() < 16 * 1024 * 1024 {
-                    if let Some(v) = json::parse(&bytes) {
-                        collect(&v, world, out, 0);
-                    }
+            continue;
+        }
+        // JourneyMap 6 saves NBT (WaypointData.dat); older versions saved a JSON file a waypoint.
+        let is_json = name.ends_with(".json") && (inside || name.contains("aypoint"));
+        let is_nbt = name.ends_with(".dat") && inside;
+        if !is_json && !is_nbt {
+            continue;
+        }
+        if let Ok(bytes) = fs::read(&child) {
+            if bytes.len() < 16 * 1024 * 1024 {
+                let value = if is_nbt { nbt::parse(&bytes) } else { json::parse(&bytes) };
+                if let Some(v) = value {
+                    collect(&v, world, out, 0);
                 }
             }
         }
@@ -204,6 +216,17 @@ fn collect(v: &Value, world: &str, out: &mut Vec<Waypoint>, depth: usize) {
             let x = at.get("x").and_then(|n| n.num());
             let z = at.get("z").and_then(|n| n.num());
             if let (Some(name), Some(x), Some(z)) = (name, x, z) {
+                // A waypoint switched off in the game stays off the map too.
+                let enabled = match v.get("settings").and_then(|s| s.get("enable")) {
+                    Some(Value::Num(0)) | Some(Value::Bool(false)) => false,
+                    _ => match v.get("enable") {
+                        Some(Value::Num(0)) | Some(Value::Bool(false)) => false,
+                        _ => true,
+                    },
+                };
+                if !enabled {
+                    return;
+                }
                 let y = at.get("y").and_then(|n| n.num()).unwrap_or(64);
                 let mut dims = strings(v.get("dimensions"));
                 if dims.is_empty() {

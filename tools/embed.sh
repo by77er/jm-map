@@ -1,11 +1,13 @@
 #!/bin/bash
 # Writes a Rattle module (Rust dialect) that holds files as byte arrays, since Rattle has no
 # include_bytes!. Usage: embed.sh OUT [URL_PATH=FILE]...
-# The module has one function, find(path) -> Option<(&'static [u8], &'static str)>, which gives a
-# file's bytes and its content type.
+# The module has one function, find(path) -> Option<(Vec<u8>, &'static str)>, which gives a
+# file's bytes and its content type. Rattle proves facts about constants of up to 65,536 scalars,
+# so each file is held in pieces of that size and joined when asked for.
 set -euo pipefail
 out=$1
 shift
+piece=65536
 type_of() {
     case $1 in
         *.html) echo "text/html; charset=utf-8" ;;
@@ -21,19 +23,32 @@ type_of() {
     n=0
     for pair in "$@"; do
         file=${pair#*=}
-        echo "const FILE_$n: [u8; $(wc -c < "$file")] = ["
-        od -An -v -tu1 -w24 "$file" | sed -E 's/^ +//; s/ +/, /g; s/$/,/; s/^/    /'
-        echo "];"
+        size=$(wc -c < "$file")
+        pieces=$(( (size + piece - 1) / piece ))
+        for ((p = 0; p < pieces; p++)); do
+            len=$(( size - p * piece < piece ? size - p * piece : piece ))
+            echo "const FILE_${n}_${p}: [u8; $len] = ["
+            od -An -v -tu1 -w24 -j $(( p * piece )) -N $len "$file" | sed -E 's/^ +//; s/ +/, /g; s/$/,/; s/^/    /'
+            echo "];"
+            echo
+        done
+        echo "fn file_$n() -> Vec<u8> {"
+        echo "    let mut out = Vec::with_capacity($size);"
+        for ((p = 0; p < pieces; p++)); do
+            echo "    out.extend_from_slice(&FILE_${n}_${p});"
+        done
+        echo "    out"
+        echo "}"
         echo
         n=$((n + 1))
     done
-    echo "pub fn find(path: &[u8]) -> Option<(&'static [u8], &'static str)> {"
+    echo "pub fn find(path: &[u8]) -> Option<(Vec<u8>, &'static str)> {"
     n=0
     for pair in "$@"; do
         url=${pair%%=*}
         file=${pair#*=}
         echo "    if path == b\"$url\" {"
-        echo "        return Some((&FILE_$n, \"$(type_of "$file")\"));"
+        echo "        return Some((file_$n(), \"$(type_of "$file")\"));"
         echo "    }"
         n=$((n + 1))
     done

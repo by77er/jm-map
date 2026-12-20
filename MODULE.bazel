@@ -1,7 +1,7 @@
 """jm-map: a web map of JourneyMap's tiles and waypoints.
 
 One workspace builds all of it:
-  //:jm-map         the server, a Rattle program (rattle_binary)
+  //:jm_map         the server, a Rattle program (rattle_binary)
   //viewer:viewer   the viewer, Rust compiled to WebAssembly, then wasm-bindgen for the browser
   //:map            runs the server over the files above (bazel run //:map)
   //:mock           runs the Python stand-in server over the same web files

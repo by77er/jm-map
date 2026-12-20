@@ -1,0 +1,3 @@
+-- The server's goals are routine: bounds on the sizes it hands the verified zlib codec. Rattle's
+-- automatic tactic answers them.
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
