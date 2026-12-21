@@ -9,11 +9,13 @@ One workspace builds all of it:
 
 module(name = "jm_map")
 
-# Rattle, from the local checkout, which has its compiler built at build/rattle.
+# Rattle, from a local checkout with its compiler built at build/rattle. The path is relative to this
+# folder; one elsewhere can be given in user.bazelrc (git-ignored), with
+# `common --override_module=rattle=/path/to/rattle`.
 bazel_dep(name = "rattle")
 local_path_override(
     module_name = "rattle",
-    path = "/home/bit/Code/ext/rattle/rattle",
+    path = "../ext/rattle/rattle",
 )
 
 # Keep these in step with Rattle's MODULE.bazel.

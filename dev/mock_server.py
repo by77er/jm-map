@@ -16,7 +16,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 WEB = Path(os.environ.get("WEB_ROOT", ROOT / "web"))
 PKG = Path(os.environ.get("PKG_ROOT", WEB / "pkg"))
-COORDS = Path(os.environ.get("COORDS_FILE", "/mnt/c/Users/bit/Claude/minecraft-coordinates.json"))
+COORDS = Path(os.environ["COORDS_FILE"]) if os.environ.get("COORDS_FILE") else None
 PORT = int(os.environ.get("PORT", "8095"))
 DIMENSIONS = {"Overworld": "minecraft:overworld", "Nether": "minecraft:the_nether", "End": "minecraft:the_end"}
 LAYER = ["Test Realm", "overworld", "day"]
@@ -44,7 +44,7 @@ THUMB_BYTES = [png(0)] + [png(level) for level in range(1, 7)]
 
 
 def coords():
-    if not COORDS.exists():
+    if COORDS is None or not COORDS.exists():
         return []
     out = []
     for e in json.loads(COORDS.read_text(encoding="utf-8"))["screenshots"]:

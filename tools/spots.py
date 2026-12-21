@@ -8,7 +8,7 @@ The log is {"instance": ..., "folder": ..., "screenshots": [entry, ...]}, where 
 entry is {"screenshot", "dimension", "x", "y", "z", "notes"}. A screenshot that shows no
 coordinates has only "screenshot" and "notes".
 
-COORDS_FILE overrides where the JSON is. Nothing is written unless every entry is valid.
+COORDS_FILE says where the JSON is, from the environment or ~/.config/jm-map/env. Nothing is written unless every entry is valid.
 """
 import json
 import os
@@ -16,7 +16,22 @@ import re
 import sys
 from pathlib import Path
 
-LOG = Path(os.environ.get("COORDS_FILE", "/mnt/c/Users/bit/Claude/minecraft-coordinates.json"))
+
+
+def log_path():
+    """COORDS_FILE, from the environment or else from the map's own settings, ~/.config/jm-map/env."""
+    if os.environ.get("COORDS_FILE"):
+        return os.environ["COORDS_FILE"]
+    try:
+        for line in Path("~/.config/jm-map/env").expanduser().read_text().splitlines():
+            if line.startswith("COORDS_FILE="):
+                return line.split("=", 1)[1].strip().strip('"')
+    except OSError:
+        pass
+    sys.exit("Set COORDS_FILE to the screenshot log, minecraft-coordinates.json, here or in ~/.config/jm-map/env.")
+
+
+LOG = Path(log_path())
 DIMENSIONS = ("Overworld", "Nether", "End")
 PLACED = {"screenshot", "dimension", "x", "y", "z", "notes"}
 UNPLACED = {"screenshot", "notes"}
