@@ -34,6 +34,7 @@ public final class FakeMapServer implements AutoCloseable {
   private final List<Integer> batches = new CopyOnWriteArrayList<>();
   private final List<String> problems = new CopyOnWriteArrayList<>();
   private final List<String> positions = new CopyOnWriteArrayList<>();
+  private final AtomicInteger busyDeletes = new AtomicInteger();
   private final AtomicInteger requests = new AtomicInteger();
   private volatile List<String> features = List.of("position");
   private volatile List<WorldCode> worlds = List.of(Samples.WORLD);
@@ -121,6 +122,11 @@ public final class FakeMapServer implements AutoCloseable {
   /** Anything a real server would have found odd. */
   public List<String> problems() {
     return problems;
+  }
+
+  /** Answers the next few DELETEs of a marker with "wait". */
+  public void busyDeletes(int count) {
+    busyDeletes.set(count);
   }
 
   /** Each position call, in order: the body of a POST, or DELETE. */
@@ -226,7 +232,14 @@ public final class FakeMapServer implements AutoCloseable {
         }
         positions.add(new String(body, StandardCharsets.UTF_8));
       }
-      case "DELETE" -> positions.add("DELETE");
+      case "DELETE" -> {
+        if (busyDeletes.getAndDecrement() > 0) {
+          x.getResponseHeaders().add("Retry-After", "1");
+          refuse(x, 429, "slow_down");
+          return;
+        }
+        positions.add("DELETE");
+      }
       default -> problems.add("position with " + x.getRequestMethod());
     }
     x.sendResponseHeaders(204, -1);

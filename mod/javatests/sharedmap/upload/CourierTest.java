@@ -505,4 +505,14 @@ class CourierTest {
     Thread.sleep(300);
     assertEquals(List.of(), server.positions());
   }
+
+  @Test
+  void aGoodbyeThatHasToWaitIsSaidLater() throws InterruptedException {
+    join();
+    courier.position(HERE);
+    until("shown", () -> server.positions().size() == 1);
+    server.busyDeletes(1);
+    courier.configure(courier.status().settings().withShareLocation(false));
+    until("taken away after all", () -> server.positions().getLast().equals("DELETE"));
+  }
 }

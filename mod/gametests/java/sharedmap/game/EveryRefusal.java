@@ -17,6 +17,8 @@ final class EveryRefusal {
   /** Goes up, so that each edit is a new top block. */
   private int height = 200;
 
+  private String lastPlayers = "";
+
   private EveryRefusal(Player player, RealServer map, TestDedicatedServerContext server) {
     this.player = player;
     this.map = map;
@@ -96,7 +98,13 @@ final class EveryRefusal {
 
   private String players() {
     try {
-      return map.run("players", "list").strip();
+      String now = map.run("players", "list").replaceAll("\\s+", "");
+      String shown = now.replaceAll("\"age\":\\d+", "");
+      if (!shown.equals(lastPlayers)) {
+        Player.LOG.info("players list: {}", now);
+        lastPlayers = shown;
+      }
+      return now;
     } catch (IOException e) {
       throw new UncheckedIOException(e);
     }

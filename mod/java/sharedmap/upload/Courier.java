@@ -85,6 +85,8 @@ public final class Courier implements AutoCloseable {
   private long spotSentAt;
   private long spotQuestion = -1;
   private Optional<WorldCode> markerIn = Optional.empty();
+  private Optional<WorldCode> dropping = Optional.empty();
+  private long spotNotBefore;
   private boolean markerRefused;
 
   private final Set<Notice> told = new HashSet<>();
@@ -352,7 +354,7 @@ public final class Courier implements AutoCloseable {
    * taking it away always comes last.
    */
   private void marker(ServerAddress address, Key key, long now) {
-    if (spotQuestion >= 0) {
+    if (spotQuestion >= 0 || now < spotNotBefore) {
       return;
     }
     boolean wanted =
@@ -375,6 +377,7 @@ public final class Courier implements AutoCloseable {
     } else if (markerIn.isPresent()) {
       WorldCode w = markerIn.get();
       markerIn = Optional.empty();
+      dropping = Optional.of(w);
       spotSent = Optional.empty();
       spotQuestion = ask(() -> server.dropPosition(address, key, w, timing.longestRetry()));
     }
@@ -418,9 +421,21 @@ public final class Courier implements AutoCloseable {
   private void answered(Outbox outbox, long question, Answer answer) throws IOException {
     if (question == spotQuestion) {
       spotQuestion = -1;
-      if (answer instanceof Answer.Stop || answer instanceof Answer.WrongWorld) {
-        markerRefused = true; // until the next join
-        markerIn = Optional.empty();
+      Optional<WorldCode> dropped = dropping;
+      dropping = Optional.empty();
+      switch (answer) {
+        case Answer.Accepted _ -> {}
+        case Answer.Stop _, Answer.WrongWorld _ -> {
+          markerRefused = true; // until the next join
+          markerIn = Optional.empty();
+        }
+        default -> {
+          // A lost position doesn't matter, the next one comes soon; a lost goodbye does.
+          spotNotBefore = now() + MOVED_EVERY / 2;
+          if (dropped.isPresent() && markerIn.isEmpty()) {
+            markerIn = dropped;
+          }
+        }
       }
       return;
     }
