@@ -7,7 +7,7 @@
 //! closest to one texel a pixel, and while a tile loads it draws the part of a coarser tile that
 //! covers the same ground.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::{FRAC_PI_2, TAU};
 use std::rc::Rc;
@@ -18,7 +18,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
     AddEventListenerOptions, CanvasRenderingContext2d, Document, Element, HtmlCanvasElement, HtmlElement,
-    HtmlImageElement, HtmlInputElement, HtmlOptionElement, HtmlSelectElement, KeyboardEvent, PointerEvent,
+    HtmlImageElement, HtmlInputElement, HtmlOptionElement, HtmlSelectElement, KeyboardEvent, Path2d, PointerEvent,
     Response, WebGl2RenderingContext as GL, WebGlProgram, WebGlTexture, WebGlUniformLocation, WheelEvent,
 };
 
@@ -32,6 +32,15 @@ const MAX_TEXTURES: usize = 384;
 const MAX_LOADING: usize = 12;
 const FADE_MS: f64 = 300.0;
 const FLY_MS: f64 = 650.0;
+// How many patches a biome search lists at a time.
+const PATCHES: usize = 20;
+// How long the pointer rests on a listed patch before its shape is worked out, so running down the
+// list doesn't start on every one.
+const REST_MS: f64 = 60.0;
+const LIGHT_MS: f64 = 140.0;
+// How many cells to look at in one frame while working out a patch's shape.
+const STEPS: usize = 120_000;
+const MAX_SHAPES: usize = 32;
 // How far (CSS pixels) a press may move and still count as a click.
 const CLICK_SLOP: f64 = 6.0;
 // The colour of screenshot spots, as in style.css.
@@ -94,9 +103,9 @@ struct RegionJson {
     runs: Vec<usize>,
 }
 
-// A region's biomes unpacked: names for people, and an index into them for each cell.
+// A region's biomes unpacked: the biomes' ids, and an index into them for each cell.
 struct Cells {
-    names: Vec<String>,
+    ids: Vec<String>,
     cells: Vec<u8>,
 }
 
@@ -107,8 +116,141 @@ impl Cells {
             let room = CELLS * CELLS - cells.len();
             cells.extend(std::iter::repeat(run[0] as u8).take(run[1].min(room)));
         }
-        Cells { names: json.names.iter().map(|n| biome_name(n)).collect(), cells }
+        Cells { ids: json.names, cells }
     }
+}
+
+enum Region {
+    Loading,
+    Missing,
+    Known(Cells),
+}
+
+// A biome patch, by its dimension's URL folders and a block in it.
+type PatchKey = (String, i64, i64);
+
+// In a patch being worked out: a cell of another biome, one that may belong, and one that does.
+const OTHER: u8 = 0;
+const SAME: u8 = 1;
+const INSIDE: u8 = 2;
+
+// A patch being worked out, by spreading from one cell to those beside it of the same biome.
+struct Spread {
+    key: PatchKey,
+    id: String,
+    // The regions reached so far, and where each is in the list; None if it has no biomes.
+    masks: Vec<(i64, i64, Vec<u8>)>,
+    reached: HashMap<(i64, i64), Option<usize>>,
+    // Cells to look at, as (region x, region z, place in it), and those whose region is loading.
+    next: Vec<(i64, i64, usize)>,
+    waiting: Vec<(i64, i64, usize)>,
+}
+
+// The shape of a biome patch, in blocks.
+struct Shape {
+    // Its outline, from the origin so that far coordinates keep their precision.
+    path: Path2d,
+    origin: (i64, i64),
+    // Its west, north, east and south edges.
+    bounds: (i64, i64, i64, i64),
+    // What it covers, as (z, west, east) for each row of cells.
+    rows: Vec<(i64, i64, i64)>,
+}
+
+// The cells beside a cell, to its north, east, south and west: (region x, region z, place in it).
+fn beside(x: i64, z: i64, at: usize) -> [(i64, i64, usize); 4] {
+    let (column, row, last) = (at % CELLS, at / CELLS, CELLS - 1);
+    [
+        if row == 0 { (x, z - 1, at + last * CELLS) } else { (x, z, at - CELLS) },
+        if column == last { (x + 1, z, at - last) } else { (x, z, at + 1) },
+        if row == last { (x, z + 1, at - last * CELLS) } else { (x, z, at + CELLS) },
+        if column == 0 { (x - 1, z, at + last) } else { (x, z, at - 1) },
+    ]
+}
+
+impl Spread {
+    fn new(key: PatchKey) -> Spread {
+        let (x, z) = (key.1, key.2);
+        let at = z.rem_euclid(512) as usize / 4 * CELLS + x.rem_euclid(512) as usize / 4;
+        Spread {
+            key,
+            id: String::new(),
+            masks: Vec::new(),
+            reached: HashMap::new(),
+            next: vec![(x.div_euclid(512), z.div_euclid(512), at)],
+            waiting: Vec::new(),
+        }
+    }
+
+    fn inside(&self, x: i64, z: i64, at: usize) -> bool {
+        matches!(self.reached.get(&(x, z)), Some(&Some(i)) if self.masks[i].2[at] == INSIDE)
+    }
+
+    // The shape, once the spreading is over; None if there turned out to be nothing there.
+    fn shape(&self) -> Option<Shape> {
+        let side = CELLS as i64;
+        let mut rows = Vec::new();
+        // The sides on the patch's edge, clockwise round it: from each corner, a bit for each way
+        // one goes on (0 east, 1 south, 2 west, 3 north).
+        let mut sides: HashMap<(i64, i64), u8> = HashMap::new();
+        for (rx, rz, mask) in &self.masks {
+            for (at, _) in mask.iter().enumerate().filter(|(_, &m)| m == INSIDE) {
+                let (x, z) = (rx * side + (at % CELLS) as i64, rz * side + (at / CELLS) as i64);
+                match rows.last_mut() {
+                    Some((row, _, east)) if *row == z * 4 && *east == x * 4 => *east += 4,
+                    _ => rows.push((z * 4, x * 4, x * 4 + 4)),
+                }
+                let corners = [(x, z), (x + 1, z), (x + 1, z + 1), (x, z + 1)];
+                for (way, (nx, nz, n)) in beside(*rx, *rz, at).into_iter().enumerate() {
+                    if !self.inside(nx, nz, n) {
+                        *sides.entry(corners[way]).or_insert(0) |= 1 << way;
+                    }
+                }
+            }
+        }
+        let bounds = rows.iter().fold((i64::MAX, i64::MAX, i64::MIN, i64::MIN), |b, &(z, x0, x1)| {
+            (b.0.min(x0), b.1.min(z), b.2.max(x1), b.3.max(z + 4))
+        });
+        if rows.is_empty() {
+            return None;
+        }
+        let path = Path2d::new().ok()?;
+        let origin = (bounds.0, bounds.1);
+        let point = |(x, z): (i64, i64)| ((x * 4 - origin.0) as f64, (z * 4 - origin.1) as f64);
+        let starts: Vec<(i64, i64)> = sides.keys().copied().collect();
+        for start in starts {
+            let mut at = start;
+            let mut going: Option<usize> = None;
+            // Follow the sides until none goes on, which is back at the start.
+            while let Some(ways) = sides.get_mut(&at).filter(|w| **w != 0) {
+                // Where two cells touch at a corner only, turning right stays on the same cell.
+                let first = going.map(|g| g + 1).unwrap_or(0);
+                let way = [first, first + 3, first + 2, first + 1].map(|w| w % 4).into_iter().find(|w| *ways & (1 << w) != 0).unwrap_or(0);
+                *ways &= !(1 << way);
+                if going != Some(way) {
+                    let (x, z) = point(at);
+                    if going.is_none() { path.move_to(x, z) } else { path.line_to(x, z) }
+                }
+                going = Some(way);
+                let (dx, dz) = [(1, 0), (0, 1), (-1, 0), (0, -1)][way];
+                at = (at.0 + dx, at.1 + dz);
+            }
+            if going.is_some() {
+                path.close_path();
+            }
+        }
+        Some(Shape { path, origin, bounds, rows })
+    }
+}
+
+// Which listed patch is pointed at. The list's events set these without touching the App, as some
+// come while it is busy filling the list; the next frame takes them up.
+#[derive(Default)]
+struct Pointed {
+    over: Cell<Option<(i64, i64)>>,
+    focused: Cell<Option<(i64, i64)>>,
+    // Set by a click, which moves the list under the pointer, until the pointer moves again.
+    held: Cell<bool>,
 }
 
 // A tile that was saved again, from the server's /api/events stream.
@@ -407,11 +549,24 @@ struct App {
     selected: Option<usize>,
     search: String,
     biomes: Vec<BiomesJson>,
-    // Regions whose biomes have been asked for, by dimension; None while loading or if unknown.
-    cells: HashMap<(String, i64, i64), Option<Cells>>,
+    // Regions whose biomes have been asked for, by dimension.
+    cells: HashMap<(String, i64, i64), Region>,
+    pointed: Rc<Pointed>,
+    // The patch to light up, since when, and the work on its shape.
+    wanted: Option<PatchKey>,
+    wanted_since: f64,
+    spread: Option<Spread>,
+    // Shapes worked out so far; None for a patch that isn't there.
+    shapes: HashMap<PatchKey, Option<Rc<Shape>>>,
+    // The patch lit up, and how much, from 0 to 1.
+    lit: Option<(PatchKey, Rc<Shape>)>,
+    light: f64,
+    lit_at: f64,
     // Where the pointer last was, in device pixels.
     pointer: Option<(f64, f64)>,
     biome_search: String,
+    // How many patches the search lists so far; "Show more" adds to it.
+    biome_limit: usize,
     // The centre the biome list was last sorted for.
     listed_at: Option<(i64, i64)>,
     last_hash: String,
@@ -1017,9 +1172,11 @@ impl App {
     fn draw_overlay(&mut self) {
         let (w, h) = self.size();
         self.ctx.clear_rect(0.0, 0.0, w, h);
+        self.draw_patch(false);
         if self.show_grid {
             self.draw_grid();
         }
+        self.draw_patch(true);
         self.markers.clear();
         let d = dpr();
         let ctx = self.ctx.clone();
@@ -1155,7 +1312,7 @@ impl App {
     }
 
     // Lists the biomes found, nearest the middle of the map first: the nearest patch of each, or
-    // every patch of those that match a search. Does nothing if the map hasn't moved.
+    // the nearest patches of those that match a search. Does nothing if the map hasn't moved.
     fn render_biomes(&mut self) {
         let at = self.middle();
         if self.listed_at == Some(at) {
@@ -1170,7 +1327,11 @@ impl App {
         let kinds: HashSet<&str> = areas.iter().map(|a| a.0.as_str()).collect();
         let list: Element = element("biome-list");
         list.set_inner_html("");
+        self.pointed.focused.set(None);
         let mut seen: HashSet<&str> = HashSet::new();
+        // Kinds of biome are few, but patches of one grow with the map, so a search lists only some.
+        let limit = if q.is_empty() { usize::MAX } else { self.biome_limit };
+        let mut matches = 0;
         for i in order {
             let (id, x, z, _) = &areas[i];
             let name = biome_name(id);
@@ -1178,10 +1339,15 @@ impl App {
             if (q.is_empty() && !first) || (!q.is_empty() && !name.to_lowercase().contains(&q)) {
                 continue;
             }
+            matches += 1;
+            if matches > limit {
+                continue;
+            }
             let item = el("li", "", "");
             let button = el("button", "place", "");
             let _ = button.set_attribute("type", "button");
             let _ = button.set_attribute("data-area", &i.to_string());
+            let _ = button.set_attribute("data-at", &format!("{},{}", x, z));
             let blocks = far(*x, *z);
             let arrow = el("span", "arrow", "");
             let turn = ((x - at.0) as f64).atan2((at.1 - z) as f64).to_degrees();
@@ -1203,8 +1369,30 @@ impl App {
         if list.child_element_count() == 0 {
             let _ = list.append_child(&el("li", "place-empty", "No matches"));
         }
+        if matches > limit {
+            let item = el("li", "", "");
+            let more = el("button", "more", &format!("Show more ({} left)", grouped((matches - limit) as i64)));
+            let _ = more.set_attribute("type", "button");
+            let _ = more.set_attribute("data-more", "");
+            let _ = item.append_child(&more);
+            let _ = list.append_child(&item);
+        }
         element::<Element>("biomes-count").set_text_content(Some(&kinds.len().to_string()));
         element::<HtmlElement>("biomes").set_hidden(areas.is_empty());
+    }
+
+    // Lists the next patches of a search, and moves the focus to the first of them.
+    fn more_biomes(&mut self) {
+        let list: Element = element("biome-list");
+        let (top, first) = (list.scroll_top(), self.biome_limit);
+        self.biome_limit += PATCHES;
+        self.listed_at = None;
+        self.render_biomes();
+        if let Some(button) = list.query_selector(&format!("li:nth-child({}) > button", first + 1)).ok().flatten() {
+            let _ = button.unchecked_into::<HtmlElement>().focus();
+        }
+        // Last, as focusing a row can scroll to it.
+        list.set_scroll_top(top);
     }
 
     // Flies to a biome patch and pins it.
@@ -1221,7 +1409,9 @@ impl App {
             detail: String::new(),
             sub: format!("Middle of a patch of {} blocks", grouped(cells * 16)),
         });
-        let goal = self.scale.log2().max(-1.0);
+        // Close enough that a small patch shows around its pin.
+        let side = (cells as f64).sqrt() * 4.0;
+        let goal = self.scale.log2().max((72.0 * dpr() / side).log2().clamp(-1.0, 3.0));
         let (cx, cz) = self.centre_for(x as f64 + 0.5, z as f64 + 0.5, goal);
         self.fly_to(cx, cz, goal);
         self.select(Some(self.places.len() - 1));
@@ -1402,24 +1592,189 @@ impl App {
             return None;
         }
         let key = (layer.dim_path.clone(), rx, rz);
-        if let Some(known) = self.cells.get(&key) {
-            let known = known.as_ref()?;
-            let at = z.rem_euclid(512) as usize / 4 * CELLS + x.rem_euclid(512) as usize / 4;
-            return known.names.get(*known.cells.get(at)? as usize).cloned();
+        self.ask_region(me, &key);
+        let Some(Region::Known(known)) = self.cells.get(&key) else { return None };
+        let at = z.rem_euclid(512) as usize / 4 * CELLS + x.rem_euclid(512) as usize / 4;
+        known.ids.get(*known.cells.get(at)? as usize).map(|id| biome_name(id))
+    }
+
+    // Fetches a region's biomes, unless they have been asked for.
+    fn ask_region(&mut self, me: &Rc<RefCell<App>>, key: &(String, i64, i64)) {
+        if self.cells.contains_key(key) {
+            return;
         }
-        self.cells.insert(key.clone(), None);
-        let me = me.clone();
+        self.cells.insert(key.clone(), Region::Loading);
+        let (me, key) = (me.clone(), key.clone());
         wasm_bindgen_futures::spawn_local(async move {
-            let name = js_sys::encode_uri_component(&format!("{},{}", rx, rz));
+            let name = js_sys::encode_uri_component(&format!("{},{}", key.1, key.2));
             let text = fetch_text(&format!("/biomes/{}/{}.json", key.0, name)).await;
-            let Some(cells) = text.and_then(|t| serde_json::from_str(&t).ok()).map(Cells::new) else { return };
+            let region = match text.and_then(|t| serde_json::from_str(&t).ok()) {
+                Some(json) => Region::Known(Cells::new(json)),
+                None => Region::Missing,
+            };
             let mut a = me.borrow_mut();
-            a.cells.insert(key, Some(cells));
+            a.cells.insert(key, region);
             if let Some((sx, sy)) = a.pointer {
                 a.show_cursor(&me, sx, sy);
             }
         });
-        None
+    }
+
+    // Lights up the patch pointed at in the list, or else the one whose popup is open.
+    fn light_patch(&mut self, me: &Rc<RefCell<App>>) {
+        let time = now();
+        let passed = time - self.lit_at;
+        self.lit_at = time;
+        let Some(here) = self.layers.get(self.current).map(|l| l.dim_path.clone()) else { return };
+        let pinned = self.selected.and_then(|i| self.places.get(i)).filter(|p| p.kind == Kind::Biome).map(|p| (p.x, p.z));
+        let wanted = self.pointed.over.get().or(self.pointed.focused.get()).or(pinned).map(|(x, z)| (here.clone(), x, z));
+        if wanted != self.wanted {
+            self.wanted = wanted;
+            self.wanted_since = time;
+            self.spread = None;
+        }
+        if self.lit.as_ref().is_some_and(|(key, _)| key.0 != here) {
+            self.lit = None;
+            self.light = 0.0;
+            self.dirty = true;
+        }
+        if let Some(key) = self.wanted.clone() {
+            if !self.shapes.contains_key(&key) && time - self.wanted_since >= REST_MS {
+                self.spread_on(me, &key);
+            }
+            if let Some(Some(shape)) = self.shapes.get(&key) {
+                if !self.lit.as_ref().is_some_and(|(_, s)| Rc::ptr_eq(s, shape)) {
+                    self.lit = Some((key, shape.clone()));
+                    self.dirty = true;
+                }
+            }
+        }
+        // Nothing gets dimmed for a patch that is out of view.
+        let on = matches!(&self.lit, Some((key, shape)) if Some(key) == self.wanted.as_ref() && self.in_view(shape));
+        let step = passed / LIGHT_MS;
+        let light = if on { (self.light + step).min(1.0) } else { (self.light - step).max(0.0) };
+        if light != self.light {
+            self.light = light;
+            self.dirty = true;
+        }
+        if light == 0.0 && !on && self.lit.as_ref().map(|(key, _)| key) != self.wanted.as_ref() {
+            self.lit = None;
+        }
+    }
+
+    fn in_view(&self, shape: &Shape) -> bool {
+        let (w, h) = self.size();
+        let (x0, z0) = self.to_block(0.0, 0.0);
+        let (x1, z1) = self.to_block(w, h);
+        let across = |west: i64, east: i64| (west as f64) < x1 && east as f64 > x0;
+        let down = |north: i64, south: i64| (north as f64) < z1 && south as f64 > z0;
+        let b = shape.bounds;
+        across(b.0, b.2) && down(b.1, b.3) && shape.rows.iter().any(|&(z, west, east)| down(z, z + 4) && across(west, east))
+    }
+
+    // Works on a patch's shape for one frame's worth.
+    fn spread_on(&mut self, me: &Rc<RefCell<App>>, key: &PatchKey) {
+        let mut s = self.spread.take().filter(|s| s.key == *key).unwrap_or_else(|| Spread::new(key.clone()));
+        let waited = std::mem::take(&mut s.waiting);
+        s.next.extend(waited);
+        for _ in 0..STEPS {
+            let Some((x, z, at)) = s.next.pop() else { break };
+            let i = match s.reached.get(&(x, z)) {
+                Some(&Some(i)) => i,
+                Some(None) => continue,
+                None => {
+                    let region = (key.0.clone(), x, z);
+                    // Asking for a region that isn't there would only get an error.
+                    if !self.layers.iter().any(|l| l.dim_path == key.0 && l.levels[0].contains(&(x, z))) {
+                        s.reached.insert((x, z), None);
+                        continue;
+                    }
+                    self.ask_region(me, &region);
+                    match self.cells.get(&region) {
+                        Some(Region::Known(known)) => {
+                            if s.masks.is_empty() {
+                                // The first cell says which biome it is; index 0 is unexplored.
+                                let first = known.cells.get(at).copied().filter(|&c| c != 0);
+                                s.id = first.and_then(|c| known.ids.get(c as usize)).cloned().unwrap_or_default();
+                                if s.id.is_empty() {
+                                    s.next.clear();
+                                    break;
+                                }
+                            }
+                            let same = known.ids.iter().position(|id| *id == s.id);
+                            let mut mask: Vec<u8> = known.cells.iter().map(|&c| if Some(c as usize) == same { SAME } else { OTHER }).collect();
+                            mask.resize(CELLS * CELLS, OTHER);
+                            s.masks.push((x, z, mask));
+                            s.reached.insert((x, z), Some(s.masks.len() - 1));
+                            s.masks.len() - 1
+                        }
+                        Some(Region::Loading) => {
+                            s.waiting.push((x, z, at));
+                            continue;
+                        }
+                        _ => {
+                            s.reached.insert((x, z), None);
+                            continue;
+                        }
+                    }
+                }
+            };
+            let cell = &mut s.masks[i].2[at];
+            if *cell == SAME {
+                *cell = INSIDE;
+                s.next.extend(beside(x, z, at));
+            }
+        }
+        if s.next.is_empty() && s.waiting.is_empty() {
+            if self.shapes.len() >= MAX_SHAPES {
+                self.shapes.clear();
+            }
+            self.shapes.insert(key.clone(), s.shape().map(Rc::new));
+        } else {
+            self.spread = Some(s);
+        }
+    }
+
+    // Dims all but the lit patch, or with `outline` draws the line round it.
+    fn draw_patch(&self, outline: bool) {
+        let Some((_, shape)) = self.lit.as_ref().filter(|_| self.light > 0.0) else { return };
+        let ctx = &self.ctx;
+        let d = dpr();
+        let (w, h) = self.size();
+        let b = shape.bounds;
+        let (x0, y0) = self.to_screen(b.0 as f64, b.1 as f64);
+        let (x1, y1) = self.to_screen(b.2 as f64, b.3 as f64);
+        // A patch too small to make out, or to show from under its pin, gets a ring.
+        let small = (x1 - x0).max(y1 - y0) < 24.0 * d;
+        ctx.save();
+        if !outline {
+            ctx.set_fill_style_str(&format!("rgba(6,8,13,{:.3})", 0.55 * self.light));
+            ctx.fill_rect(0.0, 0.0, w, h);
+            let _ = ctx.set_global_composite_operation("destination-out");
+            ctx.set_fill_style_str("#000");
+        } else {
+            ctx.set_global_alpha(self.light);
+            ctx.set_line_join("round");
+        }
+        let unit = if small {
+            ctx.begin_path();
+            let _ = ctx.arc((x0 + x1) / 2.0, (y0 + y1) / 2.0, 18.0 * d, 0.0, TAU);
+            1.0
+        } else {
+            let (sx, sy) = self.to_screen(shape.origin.0 as f64, shape.origin.1 as f64);
+            let _ = ctx.set_transform(self.scale, 0.0, 0.0, self.scale, sx, sy);
+            self.scale
+        };
+        if !outline {
+            if small { ctx.fill() } else { ctx.fill_with_path_2d(&shape.path) }
+        } else {
+            for (color, width) in [("rgba(6,8,13,0.7)", 5.0), ("#ffffff", 2.0)] {
+                ctx.set_stroke_style_str(color);
+                ctx.set_line_width(width * d / unit);
+                if small { ctx.stroke() } else { ctx.stroke_with_path(&shape.path) }
+            }
+        }
+        ctx.restore();
     }
 
     fn update_scale_bar(&self) {
@@ -1654,6 +2009,7 @@ impl App {
                 self.zoom_goal = None;
             }
         }
+        self.light_patch(me);
         let fading = match self.fading_from {
             Some((_, start)) => now() - start < FADE_MS,
             None => false,
@@ -1738,6 +2094,13 @@ fn fold_on_phones(id: &str) {
 // The element under an event that carries `attribute`, if any.
 fn target_with(e: &web_sys::Event, attribute: &str) -> Option<Element> {
     e.target()?.dyn_into::<Element>().ok()?.closest(&format!("[{}]", attribute)).ok().flatten()
+}
+
+// The listed patch under an event, by the block in it.
+fn patch_with(e: &web_sys::Event) -> Option<(i64, i64)> {
+    let at = target_with(e, "data-at")?.get_attribute("data-at")?;
+    let (x, z) = at.split_once(',')?;
+    Some((x.parse().ok()?, z.parse().ok()?))
 }
 
 fn start_loop(app: Rc<RefCell<App>>) {
@@ -1846,8 +2209,17 @@ pub async fn start() -> Result<(), JsValue> {
         search: String::new(),
         biomes,
         cells: HashMap::new(),
+        pointed: Rc::new(Pointed::default()),
+        wanted: None,
+        wanted_since: 0.0,
+        spread: None,
+        shapes: HashMap::new(),
+        lit: None,
+        light: 0.0,
+        lit_at: 0.0,
         pointer: None,
         biome_search: String::new(),
+        biome_limit: PATCHES,
         listed_at: None,
         last_hash: String::new(),
         last_slice: None,
@@ -2181,11 +2553,49 @@ pub async fn start() -> Result<(), JsValue> {
     {
         let app = app.clone();
         on_click("biome-list", move |e| {
+            if target_with(&e, "data-more").is_some() {
+                app.borrow_mut().more_biomes();
+                return;
+            }
             let Some(button) = target_with(&e, "data-area") else { return };
             let Some(i) = button.get_attribute("data-area").and_then(|v| v.parse::<usize>().ok()) else { return };
             fold_on_phones("biomes");
-            app.borrow_mut().show_area(i);
+            let mut a = app.borrow_mut();
+            // The popup's patch is the one to light up now, not what the list moves under the pointer.
+            a.pointed.over.set(None);
+            a.pointed.focused.set(None);
+            a.pointed.held.set(true);
+            a.show_area(i);
         });
+    }
+    {
+        // Pointing at a listed patch, or reaching it with the keyboard, lights it up on the map. A
+        // finger only scrolls the list; tapping lights up the patch along with its popup.
+        let target: web_sys::EventTarget = element::<Element>("biome-list").into();
+        for kind in ["pointerover", "pointermove", "pointerleave"] {
+            let pointed = app.borrow().pointed.clone();
+            listen(&target, kind, true, move |e: PointerEvent| {
+                if e.pointer_type() == "touch" {
+                    return;
+                }
+                if kind == "pointermove" {
+                    pointed.held.set(false);
+                }
+                if kind == "pointerleave" {
+                    pointed.over.set(None);
+                } else if !pointed.held.get() {
+                    pointed.over.set(patch_with(&e));
+                }
+            });
+        }
+        for kind in ["focusin", "focusout"] {
+            let pointed = app.borrow().pointed.clone();
+            listen(&target, kind, true, move |e: web_sys::Event| {
+                let by_key = kind == "focusin"
+                    && target_with(&e, "data-at").and_then(|b| b.matches(":focus-visible").ok()).unwrap_or(false);
+                pointed.focused.set(if by_key { patch_with(&e) } else { None });
+            });
+        }
     }
     {
         let app = app.clone();
@@ -2195,6 +2605,7 @@ pub async fn start() -> Result<(), JsValue> {
         listen(target, "input", true, move |_: web_sys::Event| {
             let mut a = app.borrow_mut();
             a.biome_search = i2.value();
+            a.biome_limit = PATCHES;
             a.listed_at = None;
             a.render_biomes();
         });
@@ -2270,6 +2681,8 @@ fn listen_live(app: &Rc<RefCell<App>>) {
                 a.biomes = biomes;
                 // Regions are fetched again when next pointed at.
                 a.cells.clear();
+                a.spread = None;
+                a.shapes.clear();
                 a.listed_at = None;
                 a.render_biomes();
             });

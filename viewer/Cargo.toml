@@ -39,6 +39,7 @@ features = [
   "Location",
   "MessageEvent",
   "MouseEvent",
+  "Path2d",
   "PointerEvent",
     "Text",
     "TextMetrics",
