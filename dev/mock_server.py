@@ -49,7 +49,7 @@ def coords():
     out = []
     for e in json.loads(COORDS.read_text(encoding="utf-8"))["screenshots"]:
         if "x" in e:
-            out.append({"shot": e["screenshot"], "dim": DIMENSIONS.get(e["dimension"], e["dimension"]), "biome": e["biome"] or "—",
+            out.append({"shot": e["screenshot"], "dim": DIMENSIONS.get(e["dimension"], e["dimension"]),
                         "x": e["x"], "y": e["y"], "z": e["z"], "notes": e["notes"]})
     return out
 

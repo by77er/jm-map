@@ -278,7 +278,6 @@ struct Waypoint {
 struct Spot {
     shot: String,
     dim: String,
-    biome: String,
     x: i64,
     y: i64,
     z: i64,
@@ -547,6 +546,8 @@ struct App {
     markers: Vec<Marker>,
     hovered: Option<usize>,
     selected: Option<usize>,
+    // Whether the open popup still wants the biome at its spot, which may have to load first.
+    biome_due: bool,
     search: String,
     biomes: Vec<BiomesJson>,
     // Regions whose biomes have been asked for, by dimension.
@@ -1271,16 +1272,12 @@ impl App {
                         continue;
                     }
                     let notes = s.notes.trim();
-                    let biome = if s.biome.trim().is_empty() || s.biome == "—" { "" } else { s.biome.trim() };
                     let name = if !notes.is_empty() {
                         short_title(notes)
-                    } else if !biome.is_empty() {
-                        format!("Screenshot in {}", pretty(biome).to_lowercase())
                     } else {
                         "Screenshot".into()
                     };
                     let detail = if name == notes { String::new() } else { notes.to_string() };
-                    let sub = if biome.is_empty() { s.shot.clone() } else { format!("{} · {}", pretty(biome), s.shot) };
                     self.places.push(Place {
                         kind: Kind::Shot,
                         name,
@@ -1289,7 +1286,7 @@ impl App {
                         z: s.z,
                         color: SHOT_COLOR.into(),
                         detail,
-                        sub,
+                        sub: s.shot.clone(),
                     });
                 }
             }
@@ -1465,6 +1462,7 @@ impl App {
             }
         }
         self.selected = i.filter(|&i| i < self.places.len());
+        self.biome_due = self.selected.is_some_and(|i| self.places[i].kind == Kind::Shot);
         self.dirty = true;
         let info: HtmlElement = element("info");
         let Some(i) = self.selected else {
@@ -1505,6 +1503,12 @@ impl App {
         if !p.sub.is_empty() {
             let _ = info.append_child(&el("div", "pop-sub", &p.sub));
         }
+        if p.kind == Kind::Shot {
+            let biome = el("div", "pop-sub", "");
+            biome.set_id("pop-biome");
+            biome.unchecked_ref::<HtmlElement>().set_hidden(true);
+            let _ = info.append_child(&biome);
+        }
         let there = match self.layers.get(self.current).map(|l| l.dim) {
             Some(Dim::Nether) => format!("Overworld ≈ {}, {}", p.x * 8, p.z * 8),
             Some(Dim::Overworld) => format!("Nether ≈ {}, {}", p.x.div_euclid(8), p.z.div_euclid(8)),
@@ -1533,6 +1537,20 @@ impl App {
         if changed {
             self.render_list();
         }
+    }
+
+    // Adds the biome at a screenshot's spot to its popup, once known; an unexplored spot gets none.
+    // It is the surface's, which a screenshot in a cave below may not share, so it says so.
+    fn name_biome(&mut self, me: &Rc<RefCell<App>>) {
+        if !self.biome_due {
+            return;
+        }
+        let Some((x, z)) = self.selected.and_then(|i| self.places.get(i)).map(|p| (p.x, p.z)) else { return };
+        let Some(name) = self.biome_at(me, x, z).filter(|n| !n.is_empty()) else { return };
+        self.biome_due = false;
+        let line: HtmlElement = element("pop-biome");
+        line.set_text_content(Some(&format!("Surface biome: {}", name)));
+        line.set_hidden(false);
     }
 
     // Keeps the popup over its pin as the map moves.
@@ -1588,7 +1606,9 @@ impl App {
     fn biome_at(&mut self, me: &Rc<RefCell<App>>, x: i64, z: i64) -> Option<String> {
         let layer = self.layers.get(self.current)?;
         let (rx, rz) = (x.div_euclid(512), z.div_euclid(512));
-        if !layer.levels[0].contains(&(rx, rz)) {
+        // Asking for a region that isn't there would only get an error. The Nether and the End have
+        // tiles but may have no biomes.
+        if !layer.levels[0].contains(&(rx, rz)) || !self.biomes.iter().any(|b| b.path == layer.dim_folders) {
             return None;
         }
         let key = (layer.dim_path.clone(), rx, rz);
@@ -2010,6 +2030,7 @@ impl App {
             }
         }
         self.light_patch(me);
+        self.name_biome(me);
         let fading = match self.fading_from {
             Some((_, start)) => now() - start < FADE_MS,
             None => false,
@@ -2206,6 +2227,7 @@ pub async fn start() -> Result<(), JsValue> {
         markers: Vec::new(),
         hovered: None,
         selected: None,
+        biome_due: false,
         search: String::new(),
         biomes,
         cells: HashMap::new(),

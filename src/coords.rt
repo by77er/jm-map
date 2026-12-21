@@ -1,5 +1,5 @@
 //! Reads the screenshot log, minecraft-coordinates.json: an object whose "screenshots" are
-//! {"screenshot", "dimension", "biome", "x", "y", "z", "notes"}. Entries without coordinates are
+//! {"screenshot", "dimension", "x", "y", "z", "notes"}. Entries without coordinates are
 //! skipped. tools/spots.py checks the log and adds to it.
 
 use crate::json;
@@ -10,7 +10,6 @@ use crate::model;
 pub struct Spot {
     pub shot: String,
     pub dim: String,
-    pub biome: String,
     pub x: i64,
     pub y: i64,
     pub z: i64,
@@ -44,7 +43,6 @@ pub fn parse(bytes: &[u8]) -> Vec<Spot> {
         out.push(Spot {
             shot: text(e, "screenshot"),
             dim: model::dimension_id(text(e, "dimension").as_str()),
-            biome: text(e, "biome"),
             x,
             y,
             z,
@@ -65,8 +63,6 @@ pub fn to_json(spots: &[Spot]) -> Vec<u8> {
         json::quote(&mut out, s.shot.as_str());
         json::raw(&mut out, ",\"dim\":");
         json::quote(&mut out, s.dim.as_str());
-        json::raw(&mut out, ",\"biome\":");
-        json::quote(&mut out, s.biome.as_str());
         json::raw(&mut out, ",\"x\":");
         json::int(&mut out, s.x);
         json::raw(&mut out, ",\"y\":");

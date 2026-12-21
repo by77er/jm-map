@@ -5,8 +5,9 @@
   spots.py add '<entry>'      add one screenshot (a JSON object)
 
 The log is {"instance": ..., "folder": ..., "screenshots": [entry, ...]}, where an
-entry is {"screenshot", "dimension", "biome", "x", "y", "z", "notes"}. A screenshot that shows no
-coordinates has only "screenshot" and "notes". Biome is null when it isn't shown.
+entry is {"screenshot", "dimension", "x", "y", "z", "notes"}. A screenshot that shows no
+coordinates has only "screenshot" and "notes". Biomes aren't logged: the map takes them from the
+map mod's own data.
 
 COORDS_FILE overrides where the JSON is. Nothing is written unless every entry is valid.
 """
@@ -18,7 +19,7 @@ from pathlib import Path
 
 LOG = Path(os.environ.get("COORDS_FILE", "/mnt/c/Users/bit/Claude/minecraft-coordinates.json"))
 DIMENSIONS = ("Overworld", "Nether", "End")
-PLACED = {"screenshot", "dimension", "biome", "x", "y", "z", "notes"}
+PLACED = {"screenshot", "dimension", "x", "y", "z", "notes"}
 UNPLACED = {"screenshot", "notes"}
 
 
@@ -33,6 +34,9 @@ def problems(log):
             continue
         name = e.get("screenshot")
         at = f"entry {i} ({name})"
+        if "biome" in e:
+            out.append(f"{at}: leave out biome, which the map takes from the map mod's data")
+            continue
         if set(e) not in (PLACED, UNPLACED):
             out.append(f"{at}: fields must be {sorted(PLACED)}, or only {sorted(UNPLACED)}")
             continue
@@ -47,8 +51,6 @@ def problems(log):
         if set(e) == PLACED:
             if e["dimension"] not in DIMENSIONS:
                 out.append(f"{at}: dimension must be one of {DIMENSIONS}")
-            if e["biome"] is not None and not isinstance(e["biome"], str):
-                out.append(f"{at}: biome must be text or null")
             for axis, limit in (("x", 30_000_000), ("y", 4096), ("z", 30_000_000)):
                 if type(e[axis]) is not int or abs(e[axis]) > limit:
                     out.append(f"{at}: {axis} must be a whole number within {limit}")
