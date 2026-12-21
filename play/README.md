@@ -40,18 +40,21 @@ they are turned on. The first time:
 ```
 jm-map uploads map mp/The~Hood~of~Sunnyvale     # the folder in JourneyMap's data they add to
 jm-map friends add NAME                         # prints where the key is; send that file's text privately
-jm-map uploads accept-world                     # once a mod with that key has joined the Realm
-jm-map uploads on                               # and that player joins again
+jm-map uploads on
+jm-map uploads world CODE                       # the Realm's code, which the mod can copy
 ```
 
-`accept-world` ties the map to the world that the first mod reported, so land from another world is
-refused. Accept it only when that was a mod on this Realm.
+Land from any world whose code isn't on the list is refused, so nobody's single-player world ends up
+on the map. The code stands for the Realm and its world slot, not for the terrain: if that slot gets
+a new world, the code stays the same, so run `jm-map uploads fresh` then.
 
 | Command | |
 | --- | --- |
 | `jm-map friends list` | who can upload, and how much they have sent |
 | `jm-map friends remove NAME` | their key stops working at once; what they sent stays |
 | `jm-map friends remove NAME --erase` | and what they sent goes too |
+| `jm-map uploads world remove CODE` | take that world off the list |
+| `jm-map uploads fresh` | take everything sent off the map, into `archive` in the folder below |
 | `jm-map uploads status` / `on` / `off` | off refuses all uploads; what was sent stays on the map |
 
 None of these needs a restart. Everything is in `~/.local/share/jm-map/uploads`, or `UPLOADS_DIR`;

@@ -3,13 +3,17 @@
 //!
 //!   settings   lines of `name=value`:
 //!                open=yes          the server takes uploads (anything else: it doesn't)
-//!                world=<64 hex>    the fingerprint of the one world they may be for
+//!                world=<64 hex>    the code of a world they may be from; a line for each
 //!                map=<folders>     the map they go on, as in /api/layers: mp/<world>
 //!   friends    a line each: id, SHA-256 of the key's secret, when added, `active` or `removed`,
 //!              and the name, with tabs between
 //!   keys/<name>.txt   a new friend's key, to send to them; the server never reads it
-//!   offered-world     a fingerprint a friend's mod sent while none was set (see `accept-world`)
 //!   inbox/, kept/     what they sent (uploads.rt)
+//!   archive/<time>/   the same from before a fresh start (see `fresh`)
+//!
+//! A world's code is what the mod makes of the Realm's number and world slot, or of the server's
+//! address. It keeps land from someone's other worlds off the map. It is no secret and proves
+//! nothing: only the key does.
 //!
 //! It is managed by running this program with arguments on the server's own machine; `help` below
 //! lists them. Nothing here can be reached from the web. The server looks at these files again for
@@ -46,14 +50,14 @@ pub struct Friend {
 #[derive(Drop, Clone)]
 pub struct Settings {
     pub open: bool,
-    pub world: String,
+    pub worlds: Vec<String>,
     /// The folders of the world on the map, such as mp and My~Realm.
     pub map: Vec<String>,
 }
 
 #[unconfined]
 pub fn settings(dir: &Path) -> Settings {
-    let mut out = Settings { open: false, world: String::new(), map: Vec::new() };
+    let mut out = Settings { open: false, worlds: Vec::new(), map: Vec::new() };
     let Ok(text) = fs::read_to_string(dir.join("settings")) else {
         return out;
     };
@@ -61,13 +65,15 @@ pub fn settings(dir: &Path) -> Settings {
         if let Some(value) = line.strip_prefix("open=") {
             out.open = value == "yes";
         } else if let Some(value) = line.strip_prefix("world=") {
-            out.world = String::from(value);
+            if is_code(value.as_bytes()) {
+                out.worlds.push(String::from(value));
+            }
         } else if let Some(value) = line.strip_prefix("map=") {
             out.map = value.split('/').filter(|p| safe(p)).map(|p| String::from(p)).collect();
         }
     }
-    // Without a world and a map there is nothing to take uploads for.
-    out.open = out.open && is_fingerprint(out.world.as_bytes()) && out.map.len() == 2;
+    // Without a map there is nothing to take uploads for. Without a world, all of them are refused.
+    out.open = out.open && out.map.len() == 2;
     out
 }
 
@@ -75,7 +81,7 @@ fn safe(folder: &str) -> bool {
     !folder.is_empty() && !folder.starts_with(".") && !folder.contains("\\")
 }
 
-pub fn is_fingerprint(b: &[u8]) -> bool {
+fn is_code(b: &[u8]) -> bool {
     b.len() == 64 && b.iter().all(|&c| (c >= b'0' && c <= b'9') || (c >= b'a' && c <= b'f'))
 }
 
@@ -125,14 +131,6 @@ pub fn check(dir: &Path, authorization: &[u8]) -> Option<Friend> {
     found
 }
 
-/// Keeps a fingerprint that a friend's mod sent before one was set, for `accept-world`.
-#[unconfined]
-pub fn offer_world(dir: &Path, fingerprint: &[u8]) {
-    if is_fingerprint(fingerprint) && !dir.join("offered-world").exists() {
-        save_private(&dir.join("offered-world"), fingerprint);
-    }
-}
-
 /// Makes a folder that only this user can open.
 #[unconfined]
 pub fn private_folder(dir: &Path) -> bool {
@@ -172,7 +170,7 @@ fn save_list(dir: &Path, friends: &[Friend]) -> bool {
 }
 
 #[unconfined]
-fn save_settings(dir: &Path, open: bool, world: &str, map: &[String]) -> bool {
+fn save_settings(dir: &Path, open: bool, worlds: &[String], map: &[String]) -> bool {
     let mut folders = String::new();
     for (i, part) in map.iter().enumerate() {
         if i > 0 {
@@ -180,7 +178,10 @@ fn save_settings(dir: &Path, open: bool, world: &str, map: &[String]) -> bool {
         }
         folders.push_str(part.as_str());
     }
-    let text = format!("open={}\nworld={}\nmap={}\n", if open { "yes" } else { "no" }, world, folders);
+    let mut text = format!("open={}\nmap={}\n", if open { "yes" } else { "no" }, folders);
+    for world in worlds.iter() {
+        text.push_str(format!("world={}\n", world).as_str());
+    }
     save_private(&dir.join("settings"), text.as_bytes())
 }
 
@@ -319,7 +320,12 @@ fn uploads(dir: &Path, words: &[&str]) -> i32 {
     match words {
         ["status"] => {
             println!("Uploads are {}.", if now.open { "on" } else { "off" });
-            println!("The world is {}.", if is_fingerprint(now.world.as_bytes()) { "set" } else { "not set" });
+            if now.worlds.is_empty() {
+                println!("No world is set, so everything is refused. Set it with: jm-map uploads world CODE");
+            }
+            for world in now.worlds.iter() {
+                println!("They may be from the world {}…", world.get(..8).unwrap_or(""));
+            }
             if now.map.len() == 2 {
                 println!("They go on the map in {:?}.", now.map);
             } else {
@@ -328,8 +334,8 @@ fn uploads(dir: &Path, words: &[&str]) -> i32 {
             0
         }
         ["on"] => {
-            if !is_fingerprint(now.world.as_bytes()) || now.map.len() != 2 {
-                eprintln!("Set the map and the world first: jm-map uploads map …, jm-map uploads accept-world");
+            if now.map.len() != 2 {
+                eprintln!("Set the map first: jm-map uploads map mp/WORLD");
                 return 1;
             }
             now.open = true;
@@ -348,28 +354,56 @@ fn uploads(dir: &Path, words: &[&str]) -> i32 {
             now.map = map;
             finish(dir, &now, "The map is set.")
         }
-        ["accept-world"] => {
-            let offered = dir.join("offered-world");
-            match fs::read_to_string(&offered) {
-                Ok(world) if is_fingerprint(world.as_bytes()) => {
-                    now.world = world;
-                    let code = finish(dir, &now, "The world is set.");
-                    let _ = fs::remove_file(&offered);
-                    code
-                }
-                _ => {
-                    eprintln!("No mod has offered a world yet. Have one connect with a working key first.");
-                    1
-                }
+        ["fresh"] => fresh(dir, &now),
+        ["world", "remove", code] => {
+            let before = now.worlds.len();
+            now.worlds.retain(|w| w.as_str() != *code);
+            if now.worlds.len() == before {
+                eprintln!("That world wasn't on the list.");
+                return 1;
             }
+            finish(dir, &now, "Land from that world is refused now. What was sent stays on the map.")
+        }
+        ["world", code] => {
+            if !is_code(code.as_bytes()) {
+                eprintln!("That isn't a world's code. It is 64 digits and letters a to f; the mod can copy it for you.");
+                return 1;
+            }
+            if !now.worlds.iter().any(|w| w.as_str() == *code) {
+                now.worlds.push(String::from(*code));
+            }
+            finish(dir, &now, if now.open { "The world is set. Uploads are on." } else { "The world is set. Uploads are off; turn them on with: jm-map uploads on" })
         }
         _ => help(),
     }
 }
 
+/// Moves everything friends sent aside. The server may be at work on it, so this closes uploads
+/// first, and gives it time to finish what it has in hand.
+#[unconfined]
+fn fresh(dir: &Path, settings: &Settings) -> i32 {
+    let archive = dir.join("archive").join(format!("{}", now()).as_str());
+    if !private_folder(&dir.join("archive")) || !private_folder(&archive) || !save_settings(dir, false, &settings.worlds, &settings.map) {
+        eprintln!("Can't write in {}. Nothing was changed.", dir.display());
+        return 1;
+    }
+    let mut moved = true;
+    for name in ["inbox", "kept"] {
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        if dir.join(name).exists() {
+            moved = fs::rename(dir.join(name), archive.join(name)).is_ok() && moved;
+        }
+    }
+    if !moved {
+        eprintln!("Can't move everything to {}. Uploads are off now.", archive.display());
+        return 1;
+    }
+    finish(dir, settings, format!("What friends sent is off the map, and kept in {}", archive.display()).as_str())
+}
+
 #[unconfined]
 fn finish(dir: &Path, settings: &Settings, done: &str) -> i32 {
-    if private_folder(dir) && save_settings(dir, settings.open, settings.world.as_str(), &settings.map) {
+    if private_folder(dir) && save_settings(dir, settings.open, &settings.worlds, &settings.map) {
         println!("{}", done);
         0
     } else {
@@ -386,7 +420,10 @@ fn help() -> i32 {
     eprintln!("jm-map friends remove NAME       stop their uploads; --erase also takes theirs off the map");
     eprintln!("jm-map uploads status|on|off");
     eprintln!("jm-map uploads map mp/WORLD      which map they go on");
-    eprintln!("jm-map uploads accept-world      take the world that a friend's mod offered");
+    eprintln!("jm-map uploads world CODE        take land from this world too; the mod shows its code");
+    eprintln!("jm-map uploads world remove CODE");
+    eprintln!("jm-map uploads fresh             put everything sent so far in an archive and start again,");
+    eprintln!("                                 as when the Realm gets a new world");
     2
 }
 

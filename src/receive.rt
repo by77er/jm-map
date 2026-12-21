@@ -212,12 +212,6 @@ fn decide(dir: &Path, limits: &mut Limits, request: &Request) -> Next {
         None => None,
     };
     if !settings.open {
-        // How the owner sets the world: see `accept-world`.
-        if let (Some(_), Some(world)) = (&friend, request.world) {
-            if settings.world.is_empty() {
-                friends::offer_world(dir, world);
-            }
-        }
         return Next::Answer(refuse("404 Not Found", "not_open", "This server isn't taking uploads.", 0));
     }
     let path = match request.rest.split(|&c| c == b'?').next() {
@@ -245,7 +239,12 @@ fn decide(dir: &Path, limits: &mut Limits, request: &Request) -> Next {
     if let Some(wait) = wait {
         return Next::Answer(refuse("429 Too Many Requests", "slow_down", "Too many requests. Please wait.", wait));
     }
-    if request.world != Some(settings.world.as_bytes()) {
+    // `hello` may leave the world out, and look for it in the answer.
+    let known = match request.world {
+        Some(world) => settings.worlds.iter().any(|w| w.as_bytes() == world),
+        None => path == b"hello",
+    };
+    if !known {
         return Next::Answer(refuse("403 Forbidden", "wrong_world", "This map is of another world.", 0));
     }
     if path == b"hello" {
@@ -261,7 +260,14 @@ fn decide(dir: &Path, limits: &mut Limits, request: &Request) -> Next {
             None => String::new(),
         };
         json::quote(&mut body, map.as_str());
-        json::raw(&mut body, ",\"maxBody\":");
+        json::raw(&mut body, ",\"worlds\":[");
+        for (i, world) in settings.worlds.iter().enumerate() {
+            if i > 0 {
+                json::raw(&mut body, ",");
+            }
+            json::quote(&mut body, world.as_str());
+        }
+        json::raw(&mut body, "],\"maxBody\":");
         json::int(&mut body, i64::try_from(batch::MAX_BODY).unwrap_or(0));
         json::raw(&mut body, ",\"maxChunks\":");
         json::int(&mut body, i64::try_from(batch::MAX_CHUNKS).unwrap_or(0));
