@@ -6,8 +6,7 @@
 
 The log is {"instance": ..., "folder": ..., "screenshots": [entry, ...]}, where an
 entry is {"screenshot", "dimension", "x", "y", "z", "notes"}. A screenshot that shows no
-coordinates has only "screenshot" and "notes". Biomes aren't logged: the map takes them from the
-map mod's own data.
+coordinates has only "screenshot" and "notes".
 
 COORDS_FILE overrides where the JSON is. Nothing is written unless every entry is valid.
 """
@@ -34,9 +33,6 @@ def problems(log):
             continue
         name = e.get("screenshot")
         at = f"entry {i} ({name})"
-        if "biome" in e:
-            out.append(f"{at}: leave out biome, which the map takes from the map mod's data")
-            continue
         if set(e) not in (PLACED, UNPLACED):
             out.append(f"{at}: fields must be {sorted(PLACED)}, or only {sorted(UNPLACED)}")
             continue

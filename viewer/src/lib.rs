@@ -546,8 +546,6 @@ struct App {
     markers: Vec<Marker>,
     hovered: Option<usize>,
     selected: Option<usize>,
-    // Whether the open popup still wants the biome at its spot, which may have to load first.
-    biome_due: bool,
     search: String,
     biomes: Vec<BiomesJson>,
     // Regions whose biomes have been asked for, by dimension.
@@ -1462,7 +1460,6 @@ impl App {
             }
         }
         self.selected = i.filter(|&i| i < self.places.len());
-        self.biome_due = self.selected.is_some_and(|i| self.places[i].kind == Kind::Shot);
         self.dirty = true;
         let info: HtmlElement = element("info");
         let Some(i) = self.selected else {
@@ -1503,12 +1500,6 @@ impl App {
         if !p.sub.is_empty() {
             let _ = info.append_child(&el("div", "pop-sub", &p.sub));
         }
-        if p.kind == Kind::Shot {
-            let biome = el("div", "pop-sub", "");
-            biome.set_id("pop-biome");
-            biome.unchecked_ref::<HtmlElement>().set_hidden(true);
-            let _ = info.append_child(&biome);
-        }
         let there = match self.layers.get(self.current).map(|l| l.dim) {
             Some(Dim::Nether) => format!("Overworld ≈ {}, {}", p.x * 8, p.z * 8),
             Some(Dim::Overworld) => format!("Nether ≈ {}, {}", p.x.div_euclid(8), p.z.div_euclid(8)),
@@ -1537,20 +1528,6 @@ impl App {
         if changed {
             self.render_list();
         }
-    }
-
-    // Adds the biome at a screenshot's spot to its popup, once known; an unexplored spot gets none.
-    // It is the surface's, which a screenshot in a cave below may not share, so it says so.
-    fn name_biome(&mut self, me: &Rc<RefCell<App>>) {
-        if !self.biome_due {
-            return;
-        }
-        let Some((x, z)) = self.selected.and_then(|i| self.places.get(i)).map(|p| (p.x, p.z)) else { return };
-        let Some(name) = self.biome_at(me, x, z).filter(|n| !n.is_empty()) else { return };
-        self.biome_due = false;
-        let line: HtmlElement = element("pop-biome");
-        line.set_text_content(Some(&format!("Surface biome: {}", name)));
-        line.set_hidden(false);
     }
 
     // Keeps the popup over its pin as the map moves.
@@ -2030,7 +2007,6 @@ impl App {
             }
         }
         self.light_patch(me);
-        self.name_biome(me);
         let fading = match self.fading_from {
             Some((_, start)) => now() - start < FADE_MS,
             None => false,
@@ -2227,7 +2203,6 @@ pub async fn start() -> Result<(), JsValue> {
         markers: Vec::new(),
         hovered: None,
         selected: None,
-        biome_due: false,
         search: String::new(),
         biomes,
         cells: HashMap::new(),
