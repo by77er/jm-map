@@ -101,7 +101,7 @@ h1 { margin: 0; font-size: 16px; font-weight: 650; letter-spacing: 0.01em; white
   margin: 0 4px 6px; padding: 7px 10px; border-radius: 9px; outline: none;
   background: rgba(255, 255, 255, 0.05); border: 1px solid var(--line);
 }
-#search, #biome-search:focus { border-color: var(--accent-2); }
+#search:focus, #biome-search:focus { border-color: var(--accent-2); box-shadow: 0 0 0 1px var(--accent-2); }
 #place-list, #biome-list { list-style: none; margin: 0; padding: 0; overflow-y: auto; min-height: 0; scrollbar-width: thin; }
 .place {
   display: flex; align-items: center; gap: 10px; width: 100%; padding: 7px 8px;
