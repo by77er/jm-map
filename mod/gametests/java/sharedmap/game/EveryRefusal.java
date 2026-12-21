@@ -49,6 +49,7 @@ final class EveryRefusal {
     player.untilCollecting();
 
     land();
+    markers();
     switchedOff();
     worldRemoved(code);
     asksTooMuch();
@@ -75,6 +76,31 @@ final class EveryRefusal {
     player.go(server, Dimension.OVERWORLD, 202);
     player.game().waitTicks(200);
     allSent("and what's left of the overworld");
+  }
+
+  /** The player's marker, as the map server itself holds it. */
+  private void markers() throws IOException {
+    player.until("my marker is on the map", () -> players().contains("\"Tester\""));
+    String held = players();
+    Player.check(
+        held.contains("\"minecraft:overworld\"") && held.contains("\"everybody\":true"),
+        "where I am, for everybody: " + held);
+    server.runCommand("tp @a 40 202 40");
+    player.until("it follows me", () -> players().contains("\"x\":40"));
+    var on = Player.status().settings();
+    Player.mod().courier().configure(on.withShareLocation(false));
+    player.until("it goes when I switch it off", () -> players().equals("[]"));
+    Player.mod().courier().configure(on);
+    player.until("and comes back", () -> players().contains("\"Tester\""));
+    Player.LOG.info("the map holds {}", players());
+  }
+
+  private String players() {
+    try {
+      return map.run("players", "list").strip();
+    } catch (IOException e) {
+      throw new UncheckedIOException(e);
+    }
   }
 
   private void switchedOff() throws IOException {
