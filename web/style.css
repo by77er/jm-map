@@ -56,7 +56,7 @@ button, input, select { font: inherit; color: inherit; }
 /* Left column: title card, then places. */
 #left {
   position: absolute; top: var(--gap); left: var(--gap); z-index: 2;
-  width: 290px; max-height: calc(100% - 2 * var(--gap) - 96px);
+  width: 336px; max-height: calc(100% - 2 * var(--gap) - 96px);
   display: flex; flex-direction: column; gap: 10px;
 }
 #left .panel { position: relative; }
@@ -194,10 +194,7 @@ h1 { margin: 0; font-size: 16px; font-weight: 650; letter-spacing: 0.01em; white
   #left { width: auto; right: var(--gap); max-height: calc(100% - 150px); }
   /* Title over its controls, so the world name and the buttons each get the full width. */
   #title { padding: 10px; gap: 8px; }
-  #views { gap: 6px; }
   .seg button { padding: 8px 4px; font-size: 13px; }
-  .switch { min-height: 28px; }
-  #depth { height: 24px; }
   .logo { width: 28px; height: 28px; }
   #toggles { top: auto; bottom: var(--gap); right: 58px; left: auto; }
   .chip { padding: 6px 8px; font-size: 12.5px; }
@@ -205,7 +202,7 @@ h1 { margin: 0; font-size: 16px; font-weight: 650; letter-spacing: 0.01em; white
   #cursor-sub { display: none; }
 }
 
-/* What the map shows: world, dimension, map type, night and cave depth. */
+/* What the map shows: world, dimension, map type, overlay, night and cave depth. */
 [hidden] { display: none !important; }
 #views { display: flex; flex-direction: column; gap: 8px; }
 .seg { display: flex; gap: 2px; padding: 3px; background: rgba(255, 255, 255, 0.05); border: 1px solid var(--line); border-radius: 10px; }
@@ -216,18 +213,40 @@ h1 { margin: 0; font-size: 16px; font-weight: 650; letter-spacing: 0.01em; white
 .seg button:hover { color: var(--text); background: rgba(255, 255, 255, 0.05); }
 .seg button[aria-pressed="true"] { color: var(--text); background: rgba(255, 255, 255, 0.13); box-shadow: 0 1px 0 rgba(255, 255, 255, 0.07) inset; }
 .seg button:focus-visible { outline: 2px solid var(--accent-2); outline-offset: 1px; }
-.switch { display: flex; align-items: center; gap: 9px; font-size: 13px; cursor: pointer; user-select: none; padding: 2px 2px; }
+/* Two halves in line with the selectors above; all of a half is its switch. */
+#switches { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; }
+.switch {
+  position: relative; display: flex; align-items: center; gap: 6px; min-width: 0; min-height: 34px; padding: 0 6px;
+  font-size: 12.5px; white-space: nowrap; cursor: pointer; user-select: none; color: var(--muted);
+  background: rgba(255, 255, 255, 0.05); border: 1px solid var(--line); border-radius: 10px;
+  container-type: inline-size; transition: background 0.15s, color 0.15s, opacity 0.15s;
+}
+.switch:only-child, #over-row[hidden] + .switch { grid-column: 1 / -1; }
+.switch:hover { background: rgba(255, 255, 255, 0.08); }
+.switch:has(input:checked) { color: var(--text); }
+.switch:has(input:focus-visible) { outline: 2px solid var(--accent-2); outline-offset: 1px; }
+.switch:has(input:disabled) { opacity: 0.45; cursor: default; background: rgba(255, 255, 255, 0.05); }
 .switch input { position: absolute; opacity: 0; pointer-events: none; }
-.track { flex: none; position: relative; width: 30px; height: 18px; border-radius: 99px; background: rgba(255, 255, 255, 0.16); transition: background 0.15s; }
-.track::after { content: ""; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%; background: #e4e9f2; transition: translate 0.15s; }
+.switch-text { overflow: hidden; text-overflow: ellipsis; }
+/* Where "Overlay Overworld" has no room, both dimensions go without their name. */
+@container (max-width: 137px) { #over-name { display: none; } }
+@media (pointer: coarse), (max-width: 640px) { .switch { min-height: 44px; } }
+.track { flex: none; position: relative; width: 26px; height: 16px; border-radius: 99px; background: rgba(255, 255, 255, 0.16); transition: background 0.15s; }
+.track::after { content: ""; position: absolute; top: 2px; left: 2px; width: 12px; height: 12px; border-radius: 50%; background: #e4e9f2; transition: translate 0.15s; }
 .switch input:checked + .track { background: #6170e0; }
 #over:checked + .track { background: #a64dff; }
-.switch input:checked + .track::after { translate: 12px 0; }
-.switch input:focus-visible + .track { outline: 2px solid var(--accent-2); outline-offset: 2px; }
-.depth-head { display: flex; justify-content: space-between; align-items: baseline; font-size: 13px; margin-bottom: 2px; font-variant-numeric: tabular-nums; }
-#depth { width: 100%; margin: 4px 0 0; accent-color: var(--accent); cursor: pointer; }
-.depth-ends { display: flex; justify-content: space-between; font-size: 11px; }
-#depth:disabled { opacity: 0.45; cursor: default; }
+.switch input:checked + .track::after { translate: 10px 0; }
+/* A slider that opens below the switches, pushing what is under it down. */
+.slide { display: grid; grid-template-rows: 0fr; margin-top: -8px; visibility: hidden; opacity: 0; transition: grid-template-rows 0.2s ease, margin-top 0.2s ease, opacity 0.2s, visibility 0.2s; }
+.slide.open { grid-template-rows: 1fr; margin-top: 0; visibility: visible; opacity: 1; }
+.slide > div { min-height: 0; overflow: hidden; padding: 0 2px; }
+.slide-head { display: flex; justify-content: space-between; align-items: baseline; font-size: 13px; font-variant-numeric: tabular-nums; }
+.slide input { display: block; width: 100%; height: 24px; margin: 0; accent-color: var(--accent); cursor: pointer; }
+#over-alpha { accent-color: #a64dff; }
+.slide input:disabled { opacity: 0.45; cursor: default; }
+.slide-note { font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.slide-ends { display: flex; justify-content: space-between; }
+@media (prefers-reduced-motion: reduce) { .slide { transition: none; } }
 .fold.collapsed { flex: none; }
 .list-note { padding: 0 6px 4px; font-size: 12px; }
 #cursor-biome { font-weight: 600; }
@@ -236,9 +255,5 @@ h1 { margin: 0; font-size: 16px; font-weight: 650; letter-spacing: 0.01em; white
 #cursor-over, .over { color: #c79bff; }
 /* In place of the chunk and region, so the readout stays clear of the lists above it. */
 #cursor-over:not(:empty) ~ #cursor-sub { display: none; }
-#over-row { display: flex; align-items: center; gap: 12px; min-height: 24px; }
-#over-row .switch { flex: none; }
-#over-alpha { flex: 1; min-width: 0; margin: 0; height: 24px; accent-color: #a64dff; cursor: pointer; }
-#over-view { font-size: 12px; margin-top: -4px; }
 /* Points up, then turned towards the patch. */
 .arrow { flex: none; width: 14px; height: 14px; background: var(--accent-2); clip-path: polygon(50% 0, 100% 100%, 50% 74%, 0 100%); }

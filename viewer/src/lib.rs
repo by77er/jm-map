@@ -557,6 +557,8 @@ struct App {
     // Whether the dimension on the other side of the portals is drawn over this one, and how solid.
     over: bool,
     over_alpha: f64,
+    // Whether the surface is shown by night, also while another view hides it.
+    night: bool,
     cx: f64,
     cz: f64,
     scale: f64,
@@ -637,6 +639,14 @@ fn element<T: JsCast>(id: &str) -> T {
 // Fills a row of buttons, one of them pressed. The row hides itself when there's nothing to choose.
 fn segmented(id: &str, items: Vec<(String, bool)>) {
     let row: HtmlElement = element(id);
+    let old: Vec<Element> = std::iter::successors(row.first_element_child(), |b| b.next_element_sibling()).collect();
+    // The same buttons stay in place, so the one in use keeps the keyboard's focus.
+    if old.len() == items.len() && old.iter().zip(&items).all(|(b, (text, _))| b.get_attribute("data-value").as_ref() == Some(text)) {
+        for (b, (_, on)) in old.iter().zip(&items) {
+            let _ = b.set_attribute("aria-pressed", if *on { "true" } else { "false" });
+        }
+        return;
+    }
     row.set_inner_html("");
     for (text, on) in &items {
         let b = el("button", "", text);
@@ -646,6 +656,22 @@ fn segmented(id: &str, items: Vec<(String, bool)>) {
         let _ = row.append_child(&b);
     }
     row.set_hidden(items.len() < 2);
+}
+
+// Names a switch, and dims it while it has nothing to change.
+fn switch(id: &str, name: &str, on: bool, hint: &str) {
+    let input: HtmlInputElement = element(id);
+    input.set_disabled(!on);
+    let _ = input.set_attribute("aria-label", name);
+    let _ = input.set_attribute("aria-description", hint);
+    element::<HtmlElement>(&format!("{}-row", id)).set_title(hint);
+}
+
+// Opens or closes one of the sliders under the switches.
+fn open_slide(id: &str, open: bool) {
+    let slide: Element = element(id);
+    let _ = slide.set_attribute("class", if open { "slide open" } else { "slide" });
+    let _ = slide.toggle_attribute_with_force("inert", !open);
 }
 
 fn el(tag: &str, class: &str, text: &str) -> Element {
@@ -1942,7 +1968,15 @@ impl App {
     fn update_titles(&self) {
         let Some(layer) = self.layers.get(self.current) else { return };
         element::<HtmlElement>("world").set_inner_text(&layer.world_name);
-        element::<HtmlElement>("dim-label").set_inner_text(&layer.label);
+        let label = match self.over_layer() {
+            // The depth has its own line further down, and there is no room for both.
+            Some((i, _)) => {
+                let view = if let View::Slice(..) = layer.view { format!("{} · Caves", layer.dim.name()) } else { layer.label.clone() };
+                format!("{} · {} overlay", view, self.layers[i].dim.name())
+            }
+            None => layer.label.clone(),
+        };
+        element::<HtmlElement>("dim-label").set_inner_text(&label);
         doc().set_title(&format!("{} · Realm map", layer.world_name));
     }
 
@@ -1978,8 +2012,12 @@ impl App {
     fn remember_view(&mut self) {
         let Some(here) = self.layers.get(self.current) else { return };
         let (place, view) = ((here.world.clone(), here.dim), here.view);
-        if let View::Slice(from, _) = view {
-            self.last_slice.insert(place.clone(), from);
+        match view {
+            View::Slice(from, _) => {
+                self.last_slice.insert(place.clone(), from);
+            }
+            View::Day | View::Night => self.night = view == View::Night,
+            _ => {}
         }
         self.last_view.insert(place, view);
     }
@@ -2022,7 +2060,36 @@ impl App {
             self.last_view.insert((l.world.clone(), l.dim), l.view);
         }
         self.update_controls();
+        self.update_titles();
         self.refresh_places();
+    }
+
+    // The surface on screen that has both a day and a night picture, if any: this dimension's, or
+    // else the one laid over it.
+    fn surface(&self) -> Option<usize> {
+        let other = |i: usize| {
+            let l = &self.layers[i];
+            let twin = match l.view {
+                View::Day => View::Night,
+                View::Night => View::Day,
+                _ => return false,
+            };
+            self.layers.iter().any(|o| o.world == l.world && o.dim == l.dim && o.view == twin)
+        };
+        [Some(self.current), self.over_layer().map(|(i, _)| i)].into_iter().flatten().find(|&i| i < self.layers.len() && other(i))
+    }
+
+    fn set_night(&mut self, on: bool) {
+        let Some(i) = self.surface() else { return };
+        self.night = on;
+        if i == self.current {
+            self.choose("Surface", on, None);
+        } else {
+            let place = (self.layers[i].world.clone(), self.layers[i].dim);
+            self.last_view.insert(place, if on { View::Night } else { View::Day });
+            self.update_controls();
+            self.dirty = true;
+        }
     }
 
     // Draws the other dimension over this one, each of its blocks where a portal would put it.
@@ -2084,7 +2151,8 @@ impl App {
     }
 
     // Shows the controls for what the current world and dimension have: dimension buttons, map
-    // type buttons, a night switch for the surface and a depth slider for the caves.
+    // type buttons, the overlay and night switches, and the sliders that go with what is shown.
+    // The switches stay put in every view; one with nothing to change is dimmed.
     fn update_controls(&self) {
         let Some(here) = self.layers.get(self.current) else { return };
         let same_world: Vec<&Layer> = self.layers.iter().filter(|l| l.world == here.world).collect();
@@ -2100,12 +2168,17 @@ impl App {
         segmented("dims", dims.iter().map(|d| (d.name().to_string(), *d == here.dim)).collect());
 
         let other = self.other_layer().map(|(i, _)| &self.layers[i]);
-        element::<HtmlElement>("over-row").set_hidden(other.is_none());
-        element::<HtmlElement>("over-view").set_hidden(other.is_none() || !self.over);
-        element::<HtmlElement>("over-alpha").set_hidden(!self.over);
+        let name = other.map(|l| format!(" {}", l.dim.name())).unwrap_or_default();
+        element::<HtmlElement>("over-name").set_text_content(Some(&name));
+        let has_other = dims.len() > 1;
+        element::<HtmlElement>("over-row").set_hidden(!has_other);
+        switch("over", &format!("Overlay{}", name), other.is_some(), match other {
+            Some(_) => "Draws it where portals would lead, 8 Overworld blocks to 1 Nether block",
+            None => "Only the Overworld and the Nether can be laid over each other",
+        });
+        open_slide("over-slide", other.is_some() && self.over);
         if let Some(l) = other {
-            element::<HtmlElement>("over-label").set_inner_text(&format!("Overlay {}", l.dim.name()));
-            element::<HtmlElement>("over-view").set_inner_text(&format!("Showing {}", l.label));
+            element::<HtmlElement>("over-view").set_text_content(Some(&format!("Showing {}", l.label)));
         }
 
         let mut styles: Vec<&str> = Vec::new();
@@ -2118,23 +2191,25 @@ impl App {
         styles.sort_by_key(|s| order.iter().position(|o| o == s));
         segmented("styles", styles.iter().map(|s| (s.to_string(), *s == here.view.style())).collect());
 
-        let has = |v: View| here_too.iter().any(|l| l.view == v);
-        let surface = matches!(here.view, View::Day | View::Night);
-        element::<HtmlElement>("night-row").set_hidden(!(surface && has(View::Day) && has(View::Night)));
-        element::<HtmlInputElement>("night").set_checked(here.view == View::Night);
+        let has_night = same_world.iter().any(|l| l.view == View::Night);
+        element::<HtmlElement>("night-row").set_hidden(!has_night);
+        element::<HtmlElement>("switches").set_hidden(!has_other && !has_night);
+        let can = self.surface().is_some();
+        switch("night", "Night", can, if can { "Night (N)" } else { "Night only changes the Surface view" });
+        element::<HtmlInputElement>("night").set_checked(self.night);
 
         let slices = self.slices();
         let depth: HtmlInputElement = element("depth");
         if let View::Slice(from, to) = here.view {
             // With one slice saved so far, the slider shows where depth will be, but can't move.
-            element::<HtmlElement>("depth-row").set_hidden(false);
+            open_slide("depth-slide", true);
             depth.set_disabled(slices.len() < 2);
             depth.set_max(&(slices.len().saturating_sub(1)).to_string());
             depth.set_value(&slices.iter().position(|&s| s == (from, to)).unwrap_or(0).to_string());
             let _ = depth.set_attribute("aria-valuetext", &slice_text((from, to)));
             element::<HtmlElement>("depth-text").set_inner_text(&slice_text((from, to)));
         } else {
-            element::<HtmlElement>("depth-row").set_hidden(true);
+            open_slide("depth-slide", false);
         }
 
         let worlds: HtmlSelectElement = element("world-select");
@@ -2406,6 +2481,7 @@ pub async fn start() -> Result<(), JsValue> {
         fading_from: None,
         over: false,
         over_alpha: 0.5,
+        night: false,
         cx: hash.as_ref().map(|h| h.0).unwrap_or(0.0),
         cz: hash.as_ref().map(|h| h.1).unwrap_or(0.0),
         scale: hash.as_ref().map(|h| 2f64.powf(h.2)).unwrap_or(0.25),
@@ -2568,7 +2644,7 @@ pub async fn start() -> Result<(), JsValue> {
         listen(&target, "keydown", true, move |e: KeyboardEvent| {
             let typing = doc()
                 .active_element()
-                .map(|el| matches!(el.tag_name().as_str(), "INPUT" | "SELECT" | "TEXTAREA"))
+                .and_then(|el| el.matches("select, textarea, input:not([type=checkbox])").ok())
                 .unwrap_or(false);
             if typing || e.ctrl_key() || e.meta_key() || e.alt_key() {
                 return;
@@ -2590,8 +2666,8 @@ pub async fn start() -> Result<(), JsValue> {
                 }
                 "Escape" => a.select(None),
                 "n" | "N" => {
-                    let night = a.layers.get(a.current).map(|l| l.view == View::Night).unwrap_or(false);
-                    a.choose("Surface", !night, None);
+                    let night = a.night;
+                    a.set_night(!night);
                 }
                 "[" => a.step_depth(-1),
                 "]" => a.step_depth(1),
@@ -2707,7 +2783,11 @@ pub async fn start() -> Result<(), JsValue> {
         let target: &web_sys::EventTarget = input.as_ref();
         listen(target, "input", true, move |_: web_sys::Event| {
             let mut a = app.borrow_mut();
-            a.over_alpha = i2.value().parse::<f64>().unwrap_or(50.0) / 100.0;
+            let percent = i2.value().parse::<f64>().unwrap_or(50.0);
+            a.over_alpha = percent / 100.0;
+            let text = format!("{}%", percent);
+            element::<Element>("over-text").set_text_content(Some(&text));
+            let _ = i2.set_attribute("aria-valuetext", &text);
             a.dirty = true;
         });
     }
@@ -2734,7 +2814,7 @@ pub async fn start() -> Result<(), JsValue> {
                     }
                 }
             } else {
-                let night = a.layers.get(a.current).map(|l| l.view == View::Night).unwrap_or(false);
+                let night = a.night;
                 a.choose(&value, night, None);
             }
         });
@@ -2745,7 +2825,7 @@ pub async fn start() -> Result<(), JsValue> {
         let i2 = input.clone();
         let target: &web_sys::EventTarget = input.as_ref();
         listen(target, "change", true, move |_: web_sys::Event| {
-            app.borrow_mut().choose("Surface", i2.checked(), None);
+            app.borrow_mut().set_night(i2.checked());
         });
     }
     {
