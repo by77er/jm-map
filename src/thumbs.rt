@@ -8,7 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use crate::journeymap::Source;
+use crate::map::Map;
 use crate::png;
 
 const SIDE: usize = 512;
@@ -39,7 +39,7 @@ fn any_below(tiles: &[(i64, i64)], level: u32, x: i64, z: i64) -> bool {
 /// `tiles` are the layer's, listed once a request, so the pyramid visits only the quarters that have
 /// tiles below them rather than asking the file system about each of 4^level places.
 #[unconfined]
-fn ensure(map: &Source, layer: &[String], tiles: &[(i64, i64)], cache: &Path, level: u32, x: i64, z: i64) -> Option<(PathBuf, u64)> {
+fn ensure(map: &Map, layer: &[String], tiles: &[(i64, i64)], cache: &Path, level: u32, x: i64, z: i64) -> Option<(PathBuf, u64)> {
     if !any_below(tiles, level, x, z) {
         return None;
     }
@@ -95,7 +95,7 @@ fn ensure(map: &Source, layer: &[String], tiles: &[(i64, i64)], cache: &Path, le
 }
 
 #[unconfined]
-pub fn get(map: &Source, layer: &[String], cache: &Path, level: u32, x: i64, z: i64) -> Option<Vec<u8>> {
+pub fn get(map: &Map, layer: &[String], cache: &Path, level: u32, x: i64, z: i64) -> Option<Vec<u8>> {
     let tiles = map.tiles(layer);
     let (path, _) = ensure(map, layer, &tiles, cache, level, x, z)?;
     fs::read(&path).ok()

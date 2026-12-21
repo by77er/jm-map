@@ -29,13 +29,16 @@
 mod assets;
 mod batch;
 mod biomes;
+mod colors;
 mod coords;
+mod draw;
 mod friends;
 mod gzip;
 mod journeymap;
 mod journeymap_cache;
 mod json;
 mod live;
+mod map;
 mod model;
 mod nbt;
 mod png;
@@ -51,11 +54,11 @@ use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use journeymap::Source;
+use map::Map;
 
 #[derive(Drop)]
 struct Config {
-    map: Source,
+    map: Map,
     coords_file: PathBuf,
     cache_dir: PathBuf,
     uploads_dir: PathBuf,
@@ -474,10 +477,11 @@ fn handle(config: &Config, limits: &mut receive::Limits, mut stream: TcpStream) 
 
 #[unconfined]
 fn main() {
+    let cache_dir = PathBuf::from(setting("CACHE_DIR", format!("{}/.cache/jm-map", setting("HOME", ".")).as_str()));
     let config = Config {
-        map: Source::new(PathBuf::from(setting("JM_DATA", "./journeymap/data"))),
+        map: Map::new(PathBuf::from(setting("JM_DATA", "./journeymap/data")), &cache_dir),
         coords_file: PathBuf::from(setting("COORDS_FILE", "./minecraft-coordinates.json")),
-        cache_dir: PathBuf::from(setting("CACHE_DIR", format!("{}/.cache/jm-map", setting("HOME", ".")).as_str())),
+        cache_dir,
         uploads_dir: PathBuf::from(setting("UPLOADS_DIR", format!("{}/.local/share/jm-map/uploads", setting("HOME", ".")).as_str())),
     };
     if let Ok(words) = env::try_args() {
@@ -494,11 +498,16 @@ fn main() {
     eprintln!("jm-map: listening on http://{}", address);
     let (map, cache) = (config.map.clone(), config.cache_dir.clone());
     std::thread::spawn_detached(move || biomes::keep(map, cache));
+    let paint = match assets::find(b"colors.txt") {
+        Some((text, _)) => String::from_utf8(text).unwrap_or(String::new()),
+        None => String::new(),
+    };
     let uploads = config.uploads_dir.clone();
+    let mut drawer = draw::Drawer::new(config.map.clone(), config.cache_dir.clone(), uploads.clone(), colors::Colors::read(paint.as_str()));
     std::thread::spawn_detached(move || loop {
-        if !uploads::merge_some(&uploads) {
-            std::thread::sleep(Duration::from_secs(1));
-        }
+        uploads::merge_some(&uploads);
+        drawer.round();
+        std::thread::sleep(Duration::from_secs(1));
     });
     let mut limits = receive::Limits::new();
     for stream in listener.incoming() {

@@ -14,10 +14,11 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, UNIX_EPOCH};
 
-use crate::journeymap::Source;
+use crate::map::Map;
+use crate::draw;
 use crate::json;
 use crate::model;
-use crate::model::{Names, Reading, CELLS, CELL_SIDE as SIDE};
+use crate::model::{BiomeRegion, Names, Reading, CELLS, CELL_SIDE as SIDE};
 
 /// No chunk comes near this unpacked; real ones are some 100 KiB.
 const MAX_CHUNK: usize = 2 * 1024 * 1024;
@@ -31,9 +32,14 @@ const TRIES: u32 = 3;
 struct Region {
     x: i64,
     z: i64,
-    /// When the file read had last changed.
+    /// When the file read had last changed, or 0 if there is none.
     when: u64,
+    /// The same for what friends sent.
+    over: u64,
     tries: u32,
+    /// What the map mod's file holds.
+    under: Vec<u8>,
+    /// That with what friends sent over it.
     cells: Vec<u8>,
     /// Which cells belong to a finished patch.
     finished: Vec<bool>,
@@ -263,37 +269,51 @@ fn changed(path: &Path) -> Option<u64> {
     u64::try_from(since.as_millis()).ok()
 }
 
-/// Reads one region if its file changed, and says whether it did.
+/// Reads one region if one of its files changed, and says whether it did.
 #[unconfined]
-fn update(d: &mut Dimension, x: i64, z: i64, file: &Path, map: &Source, out: &Path, names: &mut Names, buffer: &mut Vec<u8>) -> bool {
-    // Taken before the file is read, so a change during the reading shows up next time.
-    let Some(when) = changed(file) else {
-        return false;
-    };
+fn update(d: &mut Dimension, region: &BiomeRegion, map: &Map, out: &Path, names: &mut Names, buffer: &mut Vec<u8>) -> bool {
+    let (x, z) = (region.x, region.z);
+    // Taken before the files are read, so a change during the reading shows up next time.
+    let when = region.file.as_ref().and_then(|f| changed(f)).unwrap_or(0);
+    let over = region.over.as_ref().and_then(|f| changed(f)).unwrap_or(0);
     let known = d.regions.iter().position(|r| r.x == x && r.z == z);
     let mut tries: u32 = 0;
+    let mut read = when != 0;
     if let Some(r) = known.and_then(|i| d.regions.get(i)) {
         if r.when == when {
-            if r.tries == 0 || r.tries >= TRIES {
-                return false;
-            }
+            read = when != 0 && r.tries != 0 && r.tries < TRIES;
             tries = r.tries;
         }
-    }
-    let Ok(bytes) = fs::read(file) else {
+        if !read && r.when == when && r.over == over {
+            return false;
+        }
+    } else if when == 0 && over == 0 {
         return false;
+    }
+    let (mut under, old) = match known.and_then(|i| d.regions.get(i)) {
+        Some(r) => (r.under.clone(), r.cells.clone()),
+        None => (vec![0u8; CELLS], vec![0u8; CELLS]),
     };
-    let old = known.and_then(|i| d.regions.get(i)).map(|r| r.cells.clone()).unwrap_or(vec![0u8; CELLS]);
-    let mut cells = old.clone();
-    let reading = map.read_biomes(&bytes, &mut cells, names, buffer);
-    tries = match reading {
-        Reading::Whole => 0,
-        _ => tries.saturating_add(1),
-    };
-    if tries == TRIES {
-        match reading {
-            Reading::Unknown(format) => eprintln!("biomes: {} is in a format this doesn't know ({}), so its new areas get no biomes", file.display(), format),
-            _ => eprintln!("biomes: some chunks of {} can't be read", file.display()),
+    if let (true, Some(file)) = (read, &region.file) {
+        let Ok(bytes) = fs::read(file) else {
+            return false;
+        };
+        let reading = map.read_biomes(&bytes, &mut under, names, buffer);
+        tries = match reading {
+            Reading::Whole => 0,
+            _ => tries.saturating_add(1),
+        };
+        if tries == TRIES {
+            match reading {
+                Reading::Unknown(format) => eprintln!("biomes: {} is in a format this doesn't know ({}), so its new areas get no biomes", file.display(), format),
+                _ => eprintln!("biomes: some chunks of {} can't be read", file.display()),
+            }
+        }
+    }
+    let mut cells = under.clone();
+    if let (true, Some(file)) = (over != 0, &region.over) {
+        if let Ok(bytes) = fs::read(file) {
+            draw::read_biome_cells(&bytes, &mut cells, names);
         }
     }
     save(&out.join(format!("{},{}.json", x, z).as_str()), &region_json(&cells, names));
@@ -308,23 +328,34 @@ fn update(d: &mut Dimension, x: i64, z: i64, file: &Path, map: &Source, out: &Pa
     match known.and_then(|i| d.regions.get_mut(i)) {
         Some(r) => {
             r.when = when;
+            r.over = over;
             r.tries = tries;
+            r.under = under;
             r.cells = cells;
         }
-        None => d.regions.push(Region { x, z, when, tries, cells, finished: vec![false; CELLS] }),
+        None => d.regions.push(Region { x, z, when, over, tries, under, cells, finished: vec![false; CELLS] }),
     }
     true
 }
 
 /// Keeps the index current for as long as the server runs.
 #[unconfined]
-pub fn keep(map: Source, cache: PathBuf) {
+pub fn keep(map: Map, cache: PathBuf) {
     let mut names = Names::new();
     let mut dimensions: Vec<Dimension> = Vec::new();
     let mut buffer = vec![0u8; MAX_CHUNK];
     loop {
         let mut fresh = false;
-        for region in map.biome_regions() {
+        let mut regions = map.biome_regions();
+        // Regions that only friends had seen, once what they sent is taken away.
+        for d in dimensions.iter() {
+            for r in d.regions.iter() {
+                if r.over != 0 && !regions.iter().any(|g| g.x == r.x && g.z == r.z && g.path == d.path) {
+                    regions.push(BiomeRegion { path: d.path.clone(), x: r.x, z: r.z, file: None, over: None });
+                }
+            }
+        }
+        for region in regions.iter() {
             let mut out = cache.join("biomes");
             for part in region.path.iter() {
                 out.push(part.as_str());
@@ -337,7 +368,7 @@ pub fn keep(map: Source, cache: PathBuf) {
                 }
             };
             if let Some(d) = dimensions.get_mut(at) {
-                fresh = update(d, region.x, region.z, &region.file, &map, &out, &mut names, &mut buffer) || fresh;
+                fresh = update(d, region, &map, &out, &mut names, &mut buffer) || fresh;
             }
         }
         if fresh {

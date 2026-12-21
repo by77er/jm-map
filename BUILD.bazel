@@ -6,6 +6,7 @@ load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
 genrule(
     name = "assets",
     srcs = [
+        "src/colors.txt",
         "//viewer",
         "//web:index.html",
         "//web:style.css",
@@ -22,7 +23,8 @@ genrule(
             /=$(location //web:index.html) \
             /style.css=$(location //web:style.css) \
             /pkg/viewer.js=$$js \
-            /pkg/viewer_bg.wasm=$$wasm
+            /pkg/viewer_bg.wasm=$$wasm \
+            colors.txt=$(location src/colors.txt)
     """,
     tools = ["//tools:embed.sh"],
 )

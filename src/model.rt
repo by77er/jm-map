@@ -69,7 +69,10 @@ pub struct BiomeRegion {
     pub path: Vec<String>,
     pub x: i64,
     pub z: i64,
-    pub file: PathBuf,
+    /// The map mod's file, if it has one.
+    pub file: Option<PathBuf>,
+    /// What friends sent of it (draw.rt), which goes over that.
+    pub over: Option<PathBuf>,
 }
 
 /// Biome cells along a region's side, 4×4 blocks each, and in a region.

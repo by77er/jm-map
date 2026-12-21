@@ -79,6 +79,33 @@ impl Source {
         out
     }
 
+    /// Where draw.rt keeps the biomes that friends sent of a region. `path` ends in "biomes".
+    pub fn biome_file(&self, path: &[String], x: i64, z: i64) -> PathBuf {
+        self.folder(path).join(format!("{},{}.cells", x, z).as_str())
+    }
+
+    /// Every region that has such a file.
+    #[unconfined]
+    pub fn drawn_biomes(&self) -> Vec<BiomeRegion> {
+        let mut out = Vec::new();
+        for layer in self.layers() {
+            if layer.path.last().map(|v| v.as_str()) != Some("biome") {
+                continue;
+            }
+            let mut path = layer.path.clone();
+            path.pop();
+            let dimension = path.clone();
+            path.push(String::from("biomes"));
+            for &(x, z) in layer.tiles.iter() {
+                let over = self.biome_file(&path, x, z);
+                if over.exists() {
+                    out.push(BiomeRegion { path: dimension.clone(), x, z, file: None, over: Some(over) });
+                }
+            }
+        }
+        out
+    }
+
     /// Reads what a biome region's file holds into its cells. `buffer` is space to unpack in.
     pub fn read_biomes(&self, file: &[u8], cells: &mut Vec<u8>, names: &mut Names, buffer: &mut Vec<u8>) -> Reading {
         journeymap_cache::read(file, cells, names, buffer)
@@ -159,7 +186,7 @@ fn find_caches(dir: &Path, path: &mut Vec<String>, out: &mut Vec<BiomeRegion>) {
         if child.name.as_str() == "chunk_cache" {
             for file in children(&child.path) {
                 if let Some((x, z)) = journeymap_cache::region_name(file.name.as_str()) {
-                    out.push(BiomeRegion { path: path.clone(), x, z, file: file.path.clone() });
+                    out.push(BiomeRegion { path: path.clone(), x, z, file: Some(file.path.clone()), over: None });
                 }
             }
             continue;

@@ -30,3 +30,30 @@ Disable the scheduled task, and have Prism run the scripts around the game
 Either way, `start.sh` keeps its `wsl.exe` open while it serves, since WSL stops the
 distribution once nothing is attached. Logs go to `~/.config/jm-map/` (`play.log`,
 `server.log`, `cloudflared.log`).
+
+## Letting friends add to the map
+
+Friends with the Fabric mod can send the land they see. The server draws it into the same views,
+under whatever JourneyMap has drawn more recently. The map shows no names. Uploads are off until
+they are turned on. The first time:
+
+```
+jm-map uploads map mp/The~Hood~of~Sunnyvale     # the folder in JourneyMap's data they add to
+jm-map friends add NAME                         # prints where the key is; send that file's text privately
+jm-map uploads on
+jm-map uploads accept-world                     # once a mod with a working key has connected
+```
+
+`accept-world` ties the map to the world that the first mod reported, so land from another world is
+refused. Accept it only when that was a mod on this Realm.
+
+| Command | |
+| --- | --- |
+| `jm-map friends list` | who can upload, and how much they have sent |
+| `jm-map friends remove NAME` | their key stops working at once; what they sent stays |
+| `jm-map friends remove NAME --erase` | and what they sent goes too |
+| `jm-map uploads status` / `on` / `off` | off refuses all uploads; what was sent stays on the map |
+
+None of these needs a restart. Everything is in `~/.local/share/jm-map/uploads`, or `UPLOADS_DIR`;
+nothing in it is served. The drawn tiles are in the cache folder's `drawn`, and are made again if
+deleted. `tools/colors.py` makes the blocks' colours from the mod's export of the game's textures.

@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, UNIX_EPOCH};
 
-use crate::journeymap::Source;
+use crate::map::Map;
 use crate::json;
 use crate::model;
 
@@ -46,7 +46,7 @@ struct Seen {
 }
 
 #[unconfined]
-fn look(map: &Source, coords: &Path, areas: &Path) -> Seen {
+fn look(map: &Map, coords: &Path, areas: &Path) -> Seen {
     let mut tiles = HashMap::new();
     for layer in map.layers() {
         let mut start = Vec::new();
@@ -71,7 +71,7 @@ fn look(map: &Source, coords: &Path, areas: &Path) -> Seen {
 
 /// Sends events to one open map until it goes away.
 #[unconfined]
-pub fn serve(mut stream: TcpStream, map: Source, coords: PathBuf, areas: PathBuf) {
+pub fn serve(mut stream: TcpStream, map: Map, coords: PathBuf, areas: PathBuf) {
     let mut seen = look(&map, &coords, &areas);
     let mut quiet: u32 = 0;
     loop {
@@ -88,6 +88,17 @@ pub fn serve(mut stream: TcpStream, map: Source, coords: PathBuf, areas: PathBuf
                 out.extend_from_slice(key.as_bytes());
                 json::raw(&mut out, ",\"v\":");
                 json::int(&mut out, i64::try_from(when).unwrap_or(0));
+                json::raw(&mut out, "}\n\n");
+            }
+        }
+        // A tile that is gone, as when what a friend sent is taken away: the page asks for it
+        // again and finds nothing.
+        for (key, &when) in seen.tiles.iter() {
+            if !now.tiles.contains_key(key) {
+                json::raw(&mut out, "event: tile\ndata: ");
+                out.extend_from_slice(key.as_bytes());
+                json::raw(&mut out, ",\"v\":");
+                json::int(&mut out, i64::try_from(when.saturating_add(1)).unwrap_or(0));
                 json::raw(&mut out, "}\n\n");
             }
         }

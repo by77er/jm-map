@@ -1,0 +1,87 @@
+//! The whole map: the map mod's own tiles, and over them the tiles that draw.rt makes where friends
+//! sent something. A drawn tile already has the mod's tile underneath in it, so one of the two is
+//! served, never both. Without uploads this is the mod's map and nothing else.
+
+use std::path::{Path, PathBuf};
+
+use crate::journeymap::Source;
+use crate::model::{BiomeRegion, Layer, Names, Reading, Waypoint};
+
+#[derive(Drop, Clone)]
+pub struct Map {
+    pub under: Source,
+    /// The drawn tiles, in folders like the mod's.
+    pub drawn: Source,
+}
+
+impl Map {
+    pub fn new(data: PathBuf, cache: &Path) -> Map {
+        Map { under: Source::new(data), drawn: Source::new(cache.join("drawn")) }
+    }
+
+    #[unconfined]
+    pub fn layers(&self) -> Vec<Layer> {
+        let mut out = self.under.layers();
+        for layer in self.drawn.layers() {
+            match out.iter().position(|l| l.path == layer.path) {
+                Some(i) => {
+                    if let Some(l) = out.get_mut(i) {
+                        add(&mut l.tiles, &layer.tiles);
+                    }
+                }
+                None => out.push(layer),
+            }
+        }
+        out
+    }
+
+    #[unconfined]
+    pub fn waypoints(&self) -> Vec<Waypoint> {
+        self.under.waypoints()
+    }
+
+    /// The regions a layer has tiles for.
+    #[unconfined]
+    pub fn tiles(&self, layer: &[String]) -> Vec<(i64, i64)> {
+        let mut out = self.under.tiles(layer);
+        add(&mut out, &self.drawn.tiles(layer));
+        out
+    }
+
+    /// Where a layer's tile is, if it exists.
+    #[unconfined]
+    pub fn tile_file(&self, layer: &[String], x: i64, z: i64) -> PathBuf {
+        let drawn = self.drawn.tile_file(layer, x, z);
+        if drawn.exists() { drawn } else { self.under.tile_file(layer, x, z) }
+    }
+
+    /// Every region whose biomes the mod has kept or friends have sent.
+    #[unconfined]
+    pub fn biome_regions(&self) -> Vec<BiomeRegion> {
+        let mut out = self.under.biome_regions();
+        for region in self.drawn.drawn_biomes() {
+            match out.iter().position(|r| r.x == region.x && r.z == region.z && r.path == region.path) {
+                Some(i) => {
+                    if let Some(r) = out.get_mut(i) {
+                        r.over = region.over;
+                    }
+                }
+                None => out.push(region),
+            }
+        }
+        out
+    }
+
+    /// Reads what a biome region's file holds into its cells. `buffer` is space to unpack in.
+    pub fn read_biomes(&self, file: &[u8], cells: &mut Vec<u8>, names: &mut Names, buffer: &mut Vec<u8>) -> Reading {
+        self.under.read_biomes(file, cells, names, buffer)
+    }
+}
+
+fn add(tiles: &mut Vec<(i64, i64)>, more: &[(i64, i64)]) {
+    for t in more.iter() {
+        if !tiles.contains(t) {
+            tiles.push(*t);
+        }
+    }
+}

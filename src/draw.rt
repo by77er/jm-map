@@ -1,0 +1,805 @@
+//! Draws what friends sent (uploads.rt) into tiles like the map mod's, in the cache folder's
+//! `drawn`. A tile is the mod's own tile with the uploaded columns painted over it, in the way
+//! JourneyMap 6 paints: the shading, night light, water and height colours below were measured from
+//! its tiles, so the two meet without a visible seam.
+//!
+//! Beside each tile are two small files: <x>,<z>.from says what it was drawn from, so a tile is
+//! drawn again only when that changes, and <x>,<z>.under remembers when JourneyMap last redrew each
+//! chunk, as it counts as newer than an older upload.
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+use crate::batch::Place;
+use crate::colors::{Color, Colors, Tint, Tints};
+use crate::friends;
+use crate::json;
+use crate::map::Map;
+use crate::model;
+use crate::model::{CELLS, CELL_SIDE};
+use crate::png;
+use crate::uploads;
+use crate::uploads::{Column, Sheet};
+
+/// Raise this to have every tile drawn again.
+const VERSION: &str = "1";
+const SIDE: usize = 512;
+/// The grid of heights has two more columns to the west and rows to the north, from the regions
+/// there, as a block's shade depends on them. One more column and row on the other sides stay empty.
+const GRID: usize = 515;
+const NOWHERE: i64 = i64::MIN;
+
+/// JourneyMap's colours for the height map, for every 5 blocks up from 0, for every 4 down from
+/// it, and for water every 10 up and every 4 down.
+const LAND: [u32; 64] = [
+    0x010c02, 0x041105, 0x071609, 0x0a1b0c, 0x0d200f, 0x102513, 0x132a16, 0x162f19, 0x19341c, 0x1b3a20, 0x1e3f23,
+    0x214426, 0x24492a, 0x274e2d, 0x2a5330, 0x2d5834, 0x375f41, 0x41674d, 0x4b6e5a, 0x557567, 0x5f7c73, 0x698480,
+    0x738b8d, 0x7c929a, 0x8699a6, 0x90a1b3, 0x9aa8c0, 0xa4afcc, 0xaeb6d9, 0xb8bee6, 0xc2c5f2, 0xccccff, 0xcccfff,
+    0xccd2ff, 0xccd6ff, 0xccd9ff, 0xccdcff, 0xccdfff, 0xcce2ff, 0xcce5ff, 0xcce9ff, 0xccecff, 0xccefff, 0xccf2ff,
+    0xccf5ff, 0xccf9ff, 0xccfcff, 0xccffff, 0xcfffff, 0xd2ffff, 0xd6ffff, 0xd9ffff, 0xdcffff, 0xdfffff, 0xe2ffff,
+    0xe5ffff, 0xe9ffff, 0xecffff, 0xefffff, 0xf2ffff, 0xf5ffff, 0xf9ffff, 0xfcffff, 0xffffff,
+];
+const LAND_BELOW: [u32; 16] = [
+    0xf2e6c9, 0xecdbb4, 0xe5cf9f, 0xdec38a, 0xd6b676, 0xcda863, 0xc39a52, 0xb88b43, 0xab7c37, 0x9d6d2d, 0x8d5e25,
+    0x7c501f, 0x6a421a, 0x583515, 0x452910, 0x331e0a,
+];
+const WATER: [u32; 32] = [
+    0x000040, 0x02024e, 0x03035d, 0x05056b, 0x070779, 0x080887, 0x0a0a96, 0x0b0ba4, 0x1a1aaa, 0x2a2aaf, 0x3939b5,
+    0x4848bb, 0x5757c0, 0x6767c6, 0x7676cc, 0x8585d2, 0x9494d7, 0xa4a4dd, 0xb3b3e3, 0xc2c2e8, 0xd1d1ee, 0xd7d7f0,
+    0xddddf2, 0xe2e2f4, 0xe8e8f6, 0xeeeef9, 0xf4f4fb, 0xf9f9ff, 0xf9f9ff, 0xf9f9ff, 0xf9f9ff, 0xf9f9ff,
+];
+const WATER_BELOW: [u32; 16] = [
+    0x001414, 0x001c1d, 0x002426, 0x002c30, 0x003439, 0x003d43, 0x00464d, 0x004f57, 0x0a5961, 0x16636b, 0x226d75,
+    0x2e787f, 0x3b8389, 0x498e94, 0x57999e, 0x66a4a9,
+];
+
+/// Lava on the height and biome maps.
+const LAVA: Color = [212, 90, 18];
+
+fn unpack(c: u32) -> Color {
+    [i64::from(c.wrapping_shr(16) & 255), i64::from(c.wrapping_shr(8) & 255), i64::from(c & 255)]
+}
+
+/// How a layer's columns are painted.
+#[derive(Drop, Clone, Copy)]
+enum Look {
+    Day,
+    Night,
+    Topo,
+    Biome,
+    Caves,
+    NetherCaves,
+}
+
+/// One region's columns from everyone, the newest of each, and how high the land is there and just
+/// beside it.
+#[derive(Drop)]
+struct Land {
+    sheet: Sheet,
+    /// The top of each column, with any fluid; GRID × GRID.
+    top: Vec<i64>,
+    /// The same without trees.
+    ground: Vec<i64>,
+}
+
+/// The height of a column's top, with any fluid above it.
+fn top(c: &Column) -> i64 {
+    i64::from(c.height).wrapping_add(i64::from(c.depth))
+}
+
+/// Where a region's column x, z is: which chunk, and which column of it.
+fn place(x: usize, z: usize) -> (usize, usize) {
+    ((z / 16).wrapping_mul(32).wrapping_add(x / 16), (z % 16).wrapping_mul(16).wrapping_add(x % 16))
+}
+
+fn column(sheet: &Sheet, x: usize, z: usize) -> Option<&Column> {
+    let (chunk, at) = place(x, z);
+    match sheet.chunks.get(chunk)? {
+        Some(columns) => columns.get(at).filter(|c| c.time != 0),
+        None => None,
+    }
+}
+
+fn cell(x: usize, z: usize) -> usize {
+    z.wrapping_mul(GRID).wrapping_add(x)
+}
+
+/// Copies heights of a sheet into the grids: `count` columns and rows from `from`, to `to`.
+fn copy_heights(sheet: &Sheet, from: (usize, usize), to: (usize, usize), count: (usize, usize), tops: &mut Vec<i64>, grounds: &mut Vec<i64>) {
+    for z in 0..count.1 {
+        for x in 0..count.0 {
+            let Some(c) = column(sheet, from.0.wrapping_add(x), from.1.wrapping_add(z)) else {
+                continue;
+            };
+            let at = cell(to.0.wrapping_add(x), to.1.wrapping_add(z));
+            if let Some(slot) = tops.get_mut(at) {
+                *slot = top(c);
+            }
+            if let Some(slot) = grounds.get_mut(at) {
+                *slot = if c.fluid == 0 { i64::from(c.ground) } else { top(c) };
+            }
+        }
+    }
+}
+
+/// The height at a cell, or `own` where nobody has been.
+fn high(grid: &[i64], at: usize, own: i64) -> i64 {
+    match grid.get(at) {
+        Some(&h) if h != NOWHERE => h,
+        _ => own,
+    }
+}
+
+const ONE: i64 = 1_000_000;
+
+/// How much higher a column is than others near it: over ONE if it is higher. JourneyMap divides
+/// heights, which only makes sense above 0; below that this goes by the difference.
+fn slope(grid: &[i64], at: usize, back: &[usize]) -> i64 {
+    let own = high(grid, at, 0);
+    let mut sum: i64 = 0;
+    let mut count: i64 = 0;
+    for &b in back {
+        let other = high(grid, at.wrapping_sub(b), own);
+        let ratio = if own > 0 && other > 0 {
+            own.wrapping_mul(ONE).checked_div(other).unwrap_or(ONE)
+        } else {
+            ONE.wrapping_add(own.wrapping_sub(other).wrapping_mul(ONE / 64))
+        };
+        sum = sum.wrapping_add(ratio);
+        count = count.wrapping_add(1);
+    }
+    sum.checked_div(count).unwrap_or(ONE)
+}
+
+/// North, west and north-west.
+const NEAR: [usize; 3] = [GRID, 1, GRID + 1];
+/// The five two steps off in that direction.
+const FAR: [usize; 5] = [GRID * 2 + 2, GRID * 2, 2, GRID * 2 + 1, GRID + 2];
+
+/// How bright the slope of the land makes a column, in millionths.
+fn shade(grid: &[i64], at: usize) -> i64 {
+    let near = slope(grid, at, &NEAR);
+    let f = if near < ONE {
+        near.wrapping_mul(65) / 100
+    } else if near > ONE {
+        near.wrapping_mul(12) / 10
+    } else {
+        let far = slope(grid, at, &FAR);
+        if far > ONE {
+            1_050_000
+        } else if far < ONE {
+            950_000
+        } else {
+            ONE
+        }
+    };
+    std::cmp::min(std::cmp::max(f, 200_000), 1_700_000)
+}
+
+/// A colour in thousandths, shaded. Shadows are bluish.
+fn shaded(c: Color, f: i64) -> Color {
+    let [r, g, b] = c;
+    let warm = if f < ONE { f.wrapping_mul(85) / 100 } else { f };
+    [r.wrapping_mul(warm) / 1000, g.wrapping_mul(warm) / 1000, b.wrapping_mul(f) / 1000]
+}
+
+/// Lit by `light` of 150, and with the night sky's blue unless `dark`.
+fn lit(c: Color, light: i64, dark: bool) -> Color {
+    let [r, g, b] = c;
+    let sky = if dark { 0 } else { b.wrapping_mul(102) / 1000 };
+    [r.wrapping_mul(light) / 150, g.wrapping_mul(light) / 150, (b.wrapping_mul(light) / 150).wrapping_add(sky)]
+}
+
+/// The colour of a column from above, before any light. The second answer says it is shallow water.
+fn surface_color(c: &Column, block: Color, biome: &Tints) -> (Color, bool) {
+    if c.fluid == 0 {
+        return (block, false);
+    }
+    let [r, g, b] = biome.water;
+    let water = [r.wrapping_mul(698) / 1000, g.wrapping_mul(698) / 1000, b.wrapping_mul(698) / 1000];
+    if c.depth >= 8 {
+        return (water, false);
+    }
+    // The bed shows through, darker the deeper it is.
+    let bed = 15i64.wrapping_sub(i64::from(c.depth));
+    let mut out = [0i64; 3];
+    for ((slot, w), b) in out.iter_mut().zip(water).zip(block) {
+        *slot = w.wrapping_mul(85).wrapping_add(b.wrapping_mul(bed)) / 100;
+    }
+    (out, true)
+}
+
+/// The step of the height map that a height is on, and its colour.
+fn height_step(h: i64, wet: bool) -> (i64, Color) {
+    let (every, up, down): (i64, &[u32], &[u32]) = if wet { (10, &WATER, &WATER_BELOW) } else { (5, &LAND, &LAND_BELOW) };
+    let (step, list, i) = if h >= 0 {
+        let i = h.checked_div(every).unwrap_or(0);
+        (i, up, i)
+    } else {
+        let i = (-1i64).wrapping_sub(h) / 4;
+        ((-1i64).wrapping_sub(i), down, i)
+    };
+    let last = list.len().saturating_sub(1);
+    let color = list.get(std::cmp::min(usize::try_from(i).unwrap_or(0), last)).copied().unwrap_or(0);
+    (step, unpack(color))
+}
+
+/// The height map's colour for a column.
+fn height_color(land: &Land, at: usize, wet: bool) -> Color {
+    let own = high(&land.ground, at, 0);
+    let (step, color) = height_step(own, wet);
+    // A line where the land steps down to the next colour, and a shadow below it.
+    let mut below = false;
+    for other in [at.wrapping_sub(1), at.wrapping_sub(GRID), at.wrapping_add(1), at.wrapping_add(GRID)] {
+        let there = height_step(high(&land.ground, other, own), wet).0;
+        if there < step {
+            return if wet { [0, 0, 221] } else { [63, 37, 11] };
+        }
+        below = below || there > step;
+    }
+    if below {
+        let [r, g, b] = color;
+        return [r.wrapping_mul(85) / 100, g.wrapping_mul(85) / 100, b.wrapping_mul(85) / 100];
+    }
+    color
+}
+
+/// What the biome map shows of a column. The Nether's biomes go by their fog there.
+fn biome_color(c: &Column, leaves: bool, biome: &str, tints: &Tints) -> Color {
+    match biome.strip_prefix("minecraft:").unwrap_or(biome) {
+        "nether_wastes" => return [51, 8, 8],
+        "warped_forest" => return [26, 5, 26],
+        "crimson_forest" => return [51, 3, 3],
+        "basalt_deltas" => return [104, 95, 112],
+        "soul_sand_valley" => return [27, 71, 69],
+        _ => {}
+    }
+    if c.fluid == 1 {
+        tints.water
+    } else if c.fluid == 2 {
+        LAVA
+    } else if leaves {
+        tints.foliage
+    } else {
+        tints.grass
+    }
+}
+
+fn byte(n: i64) -> u8 {
+    u8::try_from(std::cmp::max(n, 0)).unwrap_or(255)
+}
+
+/// When JourneyMap last redrew each chunk of a tile, as far as this has noticed, and what the
+/// chunk looked like. A time of 0 means it hasn't changed since this first looked.
+#[derive(Drop)]
+struct Under {
+    chunks: Vec<(u64, i64)>,
+}
+
+impl Under {
+    #[unconfined]
+    fn load(file: &Path) -> Option<Under> {
+        let bytes = fs::read(file).ok()?;
+        if bytes.len() != 16384 {
+            return None;
+        }
+        let mut chunks = Vec::with_capacity(1024);
+        for part in bytes.chunks(16) {
+            let mut n = [0u64; 2];
+            for (slot, eight) in n.iter_mut().zip(part.chunks(8)) {
+                for &b in eight {
+                    *slot = slot.wrapping_shl(8) | u64::from(b);
+                }
+            }
+            chunks.push((n[0], i64::try_from(n[1]).unwrap_or(0)));
+        }
+        Some(Under { chunks })
+    }
+
+    fn bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(16384);
+        for (hash, time) in self.chunks.iter() {
+            out.extend_from_slice(&hash.to_be_bytes());
+            out.extend_from_slice(&time.to_be_bytes());
+        }
+        out
+    }
+}
+
+/// Compares a tile of JourneyMap's with how it was before.
+fn look_under(image: &png::Image, before: Option<Under>, changed: i64) -> Under {
+    let mut hashes = vec![0xcbf29ce484222325u64; 1024];
+    for (i, &b) in image.rgba.iter().enumerate() {
+        let (x, z) = ((i / 4) % SIDE, i / 4 / SIDE);
+        if let Some(h) = hashes.get_mut(place(x, z).0) {
+            *h = (*h ^ u64::from(b)).wrapping_mul(0x100000001b3);
+        }
+    }
+    let mut chunks = Vec::with_capacity(1024);
+    for (i, hash) in hashes.into_iter().enumerate() {
+        let time = match &before {
+            Some(b) => match b.chunks.get(i) {
+                Some(&(old, time)) if old == hash => time,
+                _ => changed,
+            },
+            None => 0,
+        };
+        chunks.push((hash, time));
+    }
+    Under { chunks }
+}
+
+#[unconfined]
+fn changed(path: &Path) -> i64 {
+    let since = match fs::metadata(path).and_then(|m| m.modified()) {
+        Ok(time) => time.duration_since(UNIX_EPOCH),
+        Err(_) => return 0,
+    };
+    match since {
+        Ok(s) => i64::try_from(s.as_millis()).unwrap_or(0),
+        Err(_) => 0,
+    }
+}
+
+/// Writes a file whole, or not at all, and not if it is the same already.
+#[unconfined]
+fn save(file: &Path, body: &[u8]) -> bool {
+    if let Ok(old) = fs::read(file) {
+        if old.as_slice() == body {
+            return true;
+        }
+    }
+    let Some(dir) = file.parent() else {
+        return false;
+    };
+    let part = file.with_extension("part");
+    fs::create_dir_all(dir).is_ok() && fs::write(&part, body).is_ok() && fs::rename(&part, file).is_ok()
+}
+
+/// Which region of which layer: its dimension, place, x and z.
+type Key = (String, Place, i64, i64);
+
+/// The kept files of each region, from every friend, each with when it changed.
+type Files = HashMap<Key, Vec<(PathBuf, i64)>>;
+
+/// Everyone's columns of a region, the newest of each.
+#[unconfined]
+fn gather(files: &Files, key: &Key) -> Option<Sheet> {
+    let mut out: Option<Sheet> = None;
+    for (file, _) in files.get(key)?.iter() {
+        let Ok(bytes) = fs::read(file) else {
+            continue;
+        };
+        let Some(sheet) = Sheet::read(&bytes) else {
+            continue;
+        };
+        match &mut out {
+            Some(all) => all.lay_all(&sheet),
+            None => out = Some(sheet),
+        }
+    }
+    out
+}
+
+#[unconfined]
+fn gather_land(files: &Files, key: &Key) -> Option<Land> {
+    let sheet = gather(files, key)?;
+    let mut tops = vec![NOWHERE; GRID * GRID];
+    let mut ground = vec![NOWHERE; GRID * GRID];
+    copy_heights(&sheet, (0, 0), (2, 2), (SIDE, SIDE), &mut tops, &mut ground);
+    let last = SIDE - 2;
+    for (dx, dz, from, to, count) in [
+        (-1i64, 0i64, (last, 0), (0, 2), (2, SIDE)),
+        (0, -1, (0, last), (2, 0), (SIDE, 2)),
+        (-1, -1, (last, last), (0, 0), (2, 2)),
+    ] {
+        let beside = (key.0.clone(), key.1, key.2.wrapping_add(dx), key.3.wrapping_add(dz));
+        if let Some(sheet) = gather(files, &beside) {
+            copy_heights(&sheet, from, to, count, &mut tops, &mut ground);
+        }
+    }
+    Some(Land { sheet, top: tops, ground })
+}
+
+/// Paints one tile: the mod's tile, if there is one, and the land over it.
+fn paint(land: &Land, look: Look, colors: &Colors, sky: Option<&Sheet>, below: Option<(&png::Image, &Under)>) -> png::Image {
+    let sheet = &land.sheet;
+    let paints: Vec<crate::colors::Paint> = sheet.blocks.iter().map(|b| colors.block(b.as_str())).collect();
+    let tints: Vec<Tints> = sheet.biomes.iter().map(|b| colors.biome(b.as_str())).collect();
+    let mut rgba: Vec<u8> = Vec::with_capacity(SIDE * SIDE * 4);
+    let caves = match look {
+        Look::Caves | Look::NetherCaves => true,
+        _ => false,
+    };
+    for z in 0..SIDE {
+        for x in 0..SIDE {
+            let mut under = [0u8; 4];
+            let mut redrawn: i64 = 0;
+            if let Some((image, known)) = below {
+                let from = z.wrapping_mul(SIDE).wrapping_add(x).wrapping_mul(4);
+                if let Some(pixel) = image.rgba.get(from..) {
+                    for (slot, &b) in under.iter_mut().zip(pixel.iter()) {
+                        *slot = b;
+                    }
+                }
+                redrawn = known.chunks.get(place(x, z).0).map(|c| c.1).unwrap_or(0);
+            }
+            // JourneyMap paints a cave map black where it saw only rock, and clear where it saw
+            // nothing at all. Neither hides what a friend saw.
+            let [ur, ug, ub, ua] = under;
+            let seen = ua != 0 && !(caves && ur == 0 && ug == 0 && ub == 0);
+            let c = match column(sheet, x, z) {
+                Some(c) if !(seen && redrawn > c.time) => c,
+                _ => {
+                    // Rock beside a cave that someone saw is black, as in JourneyMap's cave maps.
+                    let visited = match sheet.chunks.get(place(x, z).0) {
+                        Some(Some(_)) => true,
+                        _ => false,
+                    };
+                    rgba.extend_from_slice(&if caves && visited && ua == 0 { [0, 0, 0, 255] } else { under });
+                    continue;
+                }
+            };
+            let at = cell(x.wrapping_add(2), z.wrapping_add(2));
+            let tint = match tints.get(usize::from(c.biome)) {
+                Some(&t) => t,
+                None => colors.biome(""),
+            };
+            let block = match paints.get(usize::from(c.block)) {
+                Some(p) => p.in_biome(&tint),
+                None => [127, 127, 127],
+            };
+            let color = match look {
+                Look::Topo if c.fluid == 2 => LAVA,
+                Look::Topo => height_color(land, at, c.fluid == 1),
+                // Lava glows, and is as bright on any slope.
+                Look::Day if c.fluid == 2 => [200, 98, 24],
+                Look::Night | Look::Caves | Look::NetherCaves if c.fluid == 2 => [198, 84, 19],
+                Look::Biome => {
+                    // Not those of a fixed colour, such as birch leaves.
+                    let leaves = match paints.get(usize::from(c.block)) {
+                        Some(p) => match p.tint {
+                            Tint::Foliage => true,
+                            _ => false,
+                        },
+                        None => false,
+                    };
+                    let biome = sheet.biomes.get(usize::from(c.biome)).map(|b| b.as_str()).unwrap_or("");
+                    biome_color(c, leaves, biome, &tint)
+                }
+                _ => {
+                    let (plain, shallow) = surface_color(c, block, &tint);
+                    let thousandths = shaded(plain, shade(&land.top, at));
+                    let light = i64::from(c.light).wrapping_mul(10);
+                    // Outdoors, the cave map has half the day's light.
+                    let outdoors = caves
+                        && match sky.and_then(|s| column(s, x, z)) {
+                            Some(s) => i64::from(c.height) >= i64::from(s.ground),
+                            None => false,
+                        };
+                    let [r, g, b] = match look {
+                        Look::NetherCaves => lit(thousandths, std::cmp::max(light, 20), true),
+                        Look::Day => [r106(thousandths[0]), r106(thousandths[1]), r106(thousandths[2])],
+                        _ if outdoors => [r106(thousandths[0]) / 2, r106(thousandths[1]) / 2, r106(thousandths[2]) / 2],
+                        _ => lit(thousandths, std::cmp::max(light, if shallow { 37 } else { 35 }), false),
+                    };
+                    [r / 1000, g / 1000, b / 1000]
+                }
+            };
+            for v in color {
+                rgba.push(byte(v));
+            }
+            rgba.push(255);
+        }
+    }
+    png::Image { width: SIDE, height: SIDE, rgba }
+}
+
+/// Daylight is a little brighter than the colours are.
+fn r106(n: i64) -> i64 {
+    n.wrapping_mul(106) / 100
+}
+
+/// What the drawer remembers between rounds: what each tile was last drawn from.
+#[derive(Drop)]
+pub struct Drawer {
+    map: Map,
+    cache: PathBuf,
+    uploads: PathBuf,
+    colors: Colors,
+    from: HashMap<PathBuf, String>,
+}
+
+impl Drawer {
+    pub fn new(map: Map, cache: PathBuf, uploads: PathBuf, colors: Colors) -> Drawer {
+        Drawer { map, cache, uploads, colors, from: HashMap::new() }
+    }
+
+    /// Draws every tile whose sources changed, and takes away those that have none any more.
+    #[unconfined]
+    pub fn round(&mut self) {
+        let world = friends::settings(&self.uploads).map;
+        let mut files: Files = HashMap::new();
+        if world.len() == 2 {
+            for friend in friends::list(&self.uploads) {
+                for k in uploads::kept(&self.uploads, friend.id.as_str()) {
+                    let when = changed(&k.file);
+                    let key = (k.dimension, k.place, k.x, k.z);
+                    match files.get_mut(&key) {
+                        Some(list) => list.push((k.file, when)),
+                        None => {
+                            files.insert(key, vec![(k.file, when)]);
+                        }
+                    }
+                }
+            }
+        }
+        let mut keys: Vec<Key> = files.keys().map(|k| k.clone()).collect();
+        // The surface first, as that is what most people look at.
+        keys.sort_by_key(|k| (k.1 != Place::Surface, k.2, k.3));
+        for key in keys.iter() {
+            self.layer(&world, &files, key);
+        }
+        self.nether_biomes(&world, &files);
+        self.clear(&world, &files);
+    }
+
+    /// The folders of a view.
+    fn folders(world: &[String], dimension: &str, view: &str) -> Vec<String> {
+        let mut out = world.to_vec();
+        out.push(String::from(dimension));
+        out.push(String::from(view));
+        out
+    }
+
+    /// Whether tiles drawn from `sources` are still right; if not, it remembers that they will be.
+    #[unconfined]
+    fn fresh(&mut self, first: &Path, sources: &str) -> bool {
+        let file = first.with_extension("from");
+        if !self.from.contains_key(&file) {
+            if let Ok(old) = fs::read_to_string(&file) {
+                self.from.insert(file.clone(), old);
+            }
+        }
+        match self.from.get(&file) {
+            Some(old) => old.as_str() == sources,
+            None => false,
+        }
+    }
+
+    #[unconfined]
+    fn done(&mut self, first: &Path, sources: String) {
+        let file = first.with_extension("from");
+        if save(&file, sources.as_bytes()) {
+            self.from.insert(file, sources);
+        }
+    }
+
+    #[unconfined]
+    fn layer(&mut self, world: &[String], files: &Files, key: &Key) {
+        let (dimension, place, x, z) = (key.0.as_str(), key.1, key.2, key.3);
+        let nether = dimension == "the_nether";
+        let slice = match place {
+            Place::Surface => String::new(),
+            Place::Slice(n) => format!("{}", n),
+        };
+        let views: Vec<(&str, Look)> = match place {
+            Place::Surface => vec![("day", Look::Day), ("night", Look::Night), ("topo", Look::Topo), ("biome", Look::Biome)],
+            Place::Slice(_) if nether => vec![(slice.as_str(), Look::NetherCaves)],
+            Place::Slice(_) => vec![(slice.as_str(), Look::Caves)],
+        };
+        let mut sources = String::from(VERSION);
+        for (dx, dz) in [(0i64, 0i64), (-1, 0), (0, -1), (-1, -1)] {
+            sources.push_str(";");
+            if let Some(list) = files.get(&(key.0.clone(), place, x.wrapping_add(dx), z.wrapping_add(dz))) {
+                for (file, when) in list.iter() {
+                    // The friend's id is in the file's path, so removing one changes this too.
+                    sources.push_str(format!("{}@{} ", crate::sha256::short(file), when).as_str());
+                }
+            }
+        }
+        for (view, _) in views.iter() {
+            let below = self.map.under.tile_file(&Drawer::folders(world, dimension, view), x, z);
+            sources.push_str(format!(";{}", changed(&below)).as_str());
+        }
+        let Some((first, _)) = views.first() else {
+            return;
+        };
+        let first = self.map.drawn.tile_file(&Drawer::folders(world, dimension, first), x, z);
+        if self.fresh(&first, sources.as_str()) {
+            return;
+        }
+        let Some(land) = gather_land(files, key) else {
+            return;
+        };
+        let sky = match place {
+            Place::Slice(_) if !nether => gather(files, &(key.0.clone(), Place::Surface, x, z)),
+            _ => None,
+        };
+        for (view, look) in views.iter() {
+            let folders = Drawer::folders(world, dimension, view);
+            if !self.tile(&land, *look, sky.as_ref(), &folders, x, z) {
+                return;
+            }
+        }
+        if let Place::Surface = place {
+            let file = self.map.drawn.biome_file(&Drawer::folders(world, dimension, "biomes"), x, z);
+            if !save(&file, &biome_cells(&land.sheet)) {
+                return;
+            }
+        }
+        self.done(&first, sources);
+    }
+
+    /// Draws one tile, and says whether it did.
+    #[unconfined]
+    fn tile(&self, land: &Land, look: Look, sky: Option<&Sheet>, folders: &[String], x: i64, z: i64) -> bool {
+        let below = self.map.under.tile_file(folders, x, z);
+        let file = self.map.drawn.tile_file(folders, x, z);
+        let memory = file.with_extension("under");
+        let when = changed(&below);
+        let mut image: Option<(png::Image, Under)> = None;
+        if when != 0 {
+            // JourneyMap may be writing it at this moment. Then the next round tries again.
+            let Ok(bytes) = fs::read(&below) else {
+                return false;
+            };
+            let Some(picture) = png::decode(&bytes) else {
+                return false;
+            };
+            if picture.width == SIDE && picture.height == SIDE {
+                let under = look_under(&picture, Under::load(&memory), when);
+                if !save(&memory, &under.bytes()) {
+                    return false;
+                }
+                image = Some((picture, under));
+            }
+        }
+        let picture = paint(land, look, &self.colors, sky, image.as_ref().map(|(p, u)| (p, u)));
+        let saved = match png::encode(&picture) {
+            Some(bytes) => save(&file, &bytes),
+            None => false,
+        };
+        if !saved {
+            eprintln!("draw: can't write {}", file.display());
+        }
+        saved
+    }
+
+    /// The Nether has no surface layer, so its biome map comes from all of its caves together.
+    #[unconfined]
+    fn nether_biomes(&mut self, world: &[String], files: &Files) {
+        let mut regions: Vec<(i64, i64)> = Vec::new();
+        for k in files.keys() {
+            if k.0.as_str() == "the_nether" && !regions.contains(&(k.2, k.3)) {
+                regions.push((k.2, k.3));
+            }
+        }
+        for (x, z) in regions {
+            let mut slices: Vec<&Key> = files.keys().filter(|k| k.0.as_str() == "the_nether" && k.2 == x && k.3 == z).collect();
+            slices.sort_by_key(|k| match k.1 {
+                Place::Surface => 0,
+                Place::Slice(n) => n,
+            });
+            let folders = Drawer::folders(world, "the_nether", "biome");
+            let mut sources = format!("{};{}", VERSION, changed(&self.map.under.tile_file(&folders, x, z)));
+            for k in slices.iter() {
+                for (file, when) in files.get(*k).map(|l| l.as_slice()).unwrap_or(&[]).iter() {
+                    sources.push_str(format!(";{}@{}", crate::sha256::short(file), when).as_str());
+                }
+            }
+            let first = self.map.drawn.tile_file(&folders, x, z);
+            if self.fresh(&first, sources.as_str()) {
+                continue;
+            }
+            let mut all = Sheet::new();
+            for k in slices.iter() {
+                if let Some(sheet) = gather(files, *k) {
+                    all.lay_all(&sheet);
+                }
+            }
+            let cells = biome_cells(&all);
+            let land = Land { sheet: all, top: Vec::new(), ground: Vec::new() };
+            let file = self.map.drawn.biome_file(&Drawer::folders(world, "the_nether", "biomes"), x, z);
+            if self.tile(&land, Look::Biome, None, &folders, x, z) && save(&file, &cells) {
+                self.done(&first, sources);
+            }
+        }
+    }
+
+    /// Takes away drawn tiles that nobody's uploads are in any more, so the mod's own show again.
+    #[unconfined]
+    fn clear(&mut self, world: &[String], files: &Files) {
+        for layer in self.map.drawn.layers() {
+            let (dimension, view) = match (layer.path.get(2), layer.path.get(3)) {
+                (Some(d), Some(v)) if layer.path.len() == 4 => (d.clone(), v.clone()),
+                _ => continue,
+            };
+            let here = layer.path.get(..2) == Some(world);
+            let nether = dimension.as_str() == "the_nether";
+            for &(x, z) in layer.tiles.iter() {
+                let wanted = here
+                    && match json::small_int(view.as_bytes()) {
+                        Some(n) => files.contains_key(&(dimension.clone(), Place::Slice(n), x, z)),
+                        None if nether => files.keys().any(|k| k.0 == dimension && k.2 == x && k.3 == z),
+                        None => files.contains_key(&(dimension.clone(), Place::Surface, x, z)),
+                    };
+                if wanted {
+                    continue;
+                }
+                let tile = self.map.drawn.tile_file(&layer.path, x, z);
+                let from = tile.with_extension("from");
+                let _ = fs::remove_file(&from);
+                self.from.remove(&from);
+                let _ = fs::remove_file(tile.with_extension("under"));
+                // The thumbnails above it go too. They would look current, as the mod's tile that
+                // shows again is older than they are.
+                for _ in 0..2 {
+                    let _ = fs::remove_file(&tile);
+                    let mut dir = self.cache.clone();
+                    for part in layer.path.iter() {
+                        dir.push(part.as_str());
+                    }
+                    for level in 1..7u32 {
+                        let name = format!("{},{}.png", x.wrapping_shr(level), z.wrapping_shr(level));
+                        let _ = fs::remove_file(dir.join(format!("{}", level).as_str()).join(name.as_str()));
+                    }
+                }
+                if view.as_str() == "biome" {
+                    if let Some(above) = layer.path.get(..3) {
+                        let mut path = above.to_vec();
+                        path.push(String::from("biomes"));
+                        let _ = fs::remove_file(self.map.drawn.biome_file(&path, x, z));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The biome of each 4×4 cell, for the biome index: how many names, each with its length before it,
+/// then a byte a cell that counts them from 1.
+fn biome_cells(sheet: &Sheet) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(CELLS);
+    let count = std::cmp::min(sheet.biomes.len(), 255);
+    out.push(u8::try_from(count).unwrap_or(0));
+    for name in sheet.biomes.iter().take(count) {
+        let bytes = name.as_bytes().get(..std::cmp::min(name.len(), 255)).unwrap_or(b"");
+        out.push(u8::try_from(bytes.len()).unwrap_or(0));
+        out.extend_from_slice(bytes);
+    }
+    for i in 0..CELLS {
+        // The column in the middle of the cell.
+        let x = (i % CELL_SIDE).wrapping_mul(4).wrapping_add(2);
+        let z = (i / CELL_SIDE).wrapping_mul(4).wrapping_add(2);
+        out.push(match column(sheet, x, z) {
+            Some(c) => c.biome.checked_add(1).unwrap_or(0),
+            None => 0,
+        });
+    }
+    out
+}
+
+/// Reads such a file into the cells it has something for.
+pub fn read_biome_cells(bytes: &[u8], cells: &mut Vec<u8>, names: &mut model::Names) -> Option<()> {
+    let count = *bytes.first()?;
+    let mut rest = bytes.get(1..)?;
+    let mut numbers: Vec<u8> = vec![0];
+    for _ in 0..count {
+        let n = usize::from(*rest.first()?);
+        numbers.push(names.number(rest.get(1..)?.get(..n)?));
+        rest = rest.get(1..)?.get(n..)?;
+    }
+    if rest.len() != CELLS {
+        return None;
+    }
+    for (cell, &b) in cells.iter_mut().zip(rest.iter()) {
+        let number = numbers.get(usize::from(b)).copied().unwrap_or(0);
+        if number != 0 {
+            *cell = number;
+        }
+    }
+    Some(())
+}

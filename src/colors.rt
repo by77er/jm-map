@@ -1,0 +1,114 @@
+//! What colour a block has on the map, from colors.txt, which is built into the program (see
+//! tools/colors.py for where it comes from). Its lines are:
+//!
+//!   b <block or state> <rrggbb> [g|f|d]      the biome's grass, foliage or dry foliage tints it
+//!   t <biome> <grass> <foliage> <dry foliage> <water>
+
+use std::collections::HashMap;
+
+pub type Color = [i64; 3];
+
+#[derive(Drop, Clone, Copy)]
+pub enum Tint {
+    None,
+    Grass,
+    Foliage,
+    Dry,
+}
+
+#[derive(Drop, Clone, Copy)]
+pub struct Paint {
+    pub color: Color,
+    pub tint: Tint,
+}
+
+#[derive(Drop, Clone, Copy)]
+pub struct Tints {
+    pub grass: Color,
+    pub foliage: Color,
+    pub dry: Color,
+    pub water: Color,
+}
+
+#[derive(Drop)]
+pub struct Colors {
+    blocks: HashMap<String, Paint>,
+    biomes: HashMap<String, Tints>,
+}
+
+fn hex(word: &str) -> Color {
+    let mut out = [0i64; 3];
+    for (slot, two) in out.iter_mut().zip(word.as_bytes().chunks(2)) {
+        for &c in two {
+            let digit = if c >= b'a' { c.wrapping_sub(b'a').wrapping_add(10) } else { c.wrapping_sub(b'0') };
+            *slot = slot.wrapping_mul(16).wrapping_add(i64::from(digit & 15));
+        }
+    }
+    out
+}
+
+/// The name without the game's prefix.
+fn short(name: &str) -> &str {
+    name.strip_prefix("minecraft:").unwrap_or(name)
+}
+
+impl Colors {
+    pub fn read(text: &str) -> Colors {
+        let mut out = Colors { blocks: HashMap::new(), biomes: HashMap::new() };
+        for line in text.lines() {
+            let words: Vec<&str> = line.split(' ').collect();
+            match words.as_slice() {
+                ["b", name, color, rest @ ..] => {
+                    let tint = match rest {
+                        ["g"] => Tint::Grass,
+                        ["f"] => Tint::Foliage,
+                        ["d"] => Tint::Dry,
+                        _ => Tint::None,
+                    };
+                    out.blocks.insert(String::from(*name), Paint { color: hex(color), tint });
+                }
+                ["t", name, grass, foliage, dry, water] => {
+                    let tints = Tints { grass: hex(grass), foliage: hex(foliage), dry: hex(dry), water: hex(water) };
+                    out.biomes.insert(String::from(*name), tints);
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// A block's colour, by its full state or else by its name. One nobody knows is grey.
+    pub fn block(&self, state: &str) -> Paint {
+        let state = short(state);
+        if let Some(&paint) = self.blocks.get(state) {
+            return paint;
+        }
+        let name = state.split('[').next().unwrap_or(state);
+        match self.blocks.get(name) {
+            Some(&paint) => paint,
+            None => Paint { color: [127, 127, 127], tint: Tint::None },
+        }
+    }
+
+    pub fn biome(&self, name: &str) -> Tints {
+        match self.biomes.get(short(name)) {
+            Some(&tints) => tints,
+            // The plains'.
+            None => Tints { grass: [145, 189, 89], foliage: [119, 171, 47], dry: [163, 117, 70], water: [63, 118, 228] },
+        }
+    }
+}
+
+impl Paint {
+    pub fn in_biome(&self, biome: &Tints) -> Color {
+        let tint = match self.tint {
+            Tint::None => return self.color,
+            Tint::Grass => biome.grass,
+            Tint::Foliage => biome.foliage,
+            Tint::Dry => biome.dry,
+        };
+        let [r, g, b] = self.color;
+        let [tr, tg, tb] = tint;
+        [r.wrapping_mul(tr) / 255, g.wrapping_mul(tg) / 255, b.wrapping_mul(tb) / 255]
+    }
+}

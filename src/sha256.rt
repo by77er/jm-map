@@ -97,6 +97,12 @@ pub fn hex(bytes: &[u8]) -> String {
     }
 }
 
+/// A short name for a file, which doesn't tell where it is.
+pub fn short(file: &std::path::Path) -> String {
+    let hash = hash(format!("{}", file.display()).as_bytes());
+    hex(hash.get(..8).unwrap_or(&[]))
+}
+
 /// Whether two texts are the same, taking as long whichever bytes differ.
 pub fn same(a: &[u8], b: &[u8]) -> bool {
     let mut differ: u8 = if a.len() == b.len() { 0 } else { 1 };
