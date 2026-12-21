@@ -326,6 +326,10 @@ fn collect(v: &Value, world: &str, out: &mut Vec<Waypoint>, depth: usize) {
                 if is_off(v.get("settings").and_then(|s| s.get("enable"))) || is_off(v.get("enable")) {
                     return;
                 }
+                // The map is public, so a name ending in "(private)" keeps a waypoint in the game only.
+                if name.ends_with("(private)") {
+                    return;
+                }
                 let y = at.get("y").and_then(|n| n.num()).unwrap_or(64);
                 let mut dims = strings(v.get("dimensions"));
                 if dims.is_empty() {
