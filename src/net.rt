@@ -73,8 +73,19 @@ pub struct Upload {
     pub server: String,
     /// It has one of the few seats for uploads until it is answered.
     pub seat: Seat,
-    /// It says where the player is, and isn't land.
-    pub place: bool,
+    pub kind: Kind,
+    /// Whether the body is gzip.
+    pub gzip: bool,
+}
+
+/// What a body that is read holds.
+#[derive(Drop, Clone, Copy, PartialEq)]
+pub enum Kind {
+    Land,
+    /// Where the player is.
+    Place,
+    /// Which layers the server already has.
+    Have,
 }
 
 /// What a worker is asked.

@@ -27,8 +27,6 @@ pub struct Place {
     pub z: i64,
     /// Whole degrees, 0 to 359: 0 south, 90 west, as in the game.
     pub yaw: i64,
-    /// For everybody to see, not only signed-in people.
-    pub everybody: bool,
 }
 
 #[derive(Drop, Clone)]
@@ -68,12 +66,12 @@ pub fn read(body: &[u8]) -> Result<Place, &'static str> {
     else {
         return Err("x, y, z and yaw must be whole numbers in range.");
     };
-    let everybody = match value.get("everybody") {
-        None => false,
-        Some(json::Value::Bool(b)) => *b,
+    // Older mods say whether everybody may see it. Everybody may: what the map shows is public.
+    match value.get("everybody") {
+        None | Some(json::Value::Bool(_)) => {}
         Some(_) => return Err("everybody must be true or false."),
-    };
-    Ok(Place { dimension, x, y, z, yaw, everybody })
+    }
+    Ok(Place { dimension, x, y, z, yaw })
 }
 
 impl Players {
@@ -138,7 +136,6 @@ pub fn for_owner(players: &Players, dir: &Store, now: i64) -> Vec<u8> {
             json::raw(&mut out, key);
             json::int(&mut out, n);
         }
-        json::raw(&mut out, if m.place.everybody { ",\"everybody\":true" } else { ",\"everybody\":false" });
         json::raw(&mut out, ",\"age\":");
         json::int(&mut out, now.saturating_sub(m.at));
         json::raw(&mut out, "}");

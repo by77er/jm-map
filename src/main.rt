@@ -55,6 +55,7 @@ mod coords;
 mod draw;
 mod friends;
 mod gzip;
+mod have;
 mod json;
 mod log;
 mod map;
@@ -428,11 +429,9 @@ fn handle(config: &Config, stream: TcpStream, head: Vec<u8>, rest: Vec<u8>) -> O
     if words.len() == 3 && method == b"GET" && bare == b"/api/events" {
         let start = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store, no-transform\r\nX-Accel-Buffering: no\r\nX-Content-Type-Options: nosniff\r\n\r\nretry: 5000\n\n";
         log::note("200 /api/events (open)");
-        // Nobody can sign in yet, so every viewer gets what everybody may see.
-        let friend = false;
         let mut out = start.as_bytes().to_vec();
-        out.extend_from_slice(&watch::players_now(&config.players, &config.store, friend));
-        return Order::Send(stream, out, if friend { Then::FollowFriend } else { Then::Follow });
+        out.extend_from_slice(&watch::players_now(&config.players, &config.store));
+        return Order::Send(stream, out, Then::Follow);
     }
     let (response, is_head) = if words.len() != 3 {
         (text("400 Bad Request", "bad request"), false)

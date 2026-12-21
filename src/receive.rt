@@ -16,7 +16,8 @@ use crate::json;
 use crate::log;
 use crate::players;
 use crate::players::Players;
-use crate::net::{Order, Seat, Then, Upload};
+use crate::have;
+use crate::net::{Kind, Order, Seat, Then, Upload};
 use crate::store::Store;
 use crate::uploads;
 use crate::uploads::Taken;
@@ -166,8 +167,8 @@ enum Next {
     Answer(Answer),
     /// Read this many bytes of chunks, from this friend and of this server.
     Body(String, String, usize),
-    /// The same for where the friend is.
-    Place(String, String, usize),
+    /// The same for where the friend is, or which layers the server has.
+    Small(Kind, String, String, usize),
 }
 
 /// Answers a request, or has its body read. `start` is what of the body came with the head.
@@ -180,20 +181,20 @@ pub fn handle(dir: &Store, limits: &Limits, players: &Players, request: &Request
         };
     match decide(dir, limits, players, request) {
         Next::Answer(answer) => send(stream, &answer, if has_body { Then::Leave } else { Then::Close }),
-        // Such a small body has nearly always come with the head.
-        Next::Place(friend, server, length) if start.len() == length => {
-            let answer = place(dir, players, friend.as_str(), server.as_str(), &start);
+        // Such a small body has often come with the head.
+        Next::Small(kind, friend, server, length) if start.len() == length => {
+            let answer = small(dir, players, kind, friend.as_str(), server.as_str(), request.encoding.is_some(), &start);
             send(stream, &answer, Then::Close)
         }
-        Next::Place(friend, server, length) => match Seat::take(&limits.placing, MAX_PLACING) {
-            Some(seat) => Order::Read(stream, Upload { friend, server, seat, place: true }, start, length),
+        Next::Small(kind, friend, server, length) => match Seat::take(&limits.placing, MAX_PLACING) {
+            Some(seat) => Order::Read(stream, Upload { friend, server, seat, kind, gzip: request.encoding.is_some() }, start, length),
             None => {
                 let answer = refuse("429 Too Many Requests", "slow_down", "The server is busy.", 2);
                 send(stream, &answer, Then::Leave)
             }
         },
         Next::Body(friend, server, length) => match Seat::take(&limits.arriving, MAX_ARRIVING) {
-            Some(seat) => Order::Read(stream, Upload { friend, server, seat, place: false }, start, length),
+            Some(seat) => Order::Read(stream, Upload { friend, server, seat, kind: Kind::Land, gzip: true }, start, length),
             None => {
                 let answer = refuse("429 Too Many Requests", "slow_down", "The server is busy with other uploads.", 2);
                 send(stream, &answer, Then::Leave)
@@ -281,11 +282,12 @@ fn decide(dir: &Store, limits: &Limits, players: &Players, request: &Request) ->
         json::int(&mut body, i64::try_from(batch::MAX_BODY).unwrap_or(0));
         json::raw(&mut body, ",\"maxChunks\":");
         json::int(&mut body, i64::try_from(batch::MAX_CHUNKS).unwrap_or(0));
-        json::raw(&mut body, ",\"features\":[\"position\"]}");
+        json::raw(&mut body, ",\"features\":[\"position\",\"have\"]}");
         return Next::Answer(Answer { status: "200 OK", wait: 0, body });
     }
     let position = path == b"position";
-    if path != b"chunks" && !position {
+    let asking = path == b"have";
+    if path != b"chunks" && !position && !asking {
         return Next::Answer(refuse("404 Not Found", "not_found", "There is nothing here.", 0));
     }
     if position && request.method == b"DELETE" {
@@ -306,6 +308,15 @@ fn decide(dir: &Store, limits: &Limits, players: &Players, request: &Request) ->
         Some(Ok(w)) => String::from(w),
         _ => String::new(),
     };
+    if asking {
+        if length > have::MAX_BODY {
+            return Next::Answer(refuse("413 Content Too Large", "too_big", "The body is too large.", 0));
+        }
+        if request.encoding.is_some() && request.encoding != Some(b"gzip") {
+            return Next::Answer(refuse("400 Bad Request", "bad_body", "Send it as JSON, or as gzip.", 0));
+        }
+        return Next::Small(Kind::Have, friend.id, server, length);
+    }
     if position {
         if length > players::MAX_BODY {
             return Next::Answer(refuse("413 Content Too Large", "too_big", "The body is too large.", 0));
@@ -313,7 +324,7 @@ fn decide(dir: &Store, limits: &Limits, players: &Players, request: &Request) ->
         if request.encoding.is_some() {
             return Next::Answer(refuse("400 Bad Request", "bad_body", "Send the place as plain JSON.", 0));
         }
-        return Next::Place(friend.id, server, length);
+        return Next::Small(Kind::Place, friend.id, server, length);
     }
     if length > batch::MAX_BODY {
         return Next::Answer(refuse("413 Content Too Large", "too_big", "The body is too large.", 0));
@@ -329,11 +340,11 @@ fn decide(dir: &Store, limits: &Limits, players: &Players, request: &Request) ->
 #[unconfined]
 pub fn arrive(dir: &Store, players: &Players, upload: &Upload, body: Option<Vec<u8>>, stream: TcpStream) -> (Order, bool) {
     let (answer, whole) = match body {
-        Some(body) if upload.place => (place(dir, players, upload.friend.as_str(), upload.server.as_str(), &body), true),
+        Some(body) if upload.kind != Kind::Land => (small(dir, players, upload.kind, upload.friend.as_str(), upload.server.as_str(), upload.gzip, &body), true),
         Some(body) => (store(dir, upload.friend.as_str(), upload.server.as_str(), &body), true),
         None => (refuse("503 Service Unavailable", "incomplete", "The body didn't come whole. Please send it again.", 0), false),
     };
-    let new = whole && !upload.place && answer.status == "200 OK";
+    let new = whole && upload.kind == Kind::Land && answer.status == "200 OK";
     (send(stream, &answer, if whole { Then::Close } else { Then::Leave }), new)
 }
 
@@ -341,6 +352,54 @@ pub fn arrive(dir: &Store, players: &Players, upload: &Upload, body: Option<Vec<
 #[unconfined]
 fn welcome(dir: &Store, friend: &str) -> bool {
     friends::settings(dir).open && friends::list(dir).iter().any(|f| f.active && f.id.as_str() == friend)
+}
+
+/// Answers a small body: where a friend is, or which layers they would send.
+#[unconfined]
+fn small(dir: &Store, players: &Players, kind: Kind, friend: &str, server: &str, gzip: bool, body: &[u8]) -> Answer {
+    match kind {
+        Kind::Have => ask_have(dir, friend, server, gzip, body),
+        _ => place(dir, players, friend, server, body),
+    }
+}
+
+/// Says which of the layers asked about the server needs.
+#[unconfined]
+fn ask_have(dir: &Store, friend: &str, server: &str, gzip: bool, body: &[u8]) -> Answer {
+    let unpacked;
+    let body = if gzip {
+        unpacked = match crate::gzip::unpack(body, have::MAX_BODY) {
+            crate::gzip::Unpacked::Whole(bytes) => bytes,
+            crate::gzip::Unpacked::TooBig => return refuse("413 Content Too Large", "too_big", "It is too large unpacked.", 0),
+            crate::gzip::Unpacked::Broken => return refuse("400 Bad Request", "bad_body", "The body isn't one whole gzip file.", 0),
+        };
+        unpacked.as_slice()
+    } else {
+        body
+    };
+    let (dimension, asks) = match have::read(body) {
+        Ok(read) => read,
+        Err(why) => return refuse("400 Bad Request", "bad_body", why, 0),
+    };
+    if !welcome(dir, friend) {
+        return refuse("401 Unauthorized", "bad_key", "This key doesn't work.", 0);
+    }
+    if !friends::takes(dir, server.as_bytes()) {
+        return refuse("403 Forbidden", "wrong_world", "This map doesn't take land of this server.", 0);
+    }
+    let Some(need) = have::needed(dir, server, friend, dimension, &asks) else {
+        return refuse("413 Content Too Large", "too_big", "It asks about layers in too many regions.", 0);
+    };
+    let mut out = Vec::new();
+    json::raw(&mut out, "{\"need\":[");
+    for (i, n) in need.iter().enumerate() {
+        if i > 0 {
+            json::raw(&mut out, ",");
+        }
+        json::int(&mut out, i64::try_from(*n).unwrap_or(0));
+    }
+    json::raw(&mut out, "]}");
+    Answer { status: "200 OK", wait: 0, body: out }
 }
 
 /// Notes where a friend is.

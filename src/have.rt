@@ -1,0 +1,182 @@
+//! Which layers the server already has as a friend would send them: map-mod's PROTOCOL.md, "Skipping
+//! what the server has". The mod asks before it uploads, and sends only what is needed. A layer is
+//! known by a hash of exactly the bytes that the mod would send for it, which the server works out
+//! again from what that friend sent before. Nothing is taken on trust: whatever is sent is still
+//! checked as always, so a wrong answer only costs an upload.
+//!
+//! Plain functions that know nothing of HTTP; receive.rt does that.
+
+use std::path::Path;
+
+use crate::batch::Place;
+use crate::friends;
+use crate::json;
+use crate::json::Value;
+use crate::sha256;
+use crate::store::Store;
+use crate::uploads;
+use crate::uploads::{Column, Sheet};
+
+/// The most layers asked about at once, and the most regions they may be in: each one's file is read.
+pub const MAX_ASKED: usize = 1024;
+pub const MAX_REGIONS: usize = 16;
+/// The longest body, unpacked.
+pub const MAX_BODY: usize = 96 * 1024;
+
+#[derive(Drop, Clone)]
+pub struct Ask {
+    pub x: i64,
+    pub z: i64,
+    pub place: Place,
+    /// 16 lowercase hex digits.
+    pub hash: String,
+}
+
+/// Reads what is asked: the dimension's short name, and the layers.
+pub fn read(body: &[u8]) -> Result<(&'static str, Vec<Ask>), &'static str> {
+    let Some(value) = json::parse_whole(body) else {
+        return Err("It isn't JSON with whole numbers.");
+    };
+    let dimension = match value.get("dimension").and_then(|d| d.text()) {
+        Some("minecraft:overworld") => "overworld",
+        Some("minecraft:the_nether") => "the_nether",
+        Some("minecraft:the_end") => "the_end",
+        _ => return Err("The dimension is none of minecraft:overworld, minecraft:the_nether and minecraft:the_end."),
+    };
+    let Some(Value::Arr(items)) = value.get("layers") else {
+        return Err("layers must be a list.");
+    };
+    if items.len() > MAX_ASKED {
+        return Err("It asks about too many layers.");
+    }
+    let mut asks = Vec::with_capacity(items.len());
+    for item in items.iter() {
+        let Value::Arr(parts) = item else {
+            return Err("Each layer is a list: [cx, cz, kind, slice, hash].");
+        };
+        let number = |i: usize, low: i64, high: i64| parts.get(i).and_then(|v| v.num()).filter(|&n| n >= low && n <= high);
+        let (Some(x), Some(z), Some(kind), Some(slice)) =
+            (number(0, -1_875_000, 1_874_999), number(1, -1_875_000, 1_874_999), number(2, 0, 1), number(3, -128, 127))
+        else {
+            return Err("A layer's numbers are out of range.");
+        };
+        let place = match (kind, slice) {
+            (0, 0) => Place::Surface,
+            (1, n) => Place::Slice(n),
+            _ => return Err("A layer is of a wrong kind."),
+        };
+        let hash = match parts.get(4).and_then(|v| v.text()) {
+            Some(h) if h.len() == 16 && h.bytes().all(|c| (c >= b'0' && c <= b'9') || (c >= b'a' && c <= b'f')) => String::from(h),
+            _ => return Err("A hash is 16 lowercase hex digits."),
+        };
+        if parts.len() != 5 {
+            return Err("Each layer is a list: [cx, cz, kind, slice, hash].");
+        }
+        asks.push(Ask { x, z, place, hash });
+    }
+    Ok((dimension, asks))
+}
+
+fn string(out: &mut Vec<u8>, s: &str) {
+    out.extend_from_slice(&u16::try_from(s.len()).unwrap_or(0).to_be_bytes());
+    out.extend_from_slice(s.as_bytes());
+}
+
+/// The hash of a layer as the mod would send it: its bytes from `kind` to the last column, with
+/// each list of names in the order of first use, column by column.
+pub fn layer_hash(place: Place, blocks: &[String], biomes: &[String], columns: &[Column]) -> String {
+    let (kind, slice) = match place {
+        Place::Surface => (0u8, 0i64),
+        Place::Slice(n) => (1u8, n),
+    };
+    let mut present = [0u8; 32];
+    let mut block_order: Vec<u16> = Vec::new();
+    let mut biome_order: Vec<u8> = Vec::new();
+    let mut body: Vec<u8> = Vec::with_capacity(2560);
+    for (i, c) in columns.iter().enumerate().take(256) {
+        if c.time == 0 {
+            body.extend_from_slice(&[0u8; 10]);
+            continue;
+        }
+        if let Some(bits) = present.get_mut(i / 8) {
+            *bits = *bits | 1u8.wrapping_shl(u32::try_from(i % 8).unwrap_or(0));
+        }
+        let b = match block_order.iter().position(|&x| x == c.block) {
+            Some(n) => n,
+            None => {
+                block_order.push(c.block);
+                block_order.len().saturating_sub(1)
+            }
+        };
+        let m = match biome_order.iter().position(|&x| x == c.biome) {
+            Some(n) => n,
+            None => {
+                biome_order.push(c.biome);
+                biome_order.len().saturating_sub(1)
+            }
+        };
+        body.extend_from_slice(&u16::try_from(b).unwrap_or(0).to_be_bytes());
+        body.extend_from_slice(&c.height.to_be_bytes());
+        body.extend_from_slice(&c.ground.to_be_bytes());
+        body.push(u8::try_from(m).unwrap_or(0));
+        body.push(c.light);
+        body.push(c.fluid);
+        body.push(c.depth);
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(4096);
+    out.push(kind);
+    out.push(i8::try_from(slice).unwrap_or(0).to_be_bytes()[0]);
+    out.extend_from_slice(&present);
+    out.extend_from_slice(&u16::try_from(block_order.len()).unwrap_or(0).to_be_bytes());
+    for &b in block_order.iter() {
+        string(&mut out, blocks.get(usize::from(b)).map(|s| s.as_str()).unwrap_or(""));
+    }
+    out.push(u8::try_from(biome_order.len()).unwrap_or(0));
+    for &b in biome_order.iter() {
+        string(&mut out, biomes.get(usize::from(b)).map(|s| s.as_str()).unwrap_or(""));
+    }
+    out.extend_from_slice(&body);
+    let hash = sha256::hash(&out);
+    sha256::hex(hash.get(..8).unwrap_or(&[]))
+}
+
+/// Which of the layers asked about are needed: those that the friend hasn't sent before as they are
+/// now. `None` if they lie in too many regions.
+#[unconfined]
+pub fn needed(dir: &Store, server: &str, friend: &str, dimension: &str, asks: &[Ask]) -> Option<Vec<usize>> {
+    let root = friends::land(dir, server).join("kept").join(friend);
+    let mut regions: Vec<(Place, i64, i64)> = Vec::new();
+    for a in asks.iter() {
+        let key = (a.place, a.x.wrapping_shr(5), a.z.wrapping_shr(5));
+        if !regions.iter().any(|r| *r == key) {
+            regions.push(key);
+        }
+    }
+    if regions.len() > MAX_REGIONS {
+        return None;
+    }
+    let mut need = Vec::new();
+    for (place, rx, rz) in regions {
+        let sheet = read_sheet(&uploads::sheet_file(&root, dimension, place, rx, rz));
+        for (i, a) in asks.iter().enumerate() {
+            if a.place != place || a.x.wrapping_shr(5) != rx || a.z.wrapping_shr(5) != rz {
+                continue;
+            }
+            let at = usize::try_from((a.z & 31).wrapping_mul(32) | (a.x & 31)).unwrap_or(0);
+            let have = match sheet.as_ref().and_then(|s| s.chunks.get(at).map(|c| (s, c))) {
+                Some((s, Some(columns))) => layer_hash(place, &s.blocks, &s.biomes, columns) == a.hash,
+                _ => false,
+            };
+            if !have {
+                need.push(i);
+            }
+        }
+    }
+    need.sort();
+    Some(need)
+}
+
+#[unconfined]
+fn read_sheet(file: &Path) -> Option<Sheet> {
+    Sheet::read(&std::fs::read(file).ok()?)
+}
