@@ -24,25 +24,25 @@ local_path_override(
 bazel_dep(name = "rattle_async")
 local_path_override(
     module_name = "rattle_async",
-    path = "/home/bit/Code/rattle-async",
+    path = "../rattle-async",
 )
 
 bazel_dep(name = "rattle_h2")
 local_path_override(
     module_name = "rattle_h2",
-    path = "/home/bit/Code/rattle-h2",
+    path = "../rattle-h2",
 )
 
 bazel_dep(name = "rattle_tls")
 local_path_override(
     module_name = "rattle_tls",
-    path = "/home/bit/Code/rattle-tls",
+    path = "../rattle-tls",
 )
 
 bazel_dep(name = "rattle_transport")
 local_path_override(
     module_name = "rattle_transport",
-    path = "/home/bit/Code/rattle-transport",
+    path = "../rattle-transport",
 )
 
 # Keep these in step with Rattle's MODULE.bazel.
