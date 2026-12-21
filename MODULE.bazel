@@ -18,6 +18,33 @@ local_path_override(
     path = "../ext/rattle/rattle",
 )
 
+# The HTTPS front end (front/): our runtime, HTTP/2 and TLS libraries, and the
+# byte-stream trait that the last two share. Local checkouts, like Rattle; another place can be given
+# with --override_module=NAME=/path.
+bazel_dep(name = "rattle_async")
+local_path_override(
+    module_name = "rattle_async",
+    path = "/home/bit/Code/rattle-async",
+)
+
+bazel_dep(name = "rattle_h2")
+local_path_override(
+    module_name = "rattle_h2",
+    path = "/home/bit/Code/rattle-h2",
+)
+
+bazel_dep(name = "rattle_tls")
+local_path_override(
+    module_name = "rattle_tls",
+    path = "/home/bit/Code/rattle-tls",
+)
+
+bazel_dep(name = "rattle_transport")
+local_path_override(
+    module_name = "rattle_transport",
+    path = "/home/bit/Code/rattle-transport",
+)
+
 # Keep these in step with Rattle's MODULE.bazel.
 bazel_dep(name = "rules_rust", version = "0.74.0")
 bazel_dep(name = "rules_shell", version = "0.8.0")
@@ -47,10 +74,10 @@ use_repo(rust, "rust_toolchains")
 
 register_toolchains("@rust_toolchains//:all")
 
-# The viewer's crates, from its Cargo.lock.
+# The viewer's crates, from its Cargo.lock. Not "crates", which rattle-tls names its own.
 crate = use_extension("@rules_rust//crate_universe:extensions.bzl", "crate")
 crate.from_cargo(
-    name = "crates",
+    name = "viewer_crates",
     cargo_lockfile = "//viewer:Cargo.lock",
     manifests = ["//viewer:Cargo.toml"],
     supported_platform_triples = [
@@ -58,7 +85,7 @@ crate.from_cargo(
         "x86_64-unknown-linux-gnu",
     ],
 )
-use_repo(crate, "crates")
+use_repo(crate, "viewer_crates")
 
 # The Fabric mod that friends upload their maps with.
 include("//mod:deps.MODULE.bazel")

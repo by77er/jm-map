@@ -7,13 +7,15 @@
 //!   DATA_DIR     the server's own folder, for all that it writes (default ~/.local/share/jm-map);
 //!                store.rt says what is in it
 //!   PORT         the port to listen on at 127.0.0.1 (default 8095)
+//!   FRONT_PORT   a second port at 127.0.0.1, for the front end (front/), which serves HTTPS and
+//!                says in X-Peer who asked; none if it is empty. Only the front end may reach it.
 //!   REQUEST_THREADS, DRAW_THREADS   how many answer requests, and draw (default: by the cores)
 //!   DRAW_QUIET, DRAW_LONGEST        a region is drawn once nothing new has come for it for the
 //!                first, but waits no longer than the second, in milliseconds (default 3000, 15000)
 //!   AFTER_CRASH   `yes` if the server crashed when it last ran (play/start.sh sees to that)
 //!
 //! Its threads:
-//!   accept       takes new connections and passes them on (this file)
+//!   accept       takes new connections and passes them on (this file), and one more for FRONT_PORT
 //!   network      reads requests and sends answers, for all connections at once (net.rt)
 //!   workers      answer requests, each one at a time, from one bounded queue (this file)
 //!   merger       puts what was uploaded with what is kept (uploads.rt)
@@ -405,7 +407,7 @@ fn matches(if_none_match: &[u8], tag: &[u8]) -> bool {
 }
 
 #[unconfined]
-fn handle(config: &Config, stream: TcpStream, head: Vec<u8>, rest: Vec<u8>) -> Order {
+fn handle(config: &Config, stream: TcpStream, head: Vec<u8>, rest: Vec<u8>, front: bool) -> Order {
     // The request line: METHOD SP PATH SP VERSION
     let line = match head.split(|&c| c == b'\r').next() {
         Some(l) => l,
@@ -425,6 +427,7 @@ fn handle(config: &Config, stream: TcpStream, head: Vec<u8>, rest: Vec<u8>) -> O
             length: header(&head, b"content-length"),
             encoding: header(&head, b"content-encoding"),
             chunked: header(&head, b"transfer-encoding").is_some(),
+            peer: if front { Some(header(&head, b"x-peer").unwrap_or(b"")) } else { None },
         };
         return receive::handle(&config.store, &config.limits, &config.players, &config.web.accounts, &request, rest, stream);
     }
@@ -447,7 +450,8 @@ fn handle(config: &Config, stream: TcpStream, head: Vec<u8>, rest: Vec<u8>) -> O
         };
         return config.web.handle(&config.store, &asked, rest, stream);
     }
-    if words.len() == 3 && method == b"GET" && target == b"/api/local/players" {
+    // Only from this machine, so not by the front end.
+    if words.len() == 3 && method == b"GET" && target == b"/api/local/players" && !front {
         let asked = header(&head, b"authorization").unwrap_or(b"");
         let mut want = b"Local ".to_vec();
         want.extend_from_slice(config.local.as_bytes());
@@ -565,7 +569,7 @@ fn work(server: &Server) {
     while let Some(job) = server.jobs.take() {
         server.working.fetch_add(1, Ordering::SeqCst);
         let order = match job {
-            Job::Request(stream, head, rest) => handle(&server.config, stream, head, rest),
+            Job::Request(stream, head, rest, front) => handle(&server.config, stream, head, rest, front),
             Job::Upload(stream, upload, body) if upload.kind == net::Kind::Web => server.config.web.arrive(&server.config.store, &upload, body, stream),
             Job::Upload(stream, upload, body) => {
                 let (order, new) = receive::arrive(&server.config.store, &server.config.players, &upload, body, stream);
@@ -779,6 +783,17 @@ fn main() {
         log::note(format!("jm-map: can't listen on {}", address).as_str());
         std::process::exit(1);
     };
+    let front_port = setting("FRONT_PORT", "");
+    let front = if front_port.is_empty() {
+        None
+    } else {
+        let address = format!("127.0.0.1:{}", front_port);
+        let Ok(listener) = TcpListener::bind(address.as_str()) else {
+            log::note(format!("jm-map: can't listen on {}", address).as_str());
+            std::process::exit(1);
+        };
+        Some(listener)
+    };
     let Some((net, ear)) = Net::new() else {
         log::note("jm-map: can't make a socket");
         std::process::exit(1);
@@ -850,10 +865,20 @@ fn main() {
     let s = server.clone();
     need(Builder::new().spawn(move || stop(&s, &signals)).is_ok());
     log::note(format!("jm-map: listening on http://{} with {} workers and {} drawers", address, workers, drawers).as_str());
+    if let Some(listener) = front {
+        let n = net.clone();
+        need(Builder::new().spawn(move || take(&listener, &n, true)).is_ok());
+    }
 
+    take(&listener, &net, false);
+}
+
+/// Takes the connections that come to a port, for as long as the server runs.
+#[unconfined]
+fn take(listener: &TcpListener, net: &Net, front: bool) {
     loop {
         match listener.accept() {
-            Ok((stream, _)) => net.arrive(stream),
+            Ok((stream, _)) => net.arrive(stream, front),
             // Such as too many open files. That passes.
             Err(_) => clock::sleep(20),
         }
