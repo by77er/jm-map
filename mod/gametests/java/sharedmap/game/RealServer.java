@@ -66,12 +66,12 @@ final class RealServer implements AutoCloseable {
   }
 
   String key(String friend) throws IOException {
-    return Files.readString(folder.resolve("uploads/keys").resolve(friend + ".txt")).strip();
+    return Files.readString(folder.resolve("own/uploads/keys").resolve(friend + ".txt")).strip();
   }
 
   /** All that it keeps of the land that was sent, in bytes. */
   long kept() {
-    try (var files = Files.walk(folder.resolve("uploads"))) {
+    try (var files = Files.walk(folder.resolve("own/uploads"))) {
       return files.map(Path::toFile).filter(f -> f.isFile()).mapToLong(f -> f.length()).sum();
     } catch (IOException e) {
       throw new UncheckedIOException(e);
@@ -83,10 +83,12 @@ final class RealServer implements AutoCloseable {
     command.add(program.toString());
     command.addAll(words);
     var p = new ProcessBuilder(command).directory(folder.toFile()).inheritIO();
+    // Whatever isn't set below lands in this home too, and never where a map server of this computer's
+    // owner keeps its data.
+    p.environment().put("HOME", folder.toString());
     p.environment().put("PORT", Integer.toString(PORT));
     p.environment().put("JM_DATA", folder.resolve("data").toString());
-    p.environment().put("CACHE_DIR", folder.resolve("cache").toString());
-    p.environment().put("UPLOADS_DIR", folder.resolve("uploads").toString());
+    p.environment().put("DATA_DIR", folder.resolve("own").toString());
     return p;
   }
 

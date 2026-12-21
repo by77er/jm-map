@@ -74,6 +74,7 @@ game_test(
 game_test(
     name = "live",
     game = "@minecraft_newest",
+    port = 25605,  # the world code of a server has its port in it, and the map must know the code
     scenario = "live",
 )
 

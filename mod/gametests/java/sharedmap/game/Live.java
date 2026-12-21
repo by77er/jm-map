@@ -27,6 +27,10 @@ final class Live {
       player.game().waitTicks(100);
       server.runCommand("setblock 3 200 3 minecraft:diamond_block");
       untilSent(player, "the edit is sent");
+      server.runCommand("fill -5 20 -5 5 24 5 minecraft:air");
+      server.runCommand("fill -5 19 -5 5 19 5 minecraft:gold_block");
+      server.runCommand("tp @a 0 21 0");
+      untilSent(player, "a cave is sent");
       player.go(server, Dimension.NETHER, 60);
       player.game().waitTicks(40);
       server.runCommand("execute in minecraft:the_nether run fill -5 60 -5 5 64 5 minecraft:air");
