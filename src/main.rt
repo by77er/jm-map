@@ -7,8 +7,11 @@
 //!   COORDS_FILE  the screenshot log, minecraft-coordinates.json
 //!   CACHE_DIR    where thumbnails are kept (default ~/.cache/jm-map)
 //!   PORT         the port to listen on at 127.0.0.1 (default 8095)
+//!   UPLOADS_DIR  friends' keys and what they sent (default ~/.local/share/jm-map/uploads)
 //!
-//! Routes (GET and HEAD only):
+//! With arguments it doesn't serve, but manages the friends who may upload (see friends.rt).
+//!
+//! Routes (GET and HEAD only, but for the last):
 //!   /, /style.css, /pkg/viewer.js, /pkg/viewer_bg.wasm   the viewer, built into the binary
 //!   /api/layers                      every layer of tiles: its world, dimension and view, and its tiles
 //!   /api/waypoints                   the waypoints
@@ -18,13 +21,17 @@
 //!   /api/events                      server-sent events as tiles and places change (see live.rt)
 //!   /tiles/<folders…>/<x>,<z>.png    one tile
 //!   /thumbs/<level>/<folders…>/<x>,<z>.png   a tile of 2^level × 2^level tiles, shrunk to one
+//!   /api/contribute/v1/…             where friends' mods send what they saw (see receive.rt)
 
 #![targets("x86_64-linux")]
 
 /// Generated at build time by tools/embed.sh: the page and the viewer, as byte arrays.
 mod assets;
+mod batch;
 mod biomes;
 mod coords;
+mod friends;
+mod gzip;
 mod journeymap;
 mod journeymap_cache;
 mod json;
@@ -32,7 +39,10 @@ mod live;
 mod model;
 mod nbt;
 mod png;
+mod receive;
+mod sha256;
 mod thumbs;
+mod uploads;
 
 use std::env;
 use std::fs;
@@ -48,6 +58,7 @@ struct Config {
     map: Source,
     coords_file: PathBuf,
     cache_dir: PathBuf,
+    uploads_dir: PathBuf,
 }
 
 #[derive(Drop)]
@@ -348,9 +359,9 @@ fn find_end(buf: &[u8]) -> Option<usize> {
     None
 }
 
-/// Reads the request's head, at most 16 KiB of it.
+/// Reads the request's head, at most 16 KiB of it, and gives it with what came after it.
 #[unconfined]
-fn read_head(stream: &mut TcpStream) -> Option<Vec<u8>> {
+fn read_head(stream: &mut TcpStream) -> Option<(Vec<u8>, Vec<u8>)> {
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 2048];
     loop {
@@ -360,8 +371,9 @@ fn read_head(stream: &mut TcpStream) -> Option<Vec<u8>> {
         };
         buf.extend_from_slice(chunk.get(..n)?);
         if let Some(end) = find_end(&buf) {
+            let rest = buf.get(end.saturating_add(4)..)?.to_vec();
             buf.truncate(end);
-            return Some(buf);
+            return Some((buf, rest));
         }
         if buf.len() > 16 * 1024 {
             return None;
@@ -370,10 +382,10 @@ fn read_head(stream: &mut TcpStream) -> Option<Vec<u8>> {
 }
 
 #[unconfined]
-fn handle(config: &Config, mut stream: TcpStream) {
+fn handle(config: &Config, limits: &mut receive::Limits, mut stream: TcpStream) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
-    let Some(head) = read_head(&mut stream) else {
+    let Some((head, rest)) = read_head(&mut stream) else {
         return;
     };
     // The request line: METHOD SP PATH SP VERSION
@@ -386,6 +398,19 @@ fn handle(config: &Config, mut stream: TcpStream) {
         (3, Some(&m), Some(&t)) => (m, t),
         _ => (&b""[..], &b""[..]),
     };
+    if let (3, Some(path)) = (words.len(), after(target, b"/api/contribute/")) {
+        let request = receive::Request {
+            method,
+            rest: path,
+            authorization: header(&head, b"authorization"),
+            world: header(&head, b"x-world"),
+            length: header(&head, b"content-length"),
+            encoding: header(&head, b"content-encoding"),
+            chunked: header(&head, b"transfer-encoding").is_some(),
+        };
+        receive::handle(&config.uploads_dir, limits, &request, rest, stream);
+        return;
+    }
     // The live stream keeps its connection, on a thread of its own.
     let bare = match target.split(|&c| c == b'?').next() {
         Some(p) => p,
@@ -453,7 +478,14 @@ fn main() {
         map: Source::new(PathBuf::from(setting("JM_DATA", "./journeymap/data"))),
         coords_file: PathBuf::from(setting("COORDS_FILE", "./minecraft-coordinates.json")),
         cache_dir: PathBuf::from(setting("CACHE_DIR", format!("{}/.cache/jm-map", setting("HOME", ".")).as_str())),
+        uploads_dir: PathBuf::from(setting("UPLOADS_DIR", format!("{}/.local/share/jm-map/uploads", setting("HOME", ".")).as_str())),
     };
+    if let Ok(words) = env::try_args() {
+        let words: Vec<String> = words.skip(1).collect();
+        if !words.is_empty() {
+            std::process::exit(friends::command(&config.uploads_dir, &words));
+        }
+    }
     let address = format!("127.0.0.1:{}", setting("PORT", "8095"));
     let Ok(listener) = TcpListener::bind(address.as_str()) else {
         eprintln!("jm-map: can't listen on {}", address);
@@ -462,9 +494,16 @@ fn main() {
     eprintln!("jm-map: listening on http://{}", address);
     let (map, cache) = (config.map.clone(), config.cache_dir.clone());
     std::thread::spawn_detached(move || biomes::keep(map, cache));
+    let uploads = config.uploads_dir.clone();
+    std::thread::spawn_detached(move || loop {
+        if !uploads::merge_some(&uploads) {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    });
+    let mut limits = receive::Limits::new();
     for stream in listener.incoming() {
         if let Ok(stream) = stream {
-            handle(&config, stream);
+            handle(&config, &mut limits, stream);
         }
     }
 }

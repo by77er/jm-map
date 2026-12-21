@@ -1,0 +1,405 @@
+//! Friends who may send map data, and the switches for that. All of it is in one private folder
+//! (UPLOADS_DIR, default ~/.local/share/jm-map/uploads), which only this computer's user can open:
+//!
+//!   settings   lines of `name=value`:
+//!                open=yes          the server takes uploads (anything else: it doesn't)
+//!                world=<64 hex>    the fingerprint of the one world they may be for
+//!                map=<folders>     the map they go on, as in /api/layers: mp/<world>
+//!   friends    a line each: id, SHA-256 of the key's secret, when added, `active` or `removed`,
+//!              and the name, with tabs between
+//!   keys/<name>.txt   a new friend's key, to send to them; the server never reads it
+//!   offered-world     a fingerprint a friend's mod sent while none was set (see `accept-world`)
+//!   inbox/, kept/     what they sent (uploads.rt)
+//!
+//! It is managed by running this program with arguments on the server's own machine; `help` below
+//! lists them. Nothing here can be reached from the web. The server looks at these files again for
+//! every request, so changes count at once.
+
+use std::fs;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::sha256;
+
+/// Milliseconds since 1970.
+#[unconfined]
+pub fn now() -> i64 {
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(since) => i64::try_from(since.as_millis()).unwrap_or(0),
+        Err(_) => 0,
+    }
+}
+
+#[derive(Drop, Clone)]
+pub struct Friend {
+    pub id: String,
+    hash: String,
+    added: String,
+    /// Whether their key works. What a removed friend sent stays, unless it was erased too.
+    pub active: bool,
+    pub name: String,
+}
+
+#[derive(Drop, Clone)]
+pub struct Settings {
+    pub open: bool,
+    pub world: String,
+    /// The folders of the world on the map, such as mp and My~Realm.
+    pub map: Vec<String>,
+}
+
+#[unconfined]
+pub fn settings(dir: &Path) -> Settings {
+    let mut out = Settings { open: false, world: String::new(), map: Vec::new() };
+    let Ok(text) = fs::read_to_string(dir.join("settings")) else {
+        return out;
+    };
+    for line in text.lines() {
+        if let Some(value) = line.strip_prefix("open=") {
+            out.open = value == "yes";
+        } else if let Some(value) = line.strip_prefix("world=") {
+            out.world = String::from(value);
+        } else if let Some(value) = line.strip_prefix("map=") {
+            out.map = value.split('/').filter(|p| safe(p)).map(|p| String::from(p)).collect();
+        }
+    }
+    // Without a world and a map there is nothing to take uploads for.
+    out.open = out.open && is_fingerprint(out.world.as_bytes()) && out.map.len() == 2;
+    out
+}
+
+fn safe(folder: &str) -> bool {
+    !folder.is_empty() && !folder.starts_with(".") && !folder.contains("\\")
+}
+
+pub fn is_fingerprint(b: &[u8]) -> bool {
+    b.len() == 64 && b.iter().all(|&c| (c >= b'0' && c <= b'9') || (c >= b'a' && c <= b'f'))
+}
+
+#[unconfined]
+pub fn list(dir: &Path) -> Vec<Friend> {
+    let mut out = Vec::new();
+    let Ok(text) = fs::read_to_string(dir.join("friends")) else {
+        return out;
+    };
+    for line in text.lines() {
+        let parts: Vec<&str> = line.split('\t').collect();
+        if let (Some(id), Some(hash), Some(added), Some(state), Some(name)) =
+            (parts.first(), parts.get(1), parts.get(2), parts.get(3), parts.get(4))
+        {
+            // The id names folders.
+            if id.len() != 8 || !id.as_bytes().iter().all(|&c| (c >= b'a' && c <= b'z') || (c >= b'2' && c <= b'7')) {
+                continue;
+            }
+            out.push(Friend {
+                id: String::from(*id),
+                hash: String::from(*hash),
+                added: String::from(*added),
+                active: *state == "active",
+                name: String::from(*name),
+            });
+        }
+    }
+    out
+}
+
+/// Whose key an `Authorization` header holds.
+#[unconfined]
+pub fn check(dir: &Path, authorization: &[u8]) -> Option<Friend> {
+    let key = authorization.strip_prefix(b"Bearer smk_")?;
+    let id = key.get(..8)?;
+    let secret = key.get(8..)?.strip_prefix(b"_")?;
+    if secret.len() != 43 {
+        return None;
+    }
+    let hash = sha256::hex(&sha256::hash(secret));
+    let mut found: Option<Friend> = None;
+    for friend in list(dir) {
+        if friend.active && friend.id.as_bytes() == id && sha256::same(friend.hash.as_bytes(), hash.as_bytes()) {
+            found = Some(friend);
+        }
+    }
+    found
+}
+
+/// Keeps a fingerprint that a friend's mod sent before one was set, for `accept-world`.
+#[unconfined]
+pub fn offer_world(dir: &Path, fingerprint: &[u8]) {
+    if is_fingerprint(fingerprint) && !dir.join("offered-world").exists() {
+        save_private(&dir.join("offered-world"), fingerprint);
+    }
+}
+
+/// Makes a folder that only this user can open.
+#[unconfined]
+pub fn private_folder(dir: &Path) -> bool {
+    if fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).is_ok()
+}
+
+/// Writes a file that only this user can read, whole or not at all: it is written beside its place,
+/// flushed to the disk, and renamed.
+#[unconfined]
+pub fn save_private(file: &Path, body: &[u8]) -> bool {
+    let Some(name) = file.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let part = file.with_file_name(format!("{}.part", name).as_str());
+    let _ = fs::remove_file(&part);
+    let Ok(mut out) = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&part) else {
+        return false;
+    };
+    if out.write_all(body).is_err() || out.sync_all().is_err() {
+        let _ = fs::remove_file(&part);
+        return false;
+    }
+    fs::rename(&part, file).is_ok()
+}
+
+#[unconfined]
+fn save_list(dir: &Path, friends: &[Friend]) -> bool {
+    let mut text = String::new();
+    for f in friends.iter() {
+        let state = if f.active { "active" } else { "removed" };
+        text.push_str(format!("{}\t{}\t{}\t{}\t{}\n", f.id, f.hash, f.added, state, f.name).as_str());
+    }
+    save_private(&dir.join("friends"), text.as_bytes())
+}
+
+#[unconfined]
+fn save_settings(dir: &Path, open: bool, world: &str, map: &[String]) -> bool {
+    let mut folders = String::new();
+    for (i, part) in map.iter().enumerate() {
+        if i > 0 {
+            folders.push_str("/");
+        }
+        folders.push_str(part.as_str());
+    }
+    let text = format!("open={}\nworld={}\nmap={}\n", if open { "yes" } else { "no" }, world, folders);
+    save_private(&dir.join("settings"), text.as_bytes())
+}
+
+/// Random bytes from the kernel.
+#[unconfined]
+pub fn random(n: usize) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut file = fs::File::open("/dev/urandom").ok()?;
+    let mut out = vec![0u8; n];
+    file.read_exact(&mut out).ok()?;
+    Some(out)
+}
+
+/// `count` characters of `alphabet`, one for every `bits` bits.
+fn letters(bytes: &[u8], alphabet: &[u8], bits: u32, count: usize) -> String {
+    let mut out = Vec::new();
+    let (mut held, mut have) = (0u32, 0u32);
+    for &b in bytes {
+        held = held.wrapping_shl(8) | u32::from(b);
+        have = have.wrapping_add(8);
+        while have >= bits {
+            have = have.wrapping_sub(bits);
+            let i = held.wrapping_shr(have) & 1u32.wrapping_shl(bits).wrapping_sub(1);
+            out.push(alphabet.get(usize::try_from(i).unwrap_or(0)).copied().unwrap_or(b'a'));
+        }
+        held = held & 1u32.wrapping_shl(have).wrapping_sub(1);
+    }
+    if have > 0 {
+        let i = held.wrapping_shl(bits.wrapping_sub(have)) & 1u32.wrapping_shl(bits).wrapping_sub(1);
+        out.push(alphabet.get(usize::try_from(i).unwrap_or(0)).copied().unwrap_or(b'a'));
+    }
+    out.truncate(count);
+    String::from_utf8(out).unwrap_or(String::new())
+}
+
+fn good_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 32
+        && !name.starts_with(" ")
+        && !name.ends_with(" ")
+        && name.as_bytes().iter().all(|&c| {
+            (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || (c >= b'0' && c <= b'9') || c == b' ' || c == b'_' || c == b'-'
+        })
+}
+
+#[unconfined]
+fn add(dir: &Path, name: &str) -> i32 {
+    if !good_name(name) {
+        eprintln!("A name is 1 to 32 letters, digits, spaces, - or _.");
+        return 1;
+    }
+    let mut friends = list(dir);
+    if friends.iter().any(|f| f.name.as_str() == name) {
+        eprintln!("There is already a friend called {}. Remove them with --erase first, or pick another name.", name);
+        return 1;
+    }
+    let (Some(for_id), Some(for_secret)) = (random(5), random(32)) else {
+        eprintln!("Can't get random numbers from /dev/urandom.");
+        return 1;
+    };
+    let id = letters(&for_id, b"abcdefghijklmnopqrstuvwxyz234567", 5, 8);
+    let secret = letters(&for_secret, b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_", 6, 43);
+    if friends.iter().any(|f| f.id == id) {
+        eprintln!("Please try again.");
+        return 1;
+    }
+    let keys = dir.join("keys");
+    let file = keys.join(format!("{}.txt", name).as_str());
+    let key = format!("smk_{}_{}\n", id, secret);
+    if !private_folder(dir) || !private_folder(&keys) || !save_private(&file, key.as_bytes()) {
+        eprintln!("Can't write {}.", file.display());
+        return 1;
+    }
+    let hash = sha256::hex(&sha256::hash(secret.as_bytes()));
+    friends.push(Friend { id, hash, added: format!("{}", now()), active: true, name: String::from(name) });
+    if !save_list(dir, &friends) {
+        let _ = fs::remove_file(&file);
+        eprintln!("Can't write the list of friends.");
+        return 1;
+    }
+    println!("Added {}. Their key is in this file, which only you can read:", name);
+    println!("{}", file.display());
+    println!("Send it to them privately. You can delete the file afterwards; the server doesn't need it.");
+    0
+}
+
+#[unconfined]
+fn remove(dir: &Path, name: &str, erase: bool) -> i32 {
+    let mut friends = list(dir);
+    let Some(at) = friends.iter().position(|f| f.name.as_str() == name) else {
+        eprintln!("There is no friend called {}.", name);
+        return 1;
+    };
+    let mut id = String::new();
+    if let Some(friend) = friends.get_mut(at) {
+        friend.active = false;
+        id = friend.id.clone();
+    }
+    // The key stops working first. Once the friend is off the list, the server also ignores and
+    // clears away anything left of theirs, such as an upload that was arriving at that moment.
+    if erase {
+        friends.retain(|f| f.name.as_str() != name);
+    }
+    if !save_list(dir, &friends) {
+        eprintln!("Can't write the list of friends. Nothing was changed.");
+        return 1;
+    }
+    let _ = fs::remove_file(dir.join("keys").join(format!("{}.txt", name).as_str()));
+    if erase {
+        let _ = fs::remove_dir_all(dir.join("inbox").join(id.as_str()));
+        let _ = fs::remove_dir_all(dir.join("kept").join(id.as_str()));
+        println!("{}'s key no longer works, and what they sent is gone. The map redraws in a moment.", name);
+    } else {
+        println!("{}'s key no longer works. What they sent stays on the map; use --erase to take it off too.", name);
+    }
+    0
+}
+
+#[unconfined]
+fn show(dir: &Path) -> i32 {
+    let friends = list(dir);
+    if friends.is_empty() {
+        println!("No friends yet. Add one with: jm-map friends add NAME");
+    }
+    for f in friends.iter() {
+        let state = if f.active { "can upload" } else { "removed, what they sent is kept" };
+        let used = crate::uploads::used(dir, f.id.as_str()) / 1024;
+        println!("{}  ({}, {} KiB)", f.name, state, used);
+    }
+    0
+}
+
+#[unconfined]
+fn uploads(dir: &Path, words: &[&str]) -> i32 {
+    let mut now = settings(dir);
+    match words {
+        ["status"] => {
+            println!("Uploads are {}.", if now.open { "on" } else { "off" });
+            println!("The world is {}.", if is_fingerprint(now.world.as_bytes()) { "set" } else { "not set" });
+            if now.map.len() == 2 {
+                println!("They go on the map in {:?}.", now.map);
+            } else {
+                println!("No map is set.");
+            }
+            0
+        }
+        ["on"] => {
+            if !is_fingerprint(now.world.as_bytes()) || now.map.len() != 2 {
+                eprintln!("Set the map and the world first: jm-map uploads map …, jm-map uploads accept-world");
+                return 1;
+            }
+            now.open = true;
+            finish(dir, &now, "Uploads are on.")
+        }
+        ["off"] => {
+            now.open = false;
+            finish(dir, &now, "Uploads are off.")
+        }
+        ["map", folders] => {
+            let map: Vec<String> = folders.split('/').map(|p| String::from(p)).collect();
+            if map.len() != 2 || !map.iter().all(|p| safe(p.as_str())) {
+                eprintln!("The map is two folders, such as mp/My~Realm.");
+                return 1;
+            }
+            now.map = map;
+            finish(dir, &now, "The map is set.")
+        }
+        ["accept-world"] => {
+            let offered = dir.join("offered-world");
+            match fs::read_to_string(&offered) {
+                Ok(world) if is_fingerprint(world.as_bytes()) => {
+                    now.world = world;
+                    let code = finish(dir, &now, "The world is set.");
+                    let _ = fs::remove_file(&offered);
+                    code
+                }
+                _ => {
+                    eprintln!("No mod has offered a world yet. Have one connect with a working key first.");
+                    1
+                }
+            }
+        }
+        _ => help(),
+    }
+}
+
+#[unconfined]
+fn finish(dir: &Path, settings: &Settings, done: &str) -> i32 {
+    if private_folder(dir) && save_settings(dir, settings.open, settings.world.as_str(), &settings.map) {
+        println!("{}", done);
+        0
+    } else {
+        eprintln!("Can't write the settings in {}.", dir.display());
+        1
+    }
+}
+
+#[unconfined]
+fn help() -> i32 {
+    eprintln!("jm-map                           serve the map");
+    eprintln!("jm-map friends list");
+    eprintln!("jm-map friends add NAME          make a key, in a file only you can read");
+    eprintln!("jm-map friends remove NAME       stop their uploads; --erase also takes theirs off the map");
+    eprintln!("jm-map uploads status|on|off");
+    eprintln!("jm-map uploads map mp/WORLD      which map they go on");
+    eprintln!("jm-map uploads accept-world      take the world that a friend's mod offered");
+    2
+}
+
+/// Runs one command and gives the exit code.
+#[unconfined]
+pub fn command(dir: &Path, words: &[String]) -> i32 {
+    let words: Vec<&str> = words.iter().map(|w| w.as_str()).collect();
+    match words.as_slice() {
+        ["friends", "list"] => show(dir),
+        ["friends", "add", name] => add(dir, name),
+        ["friends", "remove", name] => remove(dir, name, false),
+        ["friends", "remove", name, "--erase"] | ["friends", "remove", "--erase", name] => remove(dir, name, true),
+        ["uploads", rest @ ..] => uploads(dir, rest),
+        _ => help(),
+    }
+}

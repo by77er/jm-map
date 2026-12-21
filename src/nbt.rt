@@ -6,6 +6,8 @@
 //! Integers become numbers and text becomes strings. Floating-point numbers and arrays become null,
 //! since nothing here needs them. A gzipped file is unpacked first.
 
+use crate::gzip;
+use crate::gzip::Unpacked;
 use crate::json::Value;
 
 const END: u8 = 0;
@@ -153,50 +155,12 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// Unpacks a gzip member (RFC 1952): a header, deflate data, then a CRC and the unpacked size.
-fn gunzip(bytes: &[u8]) -> Option<Vec<u8>> {
-    if bytes.len() < 18 || bytes.get(2) != Some(&8) {
-        return None;
-    }
-    let flags = *bytes.get(3)?;
-    let mut at: usize = 10;
-    // FEXTRA: a two-byte little-endian length, then that many bytes.
-    if flags & 4 != 0 {
-        let mut length = bytes.get(at..)?.get(..2)?.to_vec();
-        length.reverse();
-        at = at.checked_add(2)?.checked_add(usize::try_from(unsigned(&length)).ok()?)?;
-    }
-    // FNAME and FCOMMENT: text ending in a zero byte.
-    for flag in [8u8, 16] {
-        if flags & flag != 0 {
-            let rest = bytes.get(at..)?;
-            let end = rest.iter().position(|&c| c == 0)?;
-            at = at.checked_add(end)?.checked_add(1)?;
-        }
-    }
-    // FHCRC: two bytes of header CRC.
-    if flags & 2 != 0 {
-        at = at.checked_add(2)?;
-    }
-    let trailer = bytes.len().checked_sub(8)?;
-    let mut size = bytes.get(trailer.checked_add(4)?..)?.to_vec();
-    size.reverse();
-    let size = usize::try_from(unsigned(&size)).ok()?;
-    if size > MAX_UNPACKED {
-        return None;
-    }
-    let mut out = vec![0u8; size];
-    // The codec gives (bytes written, bytes read).
-    match codec::inflate(bytes.get(at..trailer)?, &mut out) {
-        Ok((written, _)) if written == size => Some(out),
-        _ => None,
-    }
-}
-
 pub fn parse(bytes: &[u8]) -> Option<Value> {
     if bytes.starts_with(&[0x1f, 0x8b]) {
-        let unpacked = gunzip(bytes)?;
-        return parse_plain(&unpacked);
+        return match gzip::unpack(bytes, MAX_UNPACKED) {
+            Unpacked::Whole(unpacked) => parse_plain(&unpacked),
+            _ => None,
+        };
     }
     parse_plain(bytes)
 }

@@ -1,0 +1,244 @@
+//! Reads the body of an upload, as map-mod's PROTOCOL.md has it (version 1, "SMC1"), and refuses
+//! whatever isn't exactly that. Everything after this file works on checked data.
+
+use crate::uploads::Column;
+
+pub const MAX_BODY: usize = 2 * 1024 * 1024;
+pub const MAX_UNPACKED: usize = 16 * 1024 * 1024;
+pub const MAX_CHUNKS: usize = 64;
+/// How many 32×32-chunk regions a body may touch, which bounds the files that one upload changes.
+const MAX_REGIONS: usize = 4;
+const MAX_LAYERS: usize = 32;
+/// The world border, in chunks.
+const BORDER: i64 = 1_875_000;
+
+#[derive(Drop, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Place {
+    Surface,
+    /// The caves of one 16-block slice of height.
+    Slice(i64),
+}
+
+#[derive(Drop)]
+pub struct Layer {
+    pub place: Place,
+    pub blocks: Vec<String>,
+    pub biomes: Vec<String>,
+    /// 256 of them, row by row; `block` and `biome` index the lists above. Those not seen have
+    /// `time` 0, the others 1.
+    pub columns: Vec<Column>,
+}
+
+#[derive(Drop)]
+pub struct Chunk {
+    pub x: i64,
+    pub z: i64,
+    /// Unix milliseconds by the player's clock.
+    pub seen: i64,
+    pub layers: Vec<Layer>,
+}
+
+#[derive(Drop)]
+pub struct Batch {
+    /// The dimension's short name: overworld, the_nether or the_end.
+    pub dimension: &'static str,
+    pub chunks: Vec<Chunk>,
+}
+
+#[derive(Drop)]
+pub enum Refusal {
+    Bad(&'static str),
+    TooBig(&'static str),
+}
+
+#[derive(Drop)]
+struct Reader<'a> {
+    bytes: &'a [u8],
+}
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], Refusal> {
+        match (self.bytes.get(..n), self.bytes.get(n..)) {
+            (Some(part), Some(rest)) => {
+                self.bytes = rest;
+                Ok(part)
+            }
+            _ => Err(Refusal::Bad("The data ends too early.")),
+        }
+    }
+
+    /// A big-endian signed number of `n` bytes.
+    fn signed(&mut self, n: usize) -> Result<i64, Refusal> {
+        let part = self.take(n)?;
+        let mut v: i64 = match part.first() {
+            Some(&b) if b >= 0x80 => -1,
+            _ => 0,
+        };
+        for &b in part {
+            v = v.wrapping_mul(256) | i64::from(b);
+        }
+        Ok(v)
+    }
+
+    fn count(&mut self, n: usize) -> Result<usize, Refusal> {
+        let mut v: usize = 0;
+        for &b in self.take(n)? {
+            v = v.wrapping_mul(256) | usize::from(b);
+        }
+        Ok(v)
+    }
+
+    fn byte(&mut self) -> Result<u8, Refusal> {
+        Ok(self.take(1)?.first().copied().unwrap_or(0))
+    }
+
+    /// A block's or a biome's name.
+    fn name(&mut self) -> Result<String, Refusal> {
+        let n = self.count(2)?;
+        if n == 0 || n > 256 {
+            return Err(Refusal::Bad("A name has a wrong length."));
+        }
+        let part = self.take(n)?;
+        for &c in part {
+            let plain = (c >= b'a' && c <= b'z') || (c >= b'0' && c <= b'9');
+            if !plain && !b"_.-/:[]=,".contains(&c) {
+                return Err(Refusal::Bad("A name has a wrong character."));
+            }
+        }
+        match String::from_utf8(part.to_vec()) {
+            Ok(name) => Ok(name),
+            Err(_) => Err(Refusal::Bad("A name isn't text.")),
+        }
+    }
+}
+
+pub fn read(bytes: &[u8]) -> Result<Batch, Refusal> {
+    let mut r = Reader { bytes };
+    if r.take(4)? != b"SMC1" {
+        return Err(Refusal::Bad("The body doesn't start with SMC1."));
+    }
+    let n = r.count(2)?;
+    let name = r.take(n)?;
+    let dimension = if name == b"minecraft:overworld" {
+        "overworld"
+    } else if name == b"minecraft:the_nether" {
+        "the_nether"
+    } else if name == b"minecraft:the_end" {
+        "the_end"
+    } else {
+        return Err(Refusal::Bad("This map doesn't have that dimension."));
+    };
+    let count = r.count(2)?;
+    if count == 0 {
+        return Err(Refusal::Bad("There are no chunks."));
+    }
+    if count > MAX_CHUNKS {
+        return Err(Refusal::TooBig("There are too many chunks."));
+    }
+    let mut chunks: Vec<Chunk> = Vec::new();
+    let mut regions: Vec<(i64, i64)> = Vec::new();
+    for _ in 0..count {
+        let (x, z) = (r.signed(4)?, r.signed(4)?);
+        if x < BORDER.wrapping_neg() || x >= BORDER || z < BORDER.wrapping_neg() || z >= BORDER {
+            return Err(Refusal::Bad("A chunk lies outside the world."));
+        }
+        if chunks.iter().any(|c| c.x == x && c.z == z) {
+            return Err(Refusal::Bad("A chunk comes twice."));
+        }
+        let region = (x.wrapping_shr(5), z.wrapping_shr(5));
+        if !regions.contains(&region) {
+            regions.push(region);
+        }
+        let seen = r.signed(8)?;
+        let n = r.count(1)?;
+        if n == 0 || n > MAX_LAYERS {
+            return Err(Refusal::Bad("A chunk has a wrong number of layers."));
+        }
+        let mut layers: Vec<Layer> = Vec::new();
+        for _ in 0..n {
+            let layer = layer(&mut r, dimension)?;
+            if layers.iter().any(|l| l.place == layer.place) {
+                return Err(Refusal::Bad("A layer comes twice."));
+            }
+            layers.push(layer);
+        }
+        chunks.push(Chunk { x, z, seen, layers });
+    }
+    if !r.bytes.is_empty() {
+        return Err(Refusal::Bad("There is something after the last chunk."));
+    }
+    if regions.len() > MAX_REGIONS {
+        return Err(Refusal::TooBig("The chunks lie in too many regions."));
+    }
+    Ok(Batch { dimension, chunks })
+}
+
+fn layer(r: &mut Reader, dimension: &str) -> Result<Layer, Refusal> {
+    let kind = r.byte()?;
+    let slice = r.signed(1)?;
+    let place = match (kind, slice) {
+        (0, 0) if dimension != "the_nether" => Place::Surface,
+        (0, 0) => return Err(Refusal::Bad("The Nether has no surface.")),
+        (1, n) => Place::Slice(n),
+        _ => return Err(Refusal::Bad("A layer is of a wrong kind.")),
+    };
+    // The heights that may stand in this layer, both included.
+    let (lowest, highest) = match place {
+        Place::Surface => (-2048i64, 2047i64),
+        Place::Slice(n) => {
+            let from = n.wrapping_mul(16);
+            (std::cmp::max(from.wrapping_sub(16), -2048), from.wrapping_add(15))
+        }
+    };
+    let present = r.take(32)?;
+    let n = r.count(2)?;
+    if n > 256 {
+        return Err(Refusal::Bad("A layer has too many kinds of block."));
+    }
+    let mut blocks = Vec::new();
+    for _ in 0..n {
+        blocks.push(r.name()?);
+    }
+    let mut biomes = Vec::new();
+    for _ in 0..r.count(1)? {
+        biomes.push(r.name()?);
+    }
+    let mut columns: Vec<Column> = Vec::with_capacity(256);
+    for i in 0..256usize {
+        let bytes = r.take(10)?;
+        let bits = present.get(i / 8).copied().unwrap_or(0);
+        let bit = u32::try_from(i % 8).unwrap_or(0);
+        if bits.wrapping_shr(bit) & 1 == 0 {
+            if bytes.iter().any(|&b| b != 0) {
+                return Err(Refusal::Bad("A column that wasn't seen isn't empty."));
+            }
+            columns.push(Column::NONE);
+            continue;
+        }
+        let mut c = Reader { bytes };
+        let block = c.count(2)?;
+        let (height, ground) = (c.signed(2)?, c.signed(2)?);
+        let biome = c.count(1)?;
+        let (light, fluid, depth) = (c.byte()?, c.byte()?, c.byte()?);
+        if block >= blocks.len() || biome >= biomes.len() {
+            return Err(Refusal::Bad("A column names a block or a biome that isn't listed."));
+        }
+        if height < lowest || height > highest || ground < -2048 || ground > height {
+            return Err(Refusal::Bad("A column has a wrong height."));
+        }
+        if light > 15 || fluid > 2 || (fluid == 0) != (depth == 0) {
+            return Err(Refusal::Bad("A column has a wrong light or fluid."));
+        }
+        columns.push(Column {
+            time: 1,
+            block: u16::try_from(block).unwrap_or(0),
+            height: i16::try_from(height).unwrap_or(0),
+            ground: i16::try_from(ground).unwrap_or(0),
+            biome: u8::try_from(biome).unwrap_or(0),
+            light,
+            fluid,
+            depth,
+        });
+    }
+    Ok(Layer { place, blocks, biomes, columns })
+}

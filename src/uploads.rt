@@ -1,0 +1,496 @@
+//! Keeps what friends send, apart from receiving it (receive.rt) and from drawing it (draw.rt):
+//!
+//!   inbox/<friend>/<received>-<n>.smc    a body as it came, checked, until it is merged. A Worker
+//!       that receives uploads elsewhere would only have to leave its bodies here.
+//!   kept/<friend>/<dimension>/<surface or slice>/<x>,<z>.smr    a friend's newest look at each
+//!       column of a region, with when they saw it
+//!
+//! Every file is written beside its place and renamed. A body leaves the inbox only after all it
+//! holds has been kept, and merging one twice changes nothing, so stopping at any moment is safe.
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::batch;
+use crate::batch::{Batch, Chunk, Place};
+use crate::friends;
+use crate::gzip;
+use crate::gzip::Unpacked;
+
+/// What one friend may take on the disk. Every file counts for at least MIN_FILE.
+const MAX_USED: u64 = 512 * 1024 * 1024;
+const MIN_FILE: u64 = 64 * 1024;
+/// How many bodies of one friend may wait to be merged.
+const MAX_WAITING: usize = 256;
+/// How many bodies are merged at once. More would only take more memory.
+const AT_ONCE: usize = 16;
+/// The largest a kept region can be unpacked: 1024 chunks, and its lists of names.
+const MAX_SHEET: usize = 32 * 1024 * 1024;
+/// Bytes of one kept chunk: 256 columns of 18 bytes.
+const CHUNK_BYTES: usize = 4608;
+
+/// One column of a layer.
+#[derive(Drop, Clone, Copy)]
+pub struct Column {
+    /// When it was seen, in Unix milliseconds; 0 if it never was.
+    pub time: i64,
+    /// Which of the blocks listed beside it.
+    pub block: u16,
+    pub height: i16,
+    /// The highest block that isn't part of a tree.
+    pub ground: i16,
+    pub biome: u8,
+    pub light: u8,
+    /// 0 none, 1 water, 2 lava.
+    pub fluid: u8,
+    pub depth: u8,
+}
+
+impl Column {
+    pub const NONE: Column =
+        Column { time: 0, block: 0, height: 0, ground: 0, biome: 0, light: 0, fluid: 0, depth: 0 };
+}
+
+/// One layer of one region.
+#[derive(Drop)]
+pub struct Sheet {
+    pub blocks: Vec<String>,
+    pub biomes: Vec<String>,
+    /// 1024 chunks, row by row, those with anything in them; 256 columns each.
+    pub chunks: Vec<Option<Vec<Column>>>,
+}
+
+fn number(list: &mut Vec<String>, name: &str) -> Option<usize> {
+    if let Some(i) = list.iter().position(|n| n.as_str() == name) {
+        return Some(i);
+    }
+    list.push(String::from(name));
+    list.len().checked_sub(1)
+}
+
+impl Sheet {
+    pub fn new() -> Sheet {
+        let mut chunks = Vec::with_capacity(1024);
+        for _ in 0..1024 {
+            chunks.push(None);
+        }
+        Sheet { blocks: Vec::new(), biomes: Vec::new(), chunks }
+    }
+
+    /// Puts columns over those here that are older. `blocks` and `biomes` are what they index.
+    pub fn lay(&mut self, at: usize, blocks: &[String], biomes: &[String], columns: &[Column]) {
+        let block_numbers: Vec<Option<usize>> = blocks.iter().map(|b| number(&mut self.blocks, b.as_str())).collect();
+        let biome_numbers: Vec<Option<usize>> = biomes.iter().map(|b| number(&mut self.biomes, b.as_str())).collect();
+        self.lay_numbered(at, &block_numbers, &biome_numbers, columns);
+    }
+
+    /// Lays all of another sheet over this one.
+    pub fn lay_all(&mut self, other: &Sheet) {
+        let block_numbers: Vec<Option<usize>> = other.blocks.iter().map(|b| number(&mut self.blocks, b.as_str())).collect();
+        let biome_numbers: Vec<Option<usize>> = other.biomes.iter().map(|b| number(&mut self.biomes, b.as_str())).collect();
+        for (at, chunk) in other.chunks.iter().enumerate() {
+            if let Some(columns) = chunk {
+                self.lay_numbered(at, &block_numbers, &biome_numbers, columns);
+            }
+        }
+    }
+
+    fn lay_numbered(&mut self, at: usize, blocks: &[Option<usize>], biomes: &[Option<usize>], columns: &[Column]) {
+        let Some(slot) = self.chunks.get_mut(at) else {
+            return;
+        };
+        if slot.is_none() {
+            *slot = Some(vec![Column::NONE; 256]);
+        }
+        let Some(mine) = slot else {
+            return;
+        };
+        for (here, new) in mine.iter_mut().zip(columns.iter()) {
+            if new.time <= here.time {
+                continue;
+            }
+            // A region can't come near this many kinds; anything past it is left out.
+            let (Some(Some(block)), Some(Some(biome))) = (blocks.get(usize::from(new.block)), biomes.get(usize::from(new.biome))) else {
+                continue;
+            };
+            let (Ok(block), Ok(biome)) = (u16::try_from(*block), u8::try_from(*biome)) else {
+                continue;
+            };
+            let mut column = *new;
+            column.block = block;
+            column.biome = biome;
+            *here = column;
+        }
+    }
+
+    pub fn write(&self) -> Option<Vec<u8>> {
+        let mut out: Vec<u8> = b"SMR1".to_vec();
+        for list in [&self.blocks, &self.biomes] {
+            out.extend_from_slice(&u16::try_from(list.len()).ok()?.to_be_bytes());
+            for name in list.iter() {
+                out.extend_from_slice(&u16::try_from(name.len()).ok()?.to_be_bytes());
+                out.extend_from_slice(name.as_bytes());
+            }
+        }
+        for chunk in self.chunks.iter() {
+            let Some(columns) = chunk else {
+                out.push(0);
+                continue;
+            };
+            out.push(1);
+            // Field by field, which packs better.
+            for c in columns.iter() {
+                out.extend_from_slice(&c.time.to_be_bytes());
+            }
+            for c in columns.iter() {
+                out.extend_from_slice(&c.block.to_be_bytes());
+            }
+            for c in columns.iter() {
+                out.extend_from_slice(&c.height.to_be_bytes());
+            }
+            for c in columns.iter() {
+                out.extend_from_slice(&c.ground.to_be_bytes());
+            }
+            for c in columns.iter() {
+                out.push(c.biome);
+            }
+            for c in columns.iter() {
+                out.push(c.light);
+            }
+            for c in columns.iter() {
+                out.push(c.fluid);
+            }
+            for c in columns.iter() {
+                out.push(c.depth);
+            }
+        }
+        gzip::pack(&out)
+    }
+
+    pub fn read(file: &[u8]) -> Option<Sheet> {
+        let bytes = match gzip::unpack(file, MAX_SHEET) {
+            Unpacked::Whole(bytes) => bytes,
+            _ => return None,
+        };
+        if !bytes.starts_with(b"SMR1") {
+            return None;
+        }
+        let mut rest: &[u8] = bytes.get(4..)?;
+        let mut lists: Vec<Vec<String>> = Vec::new();
+        for _ in 0..2 {
+            let mut list = Vec::new();
+            let count = pair(rest, 0, 0)?;
+            rest = rest.get(2..)?;
+            for _ in 0..u16::from_be_bytes(count) {
+                let n = usize::from(u16::from_be_bytes(pair(rest, 0, 0)?));
+                rest = rest.get(2..)?;
+                list.push(String::from_utf8(rest.get(..n)?.to_vec()).ok()?);
+                rest = rest.get(n..)?;
+            }
+            lists.push(list);
+        }
+        let biomes = lists.pop()?;
+        let blocks = lists.pop()?;
+        let mut sheet = Sheet { blocks, biomes, chunks: Vec::with_capacity(1024) };
+        for _ in 0..1024 {
+            let there = *rest.first()?;
+            rest = rest.get(1..)?;
+            if there == 0 {
+                sheet.chunks.push(None);
+                continue;
+            }
+            let part = rest.get(..CHUNK_BYTES)?;
+            rest = rest.get(CHUNK_BYTES..)?;
+            let mut columns = Vec::with_capacity(256);
+            for i in 0..256usize {
+                let mut time: i64 = 0;
+                for &b in part.get(i.wrapping_mul(8)..)?.get(..8)? {
+                    time = time.wrapping_shl(8) | i64::from(b);
+                }
+                columns.push(Column {
+                    time,
+                    block: u16::from_be_bytes(pair(part, 2048, i)?),
+                    height: i16::from_be_bytes(pair(part, 2560, i)?),
+                    ground: i16::from_be_bytes(pair(part, 3072, i)?),
+                    biome: *part.get(i.wrapping_add(3584))?,
+                    light: *part.get(i.wrapping_add(3840))?,
+                    fluid: *part.get(i.wrapping_add(4096))?,
+                    depth: *part.get(i.wrapping_add(4352))?,
+                });
+            }
+            sheet.chunks.push(Some(columns));
+        }
+        Some(sheet)
+    }
+}
+
+fn pair(bytes: &[u8], from: usize, i: usize) -> Option<[u8; 2]> {
+    let at = from.wrapping_add(i.wrapping_mul(2));
+    let part = bytes.get(at..)?.get(..2)?;
+    Some([*part.first()?, *part.get(1)?])
+}
+
+/// The files and folders in a folder, by name.
+#[unconfined]
+fn inside(dir: &Path) -> Vec<(String, PathBuf)> {
+    let mut names: Vec<String> = Vec::new();
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries {
+            let Ok(entry) = entry else {
+                continue;
+            };
+            if let Some(name) = entry.path().file_name().and_then(|n| n.to_str()) {
+                names.push(String::from(name));
+            }
+        }
+    }
+    names.sort();
+    names.into_iter().map(|n| {
+        let path = dir.join(n.as_str());
+        (n, path)
+    }).collect()
+}
+
+/// A kept region: which one, and its file.
+#[derive(Drop)]
+pub struct Kept {
+    pub dimension: String,
+    pub place: Place,
+    pub x: i64,
+    pub z: i64,
+    pub file: PathBuf,
+}
+
+fn folder_of(place: Place) -> String {
+    match place {
+        Place::Surface => String::from("surface"),
+        Place::Slice(n) => format!("{}", n),
+    }
+}
+
+/// Every region that one friend has sent something of.
+#[unconfined]
+pub fn kept(dir: &Path, friend: &str) -> Vec<Kept> {
+    let mut out = Vec::new();
+    for (dimension, path) in inside(&dir.join("kept").join(friend)) {
+        for (layer, path) in inside(&path) {
+            let place = if layer.as_str() == "surface" {
+                Place::Surface
+            } else {
+                match crate::json::small_int(layer.as_bytes()) {
+                    Some(n) => Place::Slice(n),
+                    None => continue,
+                }
+            };
+            for (name, file) in inside(&path) {
+                let Some(stem) = name.strip_suffix(".smr") else {
+                    continue;
+                };
+                if let Some((x, z)) = crate::model::tile_name(format!("{}.png", stem).as_str()) {
+                    out.push(Kept { dimension: dimension.clone(), place, x, z, file });
+                }
+            }
+        }
+    }
+    out
+}
+
+#[unconfined]
+fn weight(file: &Path) -> u64 {
+    match fs::metadata(file) {
+        Ok(meta) => std::cmp::max(meta.len(), MIN_FILE),
+        Err(_) => 0,
+    }
+}
+
+/// How much of their space a friend has used.
+#[unconfined]
+pub fn used(dir: &Path, friend: &str) -> u64 {
+    let mut sum: u64 = 0;
+    for k in kept(dir, friend) {
+        sum = sum.saturating_add(weight(&k.file));
+    }
+    for (_, file) in inside(&dir.join("inbox").join(friend)) {
+        sum = sum.saturating_add(weight(&file));
+    }
+    sum
+}
+
+#[derive(Drop)]
+pub enum Taken {
+    Yes,
+    /// The friend's space is used up.
+    Full,
+    /// Too much of theirs is still waiting.
+    Busy,
+    Failed,
+}
+
+/// Puts a checked body in the inbox. It is on the disk when this returns `Yes`.
+#[unconfined]
+pub fn take(dir: &Path, friend: &str, body: &[u8]) -> Taken {
+    let inbox = dir.join("inbox");
+    let mine = inbox.join(friend);
+    if inside(&mine).len() >= MAX_WAITING {
+        return Taken::Busy;
+    }
+    if used(dir, friend) >= MAX_USED {
+        return Taken::Full;
+    }
+    if !friends::private_folder(&inbox) || !friends::private_folder(&mine) {
+        return Taken::Failed;
+    }
+    // Uploads that arrive in the same millisecond get names of their own from the kernel.
+    let Some(tail) = friends::random(5) else {
+        return Taken::Failed;
+    };
+    let name = format!("{}-{}.smc", friends::now(), crate::sha256::hex(&tail));
+    if friends::save_private(&mine.join(name.as_str()), body) { Taken::Yes } else { Taken::Failed }
+}
+
+/// The time in an inbox file's name.
+fn received(name: &str) -> Option<i64> {
+    let stem = name.strip_suffix(".smc")?;
+    let digits = stem.as_bytes().split(|&c| c == b'-').next()?;
+    if digits.is_empty() || digits.len() > 15 {
+        return None;
+    }
+    let mut n: i64 = 0;
+    for &c in digits {
+        if c < b'0' || c > b'9' {
+            return None;
+        }
+        n = n.wrapping_mul(10).wrapping_add(i64::from(c.wrapping_sub(b'0')));
+    }
+    Some(n)
+}
+
+pub fn read_body(body: &[u8]) -> Result<Batch, batch::Refusal> {
+    match gzip::unpack(body, batch::MAX_UNPACKED) {
+        Unpacked::Whole(bytes) => batch::read(&bytes),
+        Unpacked::TooBig => Err(batch::Refusal::TooBig("It is too large unpacked.")),
+        Unpacked::Broken => Err(batch::Refusal::Bad("The body isn't one whole gzip file.")),
+    }
+}
+
+/// The file of a kept region in a friend's folder.
+fn sheet_file(root: &Path, dimension: &str, place: Place, x: i64, z: i64) -> PathBuf {
+    root.join(dimension).join(folder_of(place).as_str()).join(format!("{},{}.smr", x, z).as_str())
+}
+
+/// A region being merged into.
+#[derive(Drop)]
+struct Open {
+    dimension: &'static str,
+    place: Place,
+    x: i64,
+    z: i64,
+    sheet: Sheet,
+}
+
+#[unconfined]
+fn open_sheet(file: &Path) -> Sheet {
+    let Ok(bytes) = fs::read(file) else {
+        return Sheet::new();
+    };
+    match Sheet::read(&bytes) {
+        Some(sheet) => sheet,
+        None => {
+            eprintln!("uploads: {} can't be read; it is set aside", file.display());
+            let _ = fs::rename(file, file.with_extension("bad"));
+            Sheet::new()
+        }
+    }
+}
+
+#[unconfined]
+fn lay_chunk(open: &mut Vec<Open>, root: &Path, dimension: &'static str, chunk: Chunk, received: i64) {
+    let time = std::cmp::max(std::cmp::min(chunk.seen, received), 1);
+    let (x, z) = (chunk.x.wrapping_shr(5), chunk.z.wrapping_shr(5));
+    let at = usize::try_from((chunk.z & 31).wrapping_mul(32) | (chunk.x & 31)).unwrap_or(0);
+    for layer in chunk.layers {
+        let place = layer.place;
+        let known = open.iter().position(|o| o.x == x && o.z == z && o.place == place && o.dimension == dimension);
+        let i = match known {
+            Some(i) => i,
+            None => {
+                let sheet = open_sheet(&sheet_file(root, dimension, place, x, z));
+                open.push(Open { dimension, place, x, z, sheet });
+                open.len().saturating_sub(1)
+            }
+        };
+        let mut columns = layer.columns;
+        for c in columns.iter_mut() {
+            if c.time != 0 {
+                c.time = time;
+            }
+        }
+        if let Some(o) = open.get_mut(i) {
+            o.sheet.lay(at, &layer.blocks, &layer.biomes, &columns);
+        }
+    }
+}
+
+/// Merges some of what waits in one friend's inbox, and says whether there was anything.
+#[unconfined]
+fn merge(dir: &Path, friend: &str) -> bool {
+    let root = dir.join("kept").join(friend);
+    let mut open: Vec<Open> = Vec::new();
+    let mut done: Vec<PathBuf> = Vec::new();
+    for (name, file) in inside(&dir.join("inbox").join(friend)) {
+        let Some(received) = received(name.as_str()) else {
+            continue;
+        };
+        // One body can touch 128 regions' layers, and each takes some megabytes while it is open.
+        if done.len() >= AT_ONCE || open.len() >= 128 {
+            break;
+        }
+        let Ok(body) = fs::read(&file) else {
+            continue;
+        };
+        match read_body(&body) {
+            Ok(batch) => {
+                let dimension = batch.dimension;
+                for chunk in batch.chunks {
+                    lay_chunk(&mut open, &root, dimension, chunk, received);
+                }
+            }
+            Err(_) => eprintln!("uploads: a body in the inbox can't be read; it is dropped"),
+        }
+        done.push(file);
+    }
+    if done.is_empty() {
+        return false;
+    }
+    for o in open.iter() {
+        let file = sheet_file(&root, o.dimension, o.place, o.x, o.z);
+        let saved = match (file.parent(), o.sheet.write()) {
+            (Some(folder), Some(bytes)) => friends::private_folder(folder) && friends::save_private(&file, &bytes),
+            _ => false,
+        };
+        if !saved {
+            // The bodies stay in the inbox for the next try.
+            eprintln!("uploads: can't write {}", file.display());
+            return false;
+        }
+    }
+    for file in done {
+        let _ = fs::remove_file(&file);
+    }
+    // Someone erased while this was merging leaves nothing behind.
+    if !friends::list(dir).iter().any(|f| f.id.as_str() == friend) {
+        let _ = fs::remove_dir_all(&root);
+    }
+    true
+}
+
+/// Merges some of what waits, and says whether there was anything.
+#[unconfined]
+pub fn merge_some(dir: &Path) -> bool {
+    let mut any = false;
+    for friend in friends::list(dir) {
+        any = merge(dir, friend.id.as_str()) || any;
+    }
+    any
+}

@@ -1,0 +1,94 @@
+//! Unpacks one gzip member (RFC 1952): a header, deflate data, then a CRC and the unpacked size.
+
+/// A big-endian unsigned number.
+fn unsigned(bytes: &[u8]) -> u64 {
+    let mut v: u64 = 0;
+    for &b in bytes {
+        v = v.wrapping_mul(256) | u64::from(b);
+    }
+    v
+}
+
+fn little(bytes: &[u8]) -> u64 {
+    let mut b = bytes.to_vec();
+    b.reverse();
+    unsigned(&b)
+}
+
+#[derive(Drop)]
+pub enum Unpacked {
+    Whole(Vec<u8>),
+    /// It says it is larger than allowed. Nothing was unpacked.
+    TooBig,
+    Broken,
+}
+
+/// Unpacks `bytes` if what comes out has at most `most` bytes. The memory it takes is what the
+/// trailer claims, checked against `most` first, and unpacking stops there, whatever the data holds.
+pub fn unpack(bytes: &[u8], most: usize) -> Unpacked {
+    match size(bytes) {
+        Some(n) if n > most => Unpacked::TooBig,
+        Some(n) => match member(bytes, n) {
+            Some(out) => Unpacked::Whole(out),
+            None => Unpacked::Broken,
+        },
+        None => Unpacked::Broken,
+    }
+}
+
+/// The unpacked size, from the trailer.
+fn size(bytes: &[u8]) -> Option<usize> {
+    if bytes.len() < 18 || !bytes.starts_with(&[0x1f, 0x8b, 8]) {
+        return None;
+    }
+    usize::try_from(little(bytes.get(bytes.len().checked_sub(4)?..)?)).ok()
+}
+
+fn member(bytes: &[u8], size: usize) -> Option<Vec<u8>> {
+    let flags = *bytes.get(3)?;
+    let mut at: usize = 10;
+    // FEXTRA: a two-byte length, then that many bytes.
+    if flags & 4 != 0 {
+        let length = little(bytes.get(at..)?.get(..2)?);
+        at = at.checked_add(2)?.checked_add(usize::try_from(length).ok()?)?;
+    }
+    // FNAME and FCOMMENT: text ending in a zero byte.
+    for flag in [8u8, 16] {
+        if flags & flag != 0 {
+            let rest = bytes.get(at..)?;
+            let end = rest.iter().position(|&c| c == 0)?;
+            at = at.checked_add(end)?.checked_add(1)?;
+        }
+    }
+    // FHCRC: two bytes of header CRC.
+    if flags & 2 != 0 {
+        at = at.checked_add(2)?;
+    }
+    let trailer = bytes.len().checked_sub(8)?;
+    let packed = bytes.get(at..trailer)?;
+    let mut out = vec![0u8; size];
+    // The codec gives (bytes written, bytes read). All of the input must have been used, so
+    // nothing hides between the data and the trailer.
+    match codec::inflate(packed, &mut out) {
+        Ok((written, read)) if written == size && read == packed.len() => {}
+        _ => return None,
+    }
+    if u64::from(crate::png::crc(&out)) != little(bytes.get(trailer..)?.get(..4)?) {
+        return None;
+    }
+    Some(out)
+}
+
+/// Packs `data` as one gzip member.
+pub fn pack(data: &[u8]) -> Option<Vec<u8>> {
+    let mut out: Vec<u8> = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255];
+    // The codec's bound on its output: deflate_bound n = n + 5 * (n / 65535 + 1).
+    let bound = data.len().checked_add(5usize.checked_mul((data.len() / 65535).checked_add(1)?)?)?;
+    let mut deflated = vec![0u8; bound];
+    let n = codec::deflate(data, 1, &mut deflated);
+    deflated.truncate(n);
+    out.extend_from_slice(&deflated);
+    out.extend_from_slice(&crate::png::crc(data).to_le_bytes());
+    out.extend_from_slice(&u32::try_from(data.len()).ok()?.to_le_bytes());
+    Some(out)
+}

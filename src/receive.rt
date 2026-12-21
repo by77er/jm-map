@@ -1,0 +1,351 @@
+//! Takes uploads over HTTP: /api/contribute/v1, as map-mod's PROTOCOL.md has it. This is the only
+//! part of the server that takes anything in, and all it does with a body is check it and hand it
+//! to uploads.rt. A key is checked before the body is read, and every limit before memory is used.
+
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use crate::batch;
+use crate::batch::Refusal;
+use crate::friends;
+use crate::json;
+use crate::uploads;
+use crate::uploads::Taken;
+
+/// How many uploads may arrive at once. Each may take MAX_BODY + MAX_UNPACKED of memory, and
+/// about as much again for what it unpacks to.
+const MAX_ARRIVING: usize = 4;
+/// How many refused requests may have what is left of them read at once.
+const MAX_LEAVING: usize = 16;
+
+/// Something that refills with time: `most` at once, then one every `every` milliseconds.
+#[derive(Drop, Clone, Copy)]
+struct Bucket {
+    left: i64,
+    filled: i64,
+}
+
+impl Bucket {
+    /// Takes one, or gives how many seconds to wait.
+    fn take(&mut self, now: i64, most: i64, every: i64) -> Option<i64> {
+        let passed = std::cmp::max(now.saturating_sub(self.filled), 0);
+        let more = passed.checked_div(every).unwrap_or(0);
+        if self.left.saturating_add(more) >= most {
+            self.left = most;
+            self.filled = now;
+        } else {
+            self.left = self.left.saturating_add(more);
+            self.filled = self.filled.saturating_add(more.saturating_mul(every));
+        }
+        if self.left > 0 {
+            self.left = self.left.saturating_sub(1);
+            return None;
+        }
+        Some((every / 1000).saturating_add(1))
+    }
+}
+
+/// How much has been asked lately. It holds an entry a friend, never one for a wrong key.
+#[derive(Drop)]
+pub struct Limits {
+    keys: HashMap<String, Bucket>,
+    failed: Bucket,
+    arriving: Arc<AtomicUsize>,
+    leaving: Arc<AtomicUsize>,
+}
+
+impl Limits {
+    pub fn new() -> Limits {
+        Limits {
+            keys: HashMap::new(),
+            failed: Bucket { left: 0, filled: 0 },
+            arriving: Arc::new(AtomicUsize::new(0)),
+            leaving: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+}
+
+#[derive(Drop)]
+struct Answer {
+    status: &'static str,
+    /// Seconds, or 0 for no Retry-After.
+    wait: i64,
+    body: Vec<u8>,
+}
+
+fn refuse(status: &'static str, code: &str, message: &str, wait: i64) -> Answer {
+    let mut body = Vec::new();
+    json::raw(&mut body, "{\"error\":");
+    json::quote(&mut body, code);
+    json::raw(&mut body, ",\"message\":");
+    json::quote(&mut body, message);
+    json::raw(&mut body, "}");
+    Answer { status, wait, body }
+}
+
+#[unconfined]
+fn send(stream: &mut TcpStream, answer: &Answer) {
+    let mut out = Vec::new();
+    json::raw(&mut out, "HTTP/1.1 ");
+    json::raw(&mut out, answer.status);
+    json::raw(&mut out, "\r\nContent-Type: application/json\r\nContent-Length: ");
+    json::int(&mut out, i64::try_from(answer.body.len()).unwrap_or(0));
+    if answer.wait > 0 {
+        json::raw(&mut out, "\r\nRetry-After: ");
+        json::int(&mut out, answer.wait);
+    }
+    json::raw(&mut out, "\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n");
+    out.extend_from_slice(&answer.body);
+    let _ = stream.write_all(&out);
+    let _ = stream.flush();
+    // Never the key, the world or the friend.
+    eprintln!("{} (upload)", answer.status);
+}
+
+/// The request, as main.rt read it.
+#[derive(Drop)]
+pub struct Request<'a> {
+    pub method: &'a [u8],
+    /// What follows /api/contribute/ in its path.
+    pub rest: &'a [u8],
+    pub authorization: Option<&'a [u8]>,
+    pub world: Option<&'a [u8]>,
+    pub length: Option<&'a [u8]>,
+    pub encoding: Option<&'a [u8]>,
+    pub chunked: bool,
+}
+
+#[derive(Drop)]
+enum Next {
+    Answer(Answer),
+    /// Read this many bytes of this friend's chunks.
+    Body(String, usize),
+}
+
+/// Answers a request, on a thread of its own if there is a body to read. `start` is what of the
+/// body came with the head.
+#[unconfined]
+pub fn handle(dir: &Path, limits: &mut Limits, request: &Request, start: Vec<u8>, mut stream: TcpStream) {
+    let has_body = request.chunked
+        || match request.length {
+            Some(l) => l != b"0",
+            None => false,
+        };
+    match decide(dir, limits, request) {
+        Next::Answer(answer) => {
+            if !has_body {
+                send(&mut stream, &answer);
+                return;
+            }
+            // Closing with unread data can lose the answer on its way, so read on for a moment.
+            let counter = limits.leaving.clone();
+            if counter.fetch_add(1, Ordering::SeqCst) >= MAX_LEAVING {
+                counter.fetch_sub(1, Ordering::SeqCst);
+                send(&mut stream, &answer);
+                return;
+            }
+            std::thread::spawn_detached(move || {
+                send(&mut stream, &answer);
+                leave(&mut stream);
+                counter.fetch_sub(1, Ordering::SeqCst);
+            });
+        }
+        Next::Body(friend, length) => {
+            let counter = limits.arriving.clone();
+            if counter.fetch_add(1, Ordering::SeqCst) >= MAX_ARRIVING {
+                counter.fetch_sub(1, Ordering::SeqCst);
+                send(&mut stream, &refuse("429 Too Many Requests", "slow_down", "The server is busy with other uploads.", 2));
+                return;
+            }
+            let dir = dir.to_path_buf();
+            std::thread::spawn_detached(move || {
+                arrive(&dir, friend.as_str(), length, start, stream);
+                counter.fetch_sub(1, Ordering::SeqCst);
+            });
+        }
+    }
+}
+
+/// Reads and drops what is still coming, for at most three seconds and 4 MiB.
+#[unconfined]
+fn leave(stream: &mut TcpStream) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+    let until = friends::now().saturating_add(3000);
+    let mut buffer = [0u8; 8192];
+    let mut left: usize = 4 * 1024 * 1024;
+    while friends::now() < until {
+        match stream.read(&mut buffer) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => match left.checked_sub(n) {
+                Some(l) => left = l,
+                None => return,
+            },
+        }
+    }
+}
+
+fn digits(b: &[u8]) -> Option<usize> {
+    if b.is_empty() || b.len() > 12 {
+        return None;
+    }
+    let mut n: usize = 0;
+    for &c in b {
+        if c < b'0' || c > b'9' {
+            return None;
+        }
+        n = n.wrapping_mul(10).wrapping_add(usize::from(c.wrapping_sub(b'0')));
+    }
+    Some(n)
+}
+
+/// Everything that is settled before any of the body is read.
+#[unconfined]
+fn decide(dir: &Path, limits: &mut Limits, request: &Request) -> Next {
+    let settings = friends::settings(dir);
+    let friend = match request.authorization {
+        Some(a) => friends::check(dir, a),
+        None => None,
+    };
+    if !settings.open {
+        // How the owner sets the world: see `accept-world`.
+        if let (Some(_), Some(world)) = (&friend, request.world) {
+            if settings.world.is_empty() {
+                friends::offer_world(dir, world);
+            }
+        }
+        return Next::Answer(refuse("404 Not Found", "not_open", "This server isn't taking uploads.", 0));
+    }
+    let path = match request.rest.split(|&c| c == b'?').next() {
+        Some(p) => p,
+        None => request.rest,
+    };
+    if !path.starts_with(b"v1/") {
+        return Next::Answer(refuse("426 Upgrade Required", "old_protocol", "This server speaks version 1. Please update the mod.", 0));
+    }
+    let path = path.get(3..).unwrap_or(b"");
+    let now = friends::now();
+    let Some(friend) = friend else {
+        // One small limit for all wrong keys together. Right ones never touch it.
+        return Next::Answer(match limits.failed.take(now, 20, 3000) {
+            None => refuse("401 Unauthorized", "bad_key", "This key doesn't work.", 0),
+            Some(wait) => refuse("429 Too Many Requests", "slow_down", "Too many wrong keys. Please wait.", wait),
+        });
+    };
+    let mut bucket = match limits.keys.get(&friend.id) {
+        Some(&b) => b,
+        None => Bucket { left: 20, filled: now },
+    };
+    let wait = bucket.take(now, 20, 1000);
+    limits.keys.insert(friend.id.clone(), bucket);
+    if let Some(wait) = wait {
+        return Next::Answer(refuse("429 Too Many Requests", "slow_down", "Too many requests. Please wait.", wait));
+    }
+    if request.world != Some(settings.world.as_bytes()) {
+        return Next::Answer(refuse("403 Forbidden", "wrong_world", "This map is of another world.", 0));
+    }
+    if path == b"hello" {
+        if request.method != b"GET" {
+            return Next::Answer(refuse("405 Method Not Allowed", "bad_method", "Use GET here.", 0));
+        }
+        let mut body = Vec::new();
+        json::raw(&mut body, "{\"protocol\":1,\"name\":");
+        json::quote(&mut body, friend.name.as_str());
+        json::raw(&mut body, ",\"map\":");
+        let map = match settings.map.get(1) {
+            Some(folder) => folder.replace("~", " "),
+            None => String::new(),
+        };
+        json::quote(&mut body, map.as_str());
+        json::raw(&mut body, ",\"maxBody\":");
+        json::int(&mut body, i64::try_from(batch::MAX_BODY).unwrap_or(0));
+        json::raw(&mut body, ",\"maxChunks\":");
+        json::int(&mut body, i64::try_from(batch::MAX_CHUNKS).unwrap_or(0));
+        json::raw(&mut body, "}");
+        return Next::Answer(Answer { status: "200 OK", wait: 0, body });
+    }
+    if path != b"chunks" {
+        return Next::Answer(refuse("404 Not Found", "not_found", "There is nothing here.", 0));
+    }
+    if request.method != b"POST" {
+        return Next::Answer(refuse("405 Method Not Allowed", "bad_method", "Use POST here.", 0));
+    }
+    let length = match request.length {
+        Some(l) if !request.chunked => digits(l),
+        _ => None,
+    };
+    let Some(length) = length else {
+        return Next::Answer(refuse("411 Length Required", "length_required", "The body needs a Content-Length.", 0));
+    };
+    if length > batch::MAX_BODY {
+        return Next::Answer(refuse("413 Content Too Large", "too_big", "The body is too large.", 0));
+    }
+    if request.encoding != Some(b"gzip") {
+        return Next::Answer(refuse("400 Bad Request", "bad_body", "The body must be gzip.", 0));
+    }
+    Next::Body(friend.id, length)
+}
+
+/// Reads a body of `length` bytes, or gives up after 30 seconds.
+#[unconfined]
+fn read_all(stream: &mut TcpStream, start: Vec<u8>, length: usize) -> Option<Vec<u8>> {
+    let until = friends::now().saturating_add(30_000);
+    let mut body = start;
+    let mut buffer = vec![0u8; 65536];
+    while body.len() < length {
+        if friends::now() > until {
+            return None;
+        }
+        let n = match stream.read(&mut buffer) {
+            Ok(0) | Err(_) => return None,
+            Ok(n) => n,
+        };
+        body.extend_from_slice(buffer.get(..n)?);
+    }
+    body.truncate(length);
+    Some(body)
+}
+
+#[unconfined]
+fn arrive(dir: &Path, friend: &str, length: usize, start: Vec<u8>, mut stream: TcpStream) {
+    let answer = match read_all(&mut stream, start, length) {
+        Some(body) => store(dir, friend, &body),
+        None => refuse("503 Service Unavailable", "incomplete", "The body didn't come whole. Please send it again.", 0),
+    };
+    send(&mut stream, &answer);
+}
+
+/// Whether a friend may still upload.
+#[unconfined]
+fn welcome(dir: &Path, friend: &str) -> bool {
+    friends::settings(dir).open && friends::list(dir).iter().any(|f| f.active && f.id.as_str() == friend)
+}
+
+#[unconfined]
+fn store(dir: &Path, friend: &str, body: &[u8]) -> Answer {
+    let count = match uploads::read_body(body) {
+        Ok(batch) => batch.chunks.len(),
+        Err(Refusal::Bad(why)) => return refuse("400 Bad Request", "bad_body", why, 0),
+        Err(Refusal::TooBig(why)) => return refuse("413 Content Too Large", "too_big", why, 0),
+    };
+    // The key may have been taken away while the body came in.
+    if !welcome(dir, friend) {
+        return refuse("401 Unauthorized", "bad_key", "This key doesn't work.", 0);
+    }
+    match uploads::take(dir, friend, body) {
+        Taken::Yes => {
+            let mut out = Vec::new();
+            json::raw(&mut out, "{\"accepted\":");
+            json::int(&mut out, i64::try_from(count).unwrap_or(0));
+            json::raw(&mut out, "}");
+            Answer { status: "200 OK", wait: 0, body: out }
+        }
+        Taken::Full => refuse("507 Insufficient Storage", "full", "Your space on this server is used up.", 0),
+        Taken::Busy => refuse("429 Too Many Requests", "slow_down", "Your last uploads are still being drawn.", 5),
+        Taken::Failed => refuse("500 Internal Server Error", "failed", "The server couldn't save this. Please try again later.", 0),
+    }
+}

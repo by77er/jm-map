@@ -49,6 +49,11 @@ fn crc_table() -> Vec<u32> {
     table
 }
 
+/// The CRC-32 that PNG and gzip share.
+pub fn crc(data: &[u8]) -> u32 {
+    crc32(&crc_table(), &[data])
+}
+
 fn crc32(table: &[u32], parts: &[&[u8]]) -> u32 {
     let mut c: u32 = 0xFFFFFFFF;
     for part in parts {
