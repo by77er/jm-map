@@ -1,16 +1,20 @@
 package sharedmap.ui;
 
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.stream.Stream;
 import net.minecraft.ChatFormatting;
+import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.components.CycleButton;
 import net.minecraft.client.gui.components.EditBox;
 import net.minecraft.client.gui.components.MultiLineTextWidget;
-import net.minecraft.client.gui.components.StringWidget;
+import net.minecraft.client.gui.components.OptionsList;
 import net.minecraft.client.gui.components.Tooltip;
+import net.minecraft.client.gui.layouts.LinearLayout;
 import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.client.gui.screens.options.OptionsSubScreen;
 import net.minecraft.network.chat.CommonComponents;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.MutableComponent;
@@ -21,132 +25,111 @@ import sharedmap.format.WorldCode;
 import sharedmap.upload.Courier;
 import sharedmap.upload.Key;
 import sharedmap.upload.Settings;
+import sharedmap.upload.Standing;
 import sharedmap.upload.Status;
 
-/** The mod's only screen. Changes count once the player presses Done or Test connection. */
-public final class SettingsScreen extends Screen {
-  private static final int WIDTH = 300;
-  private static final int GAP = 4;
-  private static final int HALF = (WIDTH - GAP) / 2;
+/**
+ * The mod's only screen, laid out like the game's own options. A change counts a moment after the
+ * player stops typing, so a pasted key is tried at once, without a button for it.
+ */
+public final class SettingsScreen extends OptionsSubScreen {
+  private static final int BIG = 310;
+  private static final int SMALL = 150;
   private static final int ROW = 20;
-  private static final int LINE = 10;
-  private static final int REMOVE_WIDTH = 60;
-  private static final int LABEL = 72;
-  private static final int BOX = WIDTH - LABEL;
-  private static final int HEIGHT = 218;
   private static final int LONGEST_TEXT = 200;
   private static final int SHOWN_OF_CODE = 16;
+  private static final int FOOTER = 56;
+  private static final long QUIET_NANOS = 800_000_000L;
   private static final List<Integer> DISK_LIMITS = List.of(16, 32, 64, 128, 256);
   private static final List<Integer> UPLOAD_LIMITS = List.of(0, 10, 25, 50, 100, 250);
 
-  private final @Nullable Screen parent;
   private final Courier courier;
   private final Optional<WorldCode> server;
   private Settings settings;
+  private Settings applied;
+  private long changedAt;
   private Optional<Live> live = Optional.empty();
 
   /** The widgets that show how things stand right now. */
-  private record Live(
-      MultiLineTextWidget status, CycleButton<Boolean> share, Button all, Button clear) {}
+  private record Live(MultiLineTextWidget status, CycleButton<Boolean> share, Button clear) {}
 
   /**
    * @param parent the screen to go back to, or null for the game
    * @param server the code of the server or Realm the player is on, if land from there can be
    *     shared
    */
+  @SuppressWarnings("NullAway") // the game takes no screen to go back to as "back to the game"
   public SettingsScreen(@Nullable Screen parent, Courier courier, Optional<WorldCode> server) {
-    super(Component.translatable("sharedmap.title"));
-    this.parent = parent;
+    super(parent, Minecraft.getInstance().options, Component.translatable("sharedmap.title"));
     this.courier = courier;
     this.server = server;
     settings = courier.status().settings();
+    applied = settings;
   }
 
   @Override
-  protected void init() {
-    int x = (width - WIDTH) / 2;
-    int right = x + HALF + GAP;
-    int y = Math.max(GAP, (height - HEIGHT) / 2);
-    addRenderableWidget(new StringWidget(x, y, WIDTH, LINE, title, font));
-    y += LINE + GAP;
-    addRenderableWidget(enabled(x, y));
-    addRenderableWidget(
-        button(
-            "sharedmap.test", right, y, _ -> courier.configure(settings), _ -> courier.askNow()));
-    y += ROW + GAP;
-    label(x, y + (ROW - LINE) / 2, LABEL, Component.translatable("sharedmap.address"));
-    addRenderableWidget(address(x + LABEL, y));
-    y += ROW + GAP;
-    label(x, y + (ROW - LINE) / 2, LABEL, Component.translatable("sharedmap.key"));
-    EditBox key = addRenderableWidget(key(x + LABEL, y));
-    addRenderableWidget(
-        Button.builder(Component.translatable("sharedmap.key.remove"), _ -> removeKey(key))
-            .bounds(x + WIDTH - REMOVE_WIDTH, y, REMOVE_WIDTH, ROW)
-            .build());
-    y += ROW + GAP;
-    addRenderableWidget(uploadLimit(x, y));
-    addRenderableWidget(diskLimit(right, y));
-    y += ROW + GAP;
-    label(x, y, WIDTH, codeLine());
-    y += LINE;
-    CycleButton<Boolean> share = addRenderableWidget(share(x, y));
-    addRenderableWidget(copyCode(right, y));
-    y += ROW + GAP;
-    Button all = addRenderableWidget(allServers(x, y));
-    Button clear = addRenderableWidget(clear(right, y));
-    y += ROW + GAP;
-    var status = new MultiLineTextWidget(x, y, Component.empty(), font).setMaxWidth(WIDTH);
-    addRenderableWidget(status);
-    addRenderableWidget(
-        Button.builder(CommonComponents.GUI_DONE, _ -> done())
-            .bounds(x, Math.min(height - ROW - GAP, y + 3 * LINE), WIDTH, ROW)
-            .build());
-    live = Optional.of(new Live(status, share, all, clear));
+  protected void addOptions() {
+    OptionsList list = Objects.requireNonNull(this.list);
+    list.addHeader(Component.translatable("sharedmap.section.map"));
+    list.addBig(address());
+    EditBox key = key();
+    list.addSmall(key, removeKey(key));
+    list.addHeader(serverHeading());
+    CycleButton<Boolean> share = share();
+    list.addSmall(share, copyCode());
+    Button clear = clear();
+    list.addSmall(location(), clear);
+    list.addHeader(
+        Component.translatable("sharedmap.location.public").withStyle(ChatFormatting.GRAY));
+    list.addSmall(uploadLimit(), diskLimit());
+    live = Optional.of(new Live(statusText(), share, clear));
     tick();
   }
 
-  private void label(int x, int y, int width, Component text) {
-    addRenderableWidget(new StringWidget(x, y, width, LINE, text, font));
+  @Override
+  protected void addFooter() {
+    layout.setFooterHeight(FOOTER);
+    var footer = LinearLayout.vertical().spacing(4);
+    footer.defaultCellSetting().alignHorizontallyCenter();
+    live.ifPresent(l -> footer.addChild(l.status));
+    footer.addChild(Button.builder(CommonComponents.GUI_DONE, _ -> onClose()).width(200).build());
+    layout.addToFooter(footer);
   }
 
-  private static Button button(
-      String text, int x, int y, Button.OnPress first, Button.OnPress second) {
-    return Button.builder(
-            Component.translatable(text),
-            b -> {
-              first.onPress(b);
-              second.onPress(b);
-            })
-        .bounds(x, y, HALF, ROW)
-        .build();
+  private MultiLineTextWidget statusText() {
+    return new MultiLineTextWidget(Component.empty(), font).setMaxWidth(BIG).setCentered(true);
   }
 
-  private CycleButton<Boolean> enabled(int x, int y) {
-    return CycleButton.onOffBuilder(settings.enabled())
-        .create(
-            x,
-            y,
-            HALF,
-            ROW,
-            Component.translatable("sharedmap.enabled"),
-            (_, on) -> settings = settings.withEnabled(on));
+  private Component serverHeading() {
+    return switch (courier.status().standing()) {
+      case Standing.Accepted(String name) when !name.isEmpty() ->
+          Component.translatable("sharedmap.section.server_named", name);
+      case Standing.SwitchedOff(String name) when !name.isEmpty() ->
+          Component.translatable("sharedmap.section.server_named", name);
+      default -> Component.translatable("sharedmap.section.server");
+    };
   }
 
-  private EditBox address(int x, int y) {
-    var box = new EditBox(font, x, y, BOX, ROW, Component.translatable("sharedmap.address"));
+  private void changed(Settings s) {
+    settings = s;
+    changedAt = System.nanoTime();
+  }
+
+  private EditBox address() {
+    var box = new EditBox(font, BIG, ROW, Component.translatable("sharedmap.address"));
     box.setMaxLength(LONGEST_TEXT);
     box.setValue(settings.address());
-    box.setResponder(typed -> settings = settings.withAddress(typed));
+    box.setTooltip(tooltip("sharedmap.address"));
+    box.setResponder(typed -> changed(settings.withAddress(typed)));
     return box;
   }
 
   /**
    * Never shows a key: dots for one that is being typed or pasted, a hint for one that is saved.
    */
-  private EditBox key(int x, int y) {
+  private EditBox key() {
     var box =
-        new EditBox(
-            font, x, y, BOX - REMOVE_WIDTH - GAP, ROW, Component.translatable("sharedmap.key")) {
+        new EditBox(font, SMALL, ROW, Component.translatable("sharedmap.key")) {
           @Override
           protected MutableComponent createNarrationMessage() {
             return Component.translatable("sharedmap.key"); // the usual one reads the text aloud
@@ -158,7 +141,7 @@ public final class SettingsScreen extends Screen {
     box.setHint(keyHint());
     box.setResponder(typed -> {
       if (!typed.isBlank()) {
-        settings = settings.withKey(typed);
+        changed(settings.withKey(typed));
       }
     });
     return box;
@@ -170,23 +153,80 @@ public final class SettingsScreen extends Screen {
         : Component.literal(Key.masked(settings.key())).withStyle(ChatFormatting.GRAY);
   }
 
-  private void removeKey(EditBox box) {
-    box.setValue("");
-    settings = settings.withKey("");
-    box.setHint(keyHint());
+  private Button removeKey(EditBox box) {
+    return Button.builder(
+            Component.translatable("sharedmap.key.remove"),
+            _ -> {
+              box.setValue("");
+              changed(settings.withKey(""));
+              box.setHint(keyHint());
+            })
+        .width(SMALL)
+        .build();
   }
 
-  private CycleButton<Integer> uploadLimit(int x, int y) {
+  private CycleButton<Boolean> share() {
+    boolean on = server.map(s -> !settings.switchedOff().contains(s)).orElse(false);
+    return CycleButton.onOffBuilder(on)
+        .withTooltip(_ -> tooltip("sharedmap.server.share.why"))
+        .create(
+            0,
+            0,
+            SMALL,
+            ROW,
+            Component.translatable("sharedmap.server.share"),
+            (_, now) -> server.ifPresent(s -> changed(settings.withServer(s, now))));
+  }
+
+  private Button copyCode() {
+    var why =
+        Tooltip.create(
+            server
+                .map(w -> w.hex().substring(0, SHOWN_OF_CODE) + "…")
+                .map(shown -> Component.translatable("sharedmap.server.why", shown))
+                .orElse(Component.translatable("sharedmap.server.none")));
+    var b =
+        Button.builder(
+                Component.translatable("sharedmap.server.copy"),
+                pressed -> {
+                  server.ifPresent(w -> minecraft.keyboardHandler.setClipboard(w.hex()));
+                  pressed.setMessage(Component.translatable("sharedmap.server.done"));
+                })
+            .width(SMALL)
+            .tooltip(why)
+            .build();
+    b.active = server.isPresent();
+    return b;
+  }
+
+  private CycleButton<Boolean> location() {
+    return CycleButton.onOffBuilder(settings.shareLocation())
+        .withTooltip(_ ->
+            tooltip(
+                courier.status().markers()
+                        || !(courier.status().standing() instanceof Standing.Accepted)
+                    ? "sharedmap.location.why"
+                    : "sharedmap.location.not_yet"))
+        .create(
+            0,
+            0,
+            SMALL,
+            ROW,
+            Component.translatable("sharedmap.location"),
+            (_, on) -> changed(settings.withShareLocation(on)));
+  }
+
+  private CycleButton<Integer> uploadLimit() {
     return CycleButton.builder(SettingsScreen::uploadLimitText, settings.uploadLimitKb())
         .withValues(choices(UPLOAD_LIMITS, settings.uploadLimitKb()))
         .withTooltip(_ -> tooltip("sharedmap.upload_limit.why"))
         .create(
-            x,
-            y,
-            HALF,
+            0,
+            0,
+            SMALL,
             ROW,
             Component.translatable("sharedmap.upload_limit"),
-            (_, kb) -> settings = settings.withUploadLimitKb(kb));
+            (_, kb) -> changed(settings.withUploadLimitKb(kb)));
   }
 
   private static Component uploadLimitText(int kb) {
@@ -195,17 +235,17 @@ public final class SettingsScreen extends Screen {
         : Component.literal(kb + " KB/s");
   }
 
-  private CycleButton<Integer> diskLimit(int x, int y) {
+  private CycleButton<Integer> diskLimit() {
     return CycleButton.<Integer>builder(mb -> Component.literal(mb + " MB"), settings.diskLimitMb())
         .withValues(choices(DISK_LIMITS, settings.diskLimitMb()))
         .withTooltip(_ -> tooltip("sharedmap.disk_limit.why"))
         .create(
-            x,
-            y,
-            HALF,
+            0,
+            0,
+            SMALL,
             ROW,
             Component.translatable("sharedmap.disk_limit"),
-            (_, mb) -> settings = settings.withDiskLimitMb(mb));
+            (_, mb) -> changed(settings.withDiskLimitMb(mb)));
   }
 
   /** The usual choices, and the current one if someone wrote another in the file. */
@@ -217,84 +257,39 @@ public final class SettingsScreen extends Screen {
     return Tooltip.create(Component.translatable(text));
   }
 
-  private Component codeLine() {
-    return server
-        .map(w -> w.hex().substring(0, SHOWN_OF_CODE) + "…")
-        .map(shown -> Component.translatable("sharedmap.server", shown))
-        .orElse(Component.translatable("sharedmap.server.none"));
-  }
-
-  private CycleButton<Boolean> share(int x, int y) {
-    boolean on = server.map(s -> !settings.switchedOff().contains(s)).orElse(false);
-    return CycleButton.onOffBuilder(on)
-        .withTooltip(_ ->
-            tooltip(isAccepted() ? "sharedmap.server.share.why" : "sharedmap.server.share.none"))
-        .create(
-            x,
-            y,
-            HALF,
-            ROW,
-            Component.translatable("sharedmap.server.share"),
-            (_, now) -> server.ifPresent(s -> settings = settings.withServer(s, now)));
-  }
-
-  private boolean isAccepted() {
-    return server.filter(courier.status().servers()::containsKey).isPresent();
-  }
-
-  private Button allServers(int x, int y) {
-    return Button.builder(
-            Component.translatable("sharedmap.servers"),
-            _ ->
-                minecraft.gui.setScreen(
-                    new ServersScreen(
-                        this, courier.status().servers(), settings, s -> settings = s)))
-        .bounds(x, y, HALF, ROW)
-        .build();
-  }
-
-  private Button copyCode(int x, int y) {
-    var b =
-        Button.builder(
-                Component.translatable("sharedmap.server.copy"),
-                pressed -> {
-                  server.ifPresent(w -> minecraft.keyboardHandler.setClipboard(w.hex()));
-                  pressed.setMessage(Component.translatable("sharedmap.server.done"));
-                })
-            .bounds(x, y, HALF, ROW)
-            .tooltip(tooltip("sharedmap.server.why"))
-            .build();
-    b.active = server.isPresent();
-    return b;
-  }
-
-  private Button clear(int x, int y) {
+  private Button clear() {
     return Button.builder(Component.empty(), _ -> courier.clear())
-        .bounds(x, y, HALF, ROW)
+        .width(SMALL)
         .tooltip(tooltip("sharedmap.clear.why"))
         .build();
   }
 
   @Override
   public void tick() {
+    if (!settings.equals(applied) && System.nanoTime() - changedAt > QUIET_NANOS) {
+      apply();
+    }
     Status now = courier.status();
     live.ifPresent(l -> {
       l.status.setMessage(StatusText.of(now));
-      l.share.active = isAccepted();
-      l.all.active = !now.servers().isEmpty();
+      l.share.active = server.filter(now.servers()::containsKey).isPresent();
       l.clear.setMessage(
           Component.translatable("sharedmap.clear", StatusText.megabytes(now.diskBytes())));
       l.clear.active = now.diskBytes() > 0 || now.waiting() > 0;
     });
+    repositionElements();
   }
 
-  private void done() {
+  private void apply() {
     courier.configure(settings);
-    onClose();
+    applied = settings;
   }
 
   @Override
-  public void onClose() {
-    minecraft.gui.setScreen(parent);
+  public void removed() {
+    super.removed();
+    if (!settings.equals(applied)) {
+      apply();
+    }
   }
 }

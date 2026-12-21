@@ -7,6 +7,9 @@ import sharedmap.format.WorldCode;
 sealed interface Message {
   record Seen(Captured captured) implements Message {}
 
+  /** Where the player is now. */
+  record Position(Spot spot) implements Message {}
+
   record Configure(Settings settings) implements Message {}
 
   /** The player came into a world, or left it; empty where nothing may be recorded. */

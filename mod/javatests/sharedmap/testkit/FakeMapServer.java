@@ -33,7 +33,9 @@ public final class FakeMapServer implements AutoCloseable {
   private final List<Got> chunks = new CopyOnWriteArrayList<>();
   private final List<Integer> batches = new CopyOnWriteArrayList<>();
   private final List<String> problems = new CopyOnWriteArrayList<>();
+  private final List<String> positions = new CopyOnWriteArrayList<>();
   private final AtomicInteger requests = new AtomicInteger();
+  private volatile List<String> features = List.of("position");
   private volatile List<WorldCode> worlds = List.of(Samples.WORLD);
   private volatile Optional<Refusal> refusal = Optional.empty();
   private volatile int most = Body.MOST_CHUNKS;
@@ -85,6 +87,11 @@ public final class FakeMapServer implements AutoCloseable {
     worlds = List.of(accepted);
   }
 
+  /** What hello says the map can do besides taking land. */
+  public void offer(String... offered) {
+    features = List.of(offered);
+  }
+
   public void refuse(int status, String code) {
     refusal = Optional.of(new Refusal(status, code));
   }
@@ -116,6 +123,11 @@ public final class FakeMapServer implements AutoCloseable {
     return problems;
   }
 
+  /** Each position call, in order: the body of a POST, or DELETE. */
+  public List<String> positions() {
+    return positions;
+  }
+
   public int requests() {
     return requests.get();
   }
@@ -145,6 +157,7 @@ public final class FakeMapServer implements AutoCloseable {
     switch (x.getRequestURI().getPath()) {
       case "/api/contribute/v1/hello" -> answer(x, 200, hello());
       case "/api/contribute/v1/chunks" -> receive(x, body);
+      case "/api/contribute/v1/position" -> position(x, body);
       default -> {
         problems.add("unexpected path " + x.getRequestURI().getPath());
         refuse(x, 404, "");
@@ -157,8 +170,11 @@ public final class FakeMapServer implements AutoCloseable {
         worlds.stream()
             .map(w -> "{\"code\":\"" + w.hex() + "\",\"name\":\"Test World\"}")
             .collect(Collectors.joining(","));
-    // "features" is from a later version of the protocol, and the mod has to pass over it
-    return "{\"protocol\":1,\"features\":[\"position\"],\"name\":\"Tester\","
+    String offered = features.stream().map(f -> "\"" + f + "\"").collect(Collectors.joining(","));
+    // "later" stands for anything a later version may add, which the mod has to pass over
+    return "{\"protocol\":1,\"later\":{\"x\":[1]},\"features\":["
+        + offered
+        + "],\"name\":\"Tester\","
         + "\"map\":\"Test Map\",\"maxBody\":2097152,\"maxChunks\":64,\"worlds\":["
         + list
         + "]}";
@@ -194,6 +210,26 @@ public final class FakeMapServer implements AutoCloseable {
     }
     batches.add(body.chunks().size());
     answer(x, 200, "{\"accepted\":" + body.chunks().size() + "}");
+  }
+
+  private void position(HttpExchange x, byte[] body) throws IOException {
+    Optional<WorldCode> world =
+        Optional.ofNullable(x.getRequestHeaders().getFirst("X-World")).flatMap(WorldCode::parse);
+    if (world.isEmpty() || !worlds.contains(world.get())) {
+      refuse(x, 403, "wrong_world");
+      return;
+    }
+    switch (x.getRequestMethod()) {
+      case "POST" -> {
+        if (body.length > 512) {
+          problems.add("a position of " + body.length + " bytes");
+        }
+        positions.add(new String(body, StandardCharsets.UTF_8));
+      }
+      case "DELETE" -> positions.add("DELETE");
+      default -> problems.add("position with " + x.getRequestMethod());
+    }
+    x.sendResponseHeaders(204, -1);
   }
 
   private static long regions(Body b) {

@@ -439,4 +439,70 @@ class CourierTest {
     until("all sent", () -> server.chunks().size() == 5);
     assertEquals(2, server.chunks().stream().filter(g -> g.world().equals(Samples.WORLD)).count());
   }
+
+  private static final Spot HERE = new Spot(Dimension.OVERWORLD, -316, 71, 42, 135);
+
+  @Test
+  void theMarkerFollowsThePlayerAndStaysWhileTheyStandStill() throws InterruptedException {
+    join();
+    courier.position(HERE);
+    until("shown", () -> server.positions().size() == 1);
+    assertEquals(
+        "{\"dimension\":\"minecraft:overworld\",\"x\":-316,\"y\":71,\"z\":42,\"yaw\":135,"
+            + "\"everybody\":true}",
+        server.positions().getFirst());
+    courier.position(new Spot(Dimension.NETHER, 1, 2, 3, -90));
+    until("moved", () -> server.positions().size() == 2);
+    assertTrue(server.positions().get(1).contains("\"yaw\":270"));
+    until("again while standing still", () -> server.positions().size() == 3);
+    assertTrue(courier.status().markers());
+  }
+
+  @Test
+  void theMarkerGoesWhenSwitchedOffOrLeaving() throws InterruptedException {
+    join();
+    courier.position(HERE);
+    until("shown", () -> server.positions().size() == 1);
+    Settings on = courier.status().settings();
+    courier.configure(on.withShareLocation(false));
+    until("taken away", () -> server.positions().getLast().equals("DELETE"));
+    courier.configure(on);
+    courier.position(HERE);
+    until("back", () -> !server.positions().getLast().equals("DELETE"));
+    courier.enter(Optional.empty());
+    until("taken away on leaving", () -> server.positions().getLast().equals("DELETE"));
+    int calls = server.positions().size();
+    courier.position(HERE);
+    Thread.sleep(300);
+    assertEquals(calls, server.positions().size(), "nothing while playing alone");
+  }
+
+  @Test
+  void theMarkerGoesWhenTheGameCloses() throws InterruptedException {
+    join();
+    courier.position(HERE);
+    until("shown", () -> server.positions().size() == 1);
+    courier.close();
+    assertEquals("DELETE", server.positions().getLast());
+  }
+
+  @Test
+  void noMarkerWhereTheMapCantShowOne() throws InterruptedException {
+    server.offer();
+    join();
+    courier.position(HERE);
+    Thread.sleep(300);
+    assertEquals(List.of(), server.positions());
+    assertTrue(!courier.status().markers());
+  }
+
+  @Test
+  void noMarkerOfAServerThatIsSwitchedOff() throws InterruptedException {
+    join();
+    courier.configure(courier.status().settings().withServer(Samples.WORLD, false));
+    until("off", () -> courier.status().standing() instanceof Standing.SwitchedOff);
+    courier.position(HERE);
+    Thread.sleep(300);
+    assertEquals(List.of(), server.positions());
+  }
 }

@@ -30,7 +30,6 @@ final class Together {
       player.game().takeScreenshot("together");
       player.game().setScreen(() -> hook().getModConfigScreenFactory().create(null));
       player.game().waitTicks(5);
-      player.game().clickScreenButton("sharedmap.test");
       player.game().waitTicks(40);
       player.game().takeScreenshot("from-mod-menu");
     }

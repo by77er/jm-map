@@ -31,6 +31,9 @@ public final class Courier implements AutoCloseable {
   private static final Duration AFTER_A_MISHAP = Duration.ofSeconds(30);
   private static final Duration SAVE_EVERY = Duration.ofMinutes(10);
   private static final Duration LAST_WORDS = Duration.ofSeconds(5);
+  private static final Duration GOODBYE = Duration.ofSeconds(2);
+  private static final long MOVED_EVERY = 3_000;
+  private static final long STILL_EVERY = 10_000;
 
   private final BlockingQueue<Message> inbox = new LinkedBlockingQueue<>();
 
@@ -74,6 +77,16 @@ public final class Courier implements AutoCloseable {
   private long notBefore = now();
   private long lastHello = now();
   private long lastSave = now();
+  // The player's marker. Its requests go beside the others, so that a long upload never holds it
+  // up.
+  private Set<String> features = Set.of();
+  private Optional<Spot> spot = Optional.empty();
+  private Optional<Spot> spotSent = Optional.empty();
+  private long spotSentAt;
+  private long spotQuestion = -1;
+  private Optional<WorldCode> markerIn = Optional.empty();
+  private boolean markerRefused;
+
   private final Set<Notice> told = new HashSet<>();
   private String lastMishap = "";
   private long sentChunks;
@@ -111,6 +124,11 @@ public final class Courier implements AutoCloseable {
   public void take(Captured c) throws InterruptedException {
     room.acquire();
     inbox.add(new Message.Seen(c));
+  }
+
+  /** Where the player is. Cheap enough for the game thread, about once a second. */
+  public void position(Spot s) {
+    inbox.add(new Message.Position(s));
   }
 
   public void configure(Settings s) {
@@ -152,6 +170,7 @@ public final class Courier implements AutoCloseable {
       while (true) {
         Message m = inbox.poll(nap, TimeUnit.MILLISECONDS);
         if (m instanceof Message.Quit) {
+          goodbye();
           return;
         }
         nap = step(outbox, Optional.ofNullable(m));
@@ -217,9 +236,12 @@ public final class Courier implements AutoCloseable {
           outbox.add(c, now());
         }
       }
+      case Message.Position(Spot s) -> spot = Optional.of(s);
       case Message.Configure(Settings s) -> configure(outbox, s);
       case Message.Enter(Optional<WorldCode> w) -> {
         world = w;
+        spot = Optional.empty();
+        markerRefused = false;
         told.remove(Notice.Trouble.SERVER_NOT_ACCEPTED);
         told.removeIf(n -> n instanceof Notice.Sharing);
         if (w.isPresent()) {
@@ -279,9 +301,7 @@ public final class Courier implements AutoCloseable {
     }
     Optional<ServerAddress> address = settings.parsedAddress();
     Optional<Key> key = settings.parsedKey();
-    if (!settings.enabled()) {
-      link = new Link.Off();
-    } else if (address.isEmpty()) {
+    if (address.isEmpty()) {
       link = new Link.BadAddress();
     } else if (settings.key().isEmpty()) {
       link = new Link.NoKey();
@@ -289,6 +309,9 @@ public final class Courier implements AutoCloseable {
       link = new Link.Stopped(Link.Reason.BAD_KEY);
     } else {
       talk(outbox, address.get(), key.get(), now);
+    }
+    if (address.isPresent() && key.isPresent()) {
+      marker(address.get(), key.get(), now);
     }
     storeIfStuck(outbox, now);
     return nap(now);
@@ -323,6 +346,54 @@ public final class Courier implements AutoCloseable {
     asked = new Asked.Upload(question, batch, body.length);
   }
 
+  /**
+   * Keeps the marker where the player is: every few seconds while they move, and less often while
+   * they don't, which also tells the map that they are still there. One request at a time, so that
+   * taking it away always comes last.
+   */
+  private void marker(ServerAddress address, Key key, long now) {
+    if (spotQuestion >= 0) {
+      return;
+    }
+    boolean wanted =
+        settings.shareLocation()
+            && features.contains("position")
+            && !markerRefused
+            && link instanceof Link.Connected
+            && spot.isPresent()
+            && world.filter(this::isWanted).isPresent();
+    if (wanted) {
+      long every = spot.equals(spotSent) ? STILL_EVERY : MOVED_EVERY;
+      if (spotSent.isEmpty() || now - spotSentAt >= every) {
+        Spot s = spot.get();
+        WorldCode w = world.get();
+        spotSent = spot;
+        spotSentAt = now;
+        markerIn = world;
+        spotQuestion = ask(() -> server.position(address, key, w, s));
+      }
+    } else if (markerIn.isPresent()) {
+      WorldCode w = markerIn.get();
+      markerIn = Optional.empty();
+      spotSent = Optional.empty();
+      spotQuestion = ask(() -> server.dropPosition(address, key, w, timing.longestRetry()));
+    }
+  }
+
+  /** Takes the marker away when the game ends, if there is time. */
+  private void goodbye() {
+    Optional<ServerAddress> address = settings.parsedAddress();
+    Optional<Key> key = settings.parsedKey();
+    if (markerIn.isEmpty() || address.isEmpty() || key.isEmpty()) {
+      return;
+    }
+    try {
+      server.dropPosition(address.get(), key.get(), markerIn.get(), GOODBYE);
+    } catch (InterruptedException _) {
+      Thread.currentThread().interrupt();
+    }
+  }
+
   private interface Question {
     Answer ask() throws InterruptedException;
   }
@@ -345,6 +416,14 @@ public final class Courier implements AutoCloseable {
   }
 
   private void answered(Outbox outbox, long question, Answer answer) throws IOException {
+    if (question == spotQuestion) {
+      spotQuestion = -1;
+      if (answer instanceof Answer.Stop || answer instanceof Answer.WrongWorld) {
+        markerRefused = true; // until the next join
+        markerIn = Optional.empty();
+      }
+      return;
+    }
     switch (asked) {
       case Asked.Hello(long expected) when expected == question -> {
         asked = new Asked.Nothing();
@@ -360,7 +439,8 @@ public final class Courier implements AutoCloseable {
 
   private void greeted(Answer answer) throws IOException {
     switch (answer) {
-      case Answer.Welcome(var map, var friend, var worlds, int chunks, int bytes) -> {
+      case Answer.Welcome(var map, var friend, var worlds, var offered, int chunks, int bytes) -> {
+        features = offered;
         var fresh = new KnownMap(settings.address(), worlds);
         if (!fresh.equals(known)) {
           known = fresh;
@@ -378,14 +458,11 @@ public final class Courier implements AutoCloseable {
             told.removeIf(n -> n instanceof Notice.Sharing);
             tell(Notice.Trouble.SERVER_NOT_ACCEPTED);
           }
-          case Standing.Accepted _ when settings.enabled() -> {
+          case Standing.Accepted _ -> {
             told.remove(Notice.Trouble.SERVER_NOT_ACCEPTED);
             tell(new Notice.Sharing(map));
           }
-          case Standing.Accepted _,
-              Standing.SwitchedOff _,
-              Standing.Nowhere(),
-              Standing.Unknown() -> {}
+          case Standing.SwitchedOff _, Standing.Nowhere(), Standing.Unknown() -> {}
         }
       }
       case Answer.SlowDown(Duration wait) -> {
@@ -528,8 +605,7 @@ public final class Courier implements AutoCloseable {
   private void publish(Outbox outbox) {
     Standing standing = standing();
     boolean collecting =
-        settings.enabled()
-            && settings.parsedKey().isPresent()
+        settings.parsedKey().isPresent()
             && settings.parsedAddress().isPresent()
             && standing instanceof Standing.Accepted;
     status =
@@ -539,6 +615,7 @@ public final class Courier implements AutoCloseable {
             standing,
             collecting ? world : Optional.empty(),
             known.worlds(),
+            features.contains("position"),
             outbox.chunks(),
             outbox.diskBytes(),
             sentChunks,

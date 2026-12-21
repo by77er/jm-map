@@ -16,12 +16,13 @@ Java comes with Minecraft. Mod Menu, JourneyMap, Sodium and Iris are fine to hav
 
 1. Put the two jars, this one and Fabric API, in your `mods` folder and start the game.
 2. Open the settings: type `/sharedmap` in chat, or use Mod Menu.
-3. Paste your key and press **Test connection**.
+3. Paste your key. The screen tries it at once and says whether it works.
 4. Play. When you join, the chat says whether the map accepts that server or Realm. `/sharedmap status`
    says how it's going.
 
 If the map doesn't accept it, press **Copy server code** and give that to the person who runs the map. To
-keep a server off the map yourself, switch off **Share this server**.
+keep a server off the map yourself, switch off **Share this server**. **Share my location** puts a marker
+where you are on the map, which anyone who opens the map can see; it's on to begin with.
 
 On slow or metered internet, set an **upload limit**. Everything that is kept on your computer is in the
 `sharedmap` folder beside `mods`. You can delete that folder whenever the game is closed; you only lose

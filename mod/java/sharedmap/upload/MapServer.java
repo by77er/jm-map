@@ -1,6 +1,7 @@
 package sharedmap.upload;
 
 import com.google.gson.Gson;
+import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParseException;
@@ -11,8 +12,10 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.Executors;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -57,6 +60,30 @@ final class MapServer {
     return exchange(request, _ -> new Answer.Accepted());
   }
 
+  /** Puts the player's marker on the map, or moves it. Nothing about it is logged. */
+  Answer position(ServerAddress server, Key key, WorldCode world, Spot spot)
+      throws InterruptedException {
+    HttpRequest request =
+        request(server, key, "/position")
+            .header("X-World", world.hex())
+            .header("Content-Type", "application/json")
+            .POST(HttpRequest.BodyPublishers.ofString(spot.json()))
+            .build();
+    return exchange(request, _ -> new Answer.Accepted());
+  }
+
+  /** Takes the marker away. */
+  Answer dropPosition(ServerAddress server, Key key, WorldCode world, Duration patience)
+      throws InterruptedException {
+    HttpRequest request =
+        request(server, key, "/position")
+            .timeout(patience)
+            .header("X-World", world.hex())
+            .DELETE()
+            .build();
+    return exchange(request, _ -> new Answer.Accepted());
+  }
+
   private static HttpRequest.Builder request(ServerAddress server, Key key, String path) {
     return HttpRequest.newBuilder(server.at(path))
         .timeout(ANSWER)
@@ -80,6 +107,9 @@ final class MapServer {
     } catch (IOException e) {
       LOG.debug("No answer from the map server: {}", e.getClass().getSimpleName());
       return new Answer.Failed(Link.Problem.NO_ANSWER);
+    }
+    if (response.statusCode() == 204) {
+      return new Answer.Accepted();
     }
     Optional<JsonObject> body = json(response.body());
     if (response.statusCode() != 200) {
@@ -132,8 +162,21 @@ final class MapServer {
         clean(text(o, "map").orElse("")),
         clean(text(o, "name").orElse("")),
         worlds(o.getAsJsonArray("worlds")),
+        features(o),
         limit(number(o, "maxChunks"), Body.MOST_CHUNKS),
         limit(number(o, "maxBody"), Body.MOST_PACKED));
+  }
+
+  private static Set<String> features(JsonObject o) {
+    Set<String> out = new HashSet<>();
+    if (o.get("features") instanceof JsonArray list) {
+      for (JsonElement e : list) {
+        if (e.isJsonPrimitive()) {
+          out.add(e.getAsString());
+        }
+      }
+    }
+    return out;
   }
 
   private static int limit(Optional<Integer> theirs, int ours) {

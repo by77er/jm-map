@@ -12,20 +12,26 @@ import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.multiplayer.ClientPacketListener;
+import net.minecraft.client.player.LocalPlayer;
 import org.jspecify.annotations.Nullable;
 import sharedmap.capture.Capture;
 import sharedmap.capture.Scanner;
+import sharedmap.format.Dimension;
 import sharedmap.format.WorldCode;
 import sharedmap.ui.Commands;
 import sharedmap.ui.Notices;
 import sharedmap.ui.SettingsScreen;
 import sharedmap.upload.Courier;
+import sharedmap.upload.Spot;
 
 /** Starts the mod and connects its parts to the game. */
 public final class SharedMapMod implements ClientModInitializer {
   // The game creates the mixins and Mod Menu's hook itself, so they need one place to look.
   private static final AtomicReference<@Nullable SharedMapMod> STARTED = new AtomicReference<>();
+
+  private static final int POSITION_EVERY = 20;
 
   private final CurrentWorld currentWorld = new CurrentWorld();
   private final Courier courier;
@@ -35,6 +41,7 @@ public final class SharedMapMod implements ClientModInitializer {
   // Used on the game thread only.
   private Optional<ClientPacketListener> connection = Optional.empty();
   private Optional<WorldCode> world = Optional.empty();
+  private int ticks;
 
   public SharedMapMod() {
     Path game = FabricLoader.getInstance().getGameDir();
@@ -72,7 +79,30 @@ public final class SharedMapMod implements ClientModInitializer {
   private void tick(Minecraft client) {
     noticeConnection(client);
     if (client.level != null && client.player != null) {
-      capture.tick(client.level, client.player, recording());
+      Optional<WorldCode> recording = recording();
+      capture.tick(client.level, client.player, recording);
+      if (recording.isPresent() && ++ticks % POSITION_EVERY == 0) {
+        position(client.level, client.player);
+      }
+    }
+  }
+
+  /**
+   * Only when the player wants their marker on the map. A record a second costs next to nothing.
+   */
+  private void position(ClientLevel level, LocalPlayer player) {
+    if (!courier.status().settings().shareLocation()) {
+      return;
+    }
+    Optional<Dimension> d = Dimension.of(level.dimension().identifier().toString());
+    if (d.isPresent()) {
+      courier.position(
+          new Spot(
+              d.get(),
+              player.getBlockX(),
+              player.getBlockY(),
+              player.getBlockZ(),
+              Math.round(player.getYRot())));
     }
   }
 

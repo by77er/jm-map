@@ -39,7 +39,6 @@ final class StatusText {
 
   private static Component link(Link link) {
     return switch (link) {
-      case Link.Off() -> Component.translatable("sharedmap.status.off");
       case Link.NoKey() -> Component.translatable("sharedmap.status.no_key");
       case Link.BadAddress() -> Component.translatable("sharedmap.status.bad_address");
       case Link.Idle() -> Component.translatable("sharedmap.status.idle");

@@ -61,9 +61,6 @@ final class SettingsFile {
     if (o.has("key")) {
       s = s.withKey(o.get("key").getAsString());
     }
-    if (o.has("enabled")) {
-      s = s.withEnabled(o.get("enabled").getAsBoolean());
-    }
     if (o.has("switchedOff")) {
       for (JsonElement code : o.getAsJsonArray("switchedOff")) {
         Optional<WorldCode> server = WorldCode.parse(code.getAsString());
@@ -71,6 +68,9 @@ final class SettingsFile {
           s = s.withServer(server.get(), false);
         }
       }
+    }
+    if (o.has("shareLocation")) {
+      s = s.withShareLocation(o.get("shareLocation").getAsBoolean());
     }
     if (o.has("diskLimitMb")) {
       s = s.withDiskLimitMb(o.get("diskLimitMb").getAsInt());
@@ -85,10 +85,10 @@ final class SettingsFile {
     var o = new JsonObject();
     o.addProperty("server", s.address());
     o.addProperty("key", s.key());
-    o.addProperty("enabled", s.enabled());
     var off = new JsonArray();
     s.switchedOff().stream().map(WorldCode::hex).sorted().forEach(off::add);
     o.add("switchedOff", off);
+    o.addProperty("shareLocation", s.shareLocation());
     o.addProperty("diskLimitMb", s.diskLimitMb());
     o.addProperty("uploadLimitKbPerSecond", s.uploadLimitKb());
     SafeFiles.write(path, (GSON.toJson(o) + "\n").getBytes(StandardCharsets.UTF_8));

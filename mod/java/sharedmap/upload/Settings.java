@@ -10,18 +10,19 @@ import sharedmap.format.WorldCode;
  * corrected.
  *
  * @param switchedOff servers and Realms the player doesn't want on the map, though it accepts them
+ * @param shareLocation whether to put a marker of where the player is on the map
  * @param diskLimitMb the most that unsent chunks may take on disk
  * @param uploadLimitKb the most to send in a second, on average; 0 for no limit
  */
 public record Settings(
     String address,
     String key,
-    boolean enabled,
     Set<WorldCode> switchedOff,
+    boolean shareLocation,
     int diskLimitMb,
     int uploadLimitKb) {
   public static final Settings DEFAULT =
-      new Settings("https://map.bitcru.sh", "", true, Set.of(), 64, 0);
+      new Settings("https://map.bitcru.sh", "", Set.of(), true, 64, 0);
   private static final int MOST_DISK_MB = 1024;
 
   public Settings {
@@ -45,19 +46,15 @@ public record Settings(
   }
 
   public Settings withAddress(String changed) {
-    return new Settings(changed, key, enabled, switchedOff, diskLimitMb, uploadLimitKb);
+    return new Settings(changed, key, switchedOff, shareLocation, diskLimitMb, uploadLimitKb);
   }
 
   public Settings withKey(String changed) {
-    return new Settings(address, changed, enabled, switchedOff, diskLimitMb, uploadLimitKb);
-  }
-
-  public Settings withEnabled(boolean changed) {
-    return new Settings(address, key, changed, switchedOff, diskLimitMb, uploadLimitKb);
+    return new Settings(address, changed, switchedOff, shareLocation, diskLimitMb, uploadLimitKb);
   }
 
   public boolean isOn(WorldCode server) {
-    return enabled && !switchedOff.contains(server);
+    return !switchedOff.contains(server);
   }
 
   public Settings withServer(WorldCode server, boolean on) {
@@ -67,19 +64,23 @@ public record Settings(
     } else {
       off.add(server);
     }
-    return new Settings(address, key, enabled, off, diskLimitMb, uploadLimitKb);
+    return new Settings(address, key, off, shareLocation, diskLimitMb, uploadLimitKb);
+  }
+
+  public Settings withShareLocation(boolean changed) {
+    return new Settings(address, key, switchedOff, changed, diskLimitMb, uploadLimitKb);
   }
 
   public Settings withDiskLimitMb(int changed) {
-    return new Settings(address, key, enabled, switchedOff, changed, uploadLimitKb);
+    return new Settings(address, key, switchedOff, shareLocation, changed, uploadLimitKb);
   }
 
   public Settings withUploadLimitKb(int changed) {
-    return new Settings(address, key, enabled, switchedOff, diskLimitMb, changed);
+    return new Settings(address, key, switchedOff, shareLocation, diskLimitMb, changed);
   }
 
   @Override
   public String toString() {
-    return "Settings[" + address + ", key " + Key.masked(key) + ", enabled " + enabled + "]";
+    return "Settings[" + address + ", key " + Key.masked(key) + "]";
   }
 }

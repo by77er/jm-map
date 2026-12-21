@@ -2,8 +2,6 @@ package sharedmap.upload;
 
 /** How things stand between this game and the map server. */
 public sealed interface Link {
-  record Off() implements Link {}
-
   record NoKey() implements Link {}
 
   record BadAddress() implements Link {}
