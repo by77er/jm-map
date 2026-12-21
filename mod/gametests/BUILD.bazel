@@ -59,3 +59,28 @@ game_test(
     ],
     scenario = "worlds",
 )
+
+# With the real map server, from this repository, and all the ways it can refuse.
+game_test(
+    name = "refusals_on_newest",
+    data = ["//:jm_map"],
+    game = "@minecraft_newest",
+    jvm_flags = ["-Dsharedmap.map_server=$(rootpath //:jm_map)"],
+    scenario = "refusals",
+)
+
+# With a map server that already runs, such as one on this computer:
+#   bazel test //mod/gametests:live --test_env=SHAREDMAP_SERVER=... --test_env=SHAREDMAP_KEY_FILE=...
+game_test(
+    name = "live",
+    game = "@minecraft_newest",
+    scenario = "live",
+)
+
+# Beside other mods, which you have to get yourself: put their jars in a folder and name it with
+#   bazel test //mod/gametests:together --test_env=JDK_JAVA_OPTIONS=-Dfabric.addMods=/that/folder
+game_test(
+    name = "together",
+    game = "@minecraft_newest",
+    scenario = "together",
+)

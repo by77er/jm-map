@@ -1,23 +1,25 @@
 package sharedmap.game;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import sharedmap.format.Dimension;
 
 /**
- * Against a real map server: its address in {@code -Dsharedmap.server}, and a key in the {@code
- * SHAREDMAP_TEST_KEY} variable, so that the key is on no command line.
+ * A little of everything to a map server that is already running. It is the address in {@code
+ * SHAREDMAP_SERVER}, and {@code SHAREDMAP_KEY_FILE} names a file with a key, so that the key itself
+ * is nowhere else.
  */
 final class Live {
   private Live() {}
 
   static void run(Player player) {
-    String key = System.getenv("SHAREDMAP_TEST_KEY");
-    if (key == null) {
-      throw new AssertionError("SHAREDMAP_TEST_KEY isn't set");
-    }
+    String key = key(System.getenv("SHAREDMAP_KEY_FILE"));
     try (var server = player.server(false);
         var _ = server.connect()) {
       Player.LOG.info("world code {}", Player.mod().world().orElseThrow().hex());
-      player.use(System.getProperty("sharedmap.server", ""), key);
+      player.use(System.getenv("SHAREDMAP_SERVER"), key);
       player.untilCollecting();
       player.until("the first chunks are sent", () -> Player.status().sentChunks() >= 100);
       server.runCommand("gamemode creative @a");
@@ -33,6 +35,14 @@ final class Live {
       untilSent(player, "the Nether is sent");
       player.picture("live");
       Player.LOG.info("{}", Player.status());
+    }
+  }
+
+  private static String key(String file) {
+    try {
+      return Files.readString(Path.of(file)).strip();
+    } catch (IOException e) {
+      throw new UncheckedIOException(e);
     }
   }
 

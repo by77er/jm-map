@@ -19,6 +19,7 @@ public final class GameTests implements FabricClientGameTest {
           "worlds", Worlds::run,
           "leaving", Leaving::run,
           "together", Together::run,
+          "refusals", (player, _) -> EveryRefusal.run(player),
           "live", (player, _) -> Live.run(player));
 
   @Override

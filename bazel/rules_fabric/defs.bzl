@@ -142,7 +142,7 @@ def fabric_client(name, game, mods, jvm_flags = [], with_api = True, **kwargs):
     """
     java_binary(**(_play(name, game, mods, jvm_flags, with_api, ["--sounds", "--folder", name]) | kwargs))
 
-def fabric_client_test(name, game, mods, jvm_flags = [], with_api = True, tags = [], **kwargs):
+def fabric_client_test(name, game, mods, jvm_flags = [], with_api = True, data = [], tags = [], **kwargs):
     """Plays Fabric's client game tests in a real game. One of the mods must have a `fabric-client-gametest` entry point.
 
     It needs a display and downloads the game's assets, so it is tagged manual: name it to run it.
@@ -154,10 +154,13 @@ def fabric_client_test(name, game, mods, jvm_flags = [], with_api = True, tags =
       mods: fabric_mod targets, or jars.
       jvm_flags: For the game, such as -Xmx2G.
       with_api: Whether to add Fabric API, which the game tests need.
+      data: Files the tests need. Name one in jvm_flags with $(rootpath LABEL).
       tags: Besides manual, local, no-sandbox and requires-network.
       **kwargs: Passed on to java_test.
     """
-    java_test(**(_play(name, game, [game + "//:gametest_jar"] + mods, ["-Dfabric.client.gametest"] + jvm_flags, with_api, []) | dict(
+    play = _play(name, game, [game + "//:gametest_jar"] + mods, ["-Dfabric.client.gametest"] + jvm_flags, with_api, [])
+    java_test(**(play | dict(
+        data = play["data"] + data,
         use_testrunner = False,
         tags = tags + ["manual", "local", "no-sandbox", "requires-network"],
         env_inherit = ["DISPLAY", "HOME", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR"],
