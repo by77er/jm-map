@@ -2163,7 +2163,8 @@ impl App {
             Some((_, start)) => now() - start < FADE_MS,
             None => false,
         };
-        if !self.dirty && !fading {
+        // A fade that just ended needs one more frame, without the old layer.
+        if !self.dirty && self.fading_from.is_none() {
             return;
         }
         self.dirty = false;
