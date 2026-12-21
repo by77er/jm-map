@@ -1,0 +1,247 @@
+//! Reads biomes from JourneyMap's chunk cache, <world>/<dimension>/chunk_cache/c.<x>.<z>.jmc, one file
+//! a region. Its biome tiles can't tell some biomes apart, as desert and savanna have the same colour;
+//! this has the game's own names.
+//!
+//! The format, from JourneyMap 6.0.12 (all numbers big-endian): "JMCA", 12 bytes of version and
+//! position, 1024 offsets and 1024 lengths (4 bytes each, by chunk, row by row), then a zlib stream a
+//! chunk. Unpacked, a chunk is "JMCS", a version byte, and what chunk_biomes reads. Both versions are
+//! checked: another one is named and left out, never guessed at. To support it, read it beside this one.
+
+use crate::json;
+use crate::model::{Names, Reading, CELL_SIDE};
+
+/// How a region's file starts: its magic, then its version.
+const ARCHIVE: &[u8] = b"JMCA\x01\x01";
+/// How an unpacked chunk starts.
+const SNAPSHOT: &[u8] = b"JMCS\x02";
+/// Blocks in a 16-block section.
+const BLOCKS: usize = 4096;
+
+#[derive(Drop)]
+struct Reader<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let part = self.bytes.get(self.at..)?.get(..n)?;
+        self.at = self.at.checked_add(n)?;
+        Some(part)
+    }
+
+    fn unsigned(&mut self, n: usize) -> Option<u64> {
+        let mut v: u64 = 0;
+        for &b in self.take(n)? {
+            v = v.wrapping_shl(8) | u64::from(b);
+        }
+        Some(v)
+    }
+
+    fn count(&mut self, n: usize) -> Option<usize> {
+        usize::try_from(self.unsigned(n)?).ok()
+    }
+
+    /// Text with a two-byte length before it.
+    fn text(&mut self) -> Option<&'a [u8]> {
+        let n = self.count(2)?;
+        self.take(n)
+    }
+}
+
+/// A 16-block section's biomes, one a block: a palette, and indexes into it packed in 8-byte words,
+/// of as few bits as the palette needs, that don't straddle words. Without words, all of the
+/// section is the palette's first.
+#[derive(Drop)]
+struct Section<'a> {
+    index: i32,
+    palette: Vec<u8>,
+    bits: u32,
+    /// How many indexes a word holds.
+    each: usize,
+    words: &'a [u8],
+}
+
+impl<'a> Section<'a> {
+    fn read(index: i32, r: &mut Reader<'a>, names: &mut Names) -> Option<Section<'a>> {
+        let n = r.count(4)?;
+        if n == 0 || n > BLOCKS {
+            return None;
+        }
+        let mut palette = Vec::new();
+        for _ in 0..n {
+            palette.push(names.number(r.text()?));
+        }
+        let mut bits: u32 = 1;
+        while bits < 12 && 1usize.wrapping_shl(bits) < n {
+            bits = bits.saturating_add(1);
+        }
+        let each = usize::try_from(64u32.checked_div(bits)?).ok()?;
+        let count = r.count(4)?;
+        if count != 0 && count != BLOCKS.checked_add(each)?.checked_sub(1)?.checked_div(each)? {
+            return None;
+        }
+        let words = r.take(count.checked_mul(8)?)?;
+        Some(Section { index, palette, bits, each, words })
+    }
+
+    /// The biome of the block at `at`: y × 256 + z × 16 + x.
+    fn biome(&self, at: usize) -> Option<u8> {
+        if self.words.is_empty() {
+            return self.palette.first().copied();
+        }
+        let mut r = Reader { bytes: self.words, at: at.checked_div(self.each)?.checked_mul(8)? };
+        let word = r.unsigned(8)?;
+        let shift = u32::try_from(at.checked_rem(self.each)?).ok()?.wrapping_mul(self.bits);
+        let mask = 1u64.wrapping_shl(self.bits).wrapping_sub(1);
+        self.palette.get(usize::try_from(word.wrapping_shr(shift) & mask).ok()?).copied()
+    }
+}
+
+/// The surface biome of a chunk's 4×4 cells, row by row, from its unpacked snapshot.
+fn chunk_biomes(bytes: &[u8], names: &mut Names) -> Option<Vec<u8>> {
+    let mut r = Reader { bytes, at: 0 };
+    if r.take(5)? != SNAPSHOT {
+        return None;
+    }
+    let mut lowest = 0i32;
+    for i in 0..3 {
+        let part = r.take(4)?;
+        let v = i32::from_be_bytes([*part.first()?, *part.get(1)?, *part.get(2)?, *part.get(3)?]);
+        // The lowest section, then the world's lowest and highest blocks.
+        if i == 0 {
+            lowest = v;
+        }
+    }
+    let mut sections: Vec<Section> = Vec::new();
+    for _ in 0..r.count(1)? {
+        let index = i32::try_from(r.unsigned(1)?).ok()?;
+        // The block states: a palette of names with properties, then 4096 two-byte indexes.
+        for _ in 0..r.count(4)? {
+            r.text()?;
+            for _ in 0..r.count(1)? {
+                r.text()?;
+                r.text()?;
+            }
+        }
+        r.take(8192)?;
+        sections.push(Section::read(index, &mut r, names)?);
+    }
+    // The height maps: which kind, then 256 heights, each the first block above the surface.
+    let mut heights: Option<&[u8]> = None;
+    for _ in 0..r.count(1)? {
+        let kind = r.unsigned(1)?;
+        let map = r.take(512)?;
+        // 1 is WORLD_SURFACE.
+        if kind == 1 || heights.is_none() {
+            heights = Some(map);
+        }
+    }
+    let heights = heights?;
+    let mut out = Vec::new();
+    for cz in 0..4usize {
+        for cx in 0..4usize {
+            // The column in the middle of the cell.
+            let column = cz.wrapping_mul(4).wrapping_add(2).wrapping_mul(16).wrapping_add(cx.wrapping_mul(4)).wrapping_add(2);
+            let pair = heights.get(column.wrapping_mul(2)..)?.get(..2)?;
+            let y = i32::from(i16::from_be_bytes([*pair.first()?, *pair.get(1)?])).wrapping_sub(1);
+            let index = y.wrapping_shr(4).wrapping_sub(lowest);
+            let at = usize::try_from(y & 15).ok()?.wrapping_mul(256).wrapping_add(column);
+            let mut id = 0u8;
+            for section in sections.iter() {
+                if section.index == index {
+                    id = section.biome(at)?;
+                }
+            }
+            out.push(id);
+        }
+    }
+    Some(out)
+}
+
+/// Which format a file or a chunk is in, if it isn't the known one.
+fn stranger(bytes: &[u8], known: &[u8], what: &str) -> Option<String> {
+    let start = bytes.get(..known.len())?;
+    if start == known {
+        return None;
+    }
+    // The version follows the four letters.
+    if start.get(..4) != known.get(..4) {
+        return Some(format!("not a {}", what));
+    }
+    let mut version = String::new();
+    for b in start.iter().skip(4) {
+        if !version.is_empty() {
+            version.push_str(".");
+        }
+        version.push_str(format!("{}", b).as_str());
+    }
+    Some(format!("{} version {}", what, version))
+}
+
+/// Reads a region's file into its cells.
+pub fn read(file: &[u8], cells: &mut Vec<u8>, names: &mut Names, buffer: &mut Vec<u8>) -> Reading {
+    if let Some(format) = stranger(file, ARCHIVE, "JourneyMap chunk cache") {
+        return Reading::Unknown(format);
+    }
+    let mut whole = true;
+    let mut unknown: Option<String> = None;
+    let mut offsets = Reader { bytes: file, at: 16 };
+    let mut lengths = Reader { bytes: file, at: 4112 };
+    for cz in 0..32usize {
+        for cx in 0..32usize {
+            let (Some(from), Some(length)) = (offsets.count(4), lengths.count(4)) else {
+                return Reading::Partly;
+            };
+            if from == 0 || length == 0 {
+                continue;
+            }
+            let Some(chunk) = unpack(file, from, length, buffer) else {
+                whole = false;
+                continue;
+            };
+            let Some(ids) = chunk_biomes(chunk, names) else {
+                whole = false;
+                if unknown.is_none() {
+                    unknown = stranger(chunk, SNAPSHOT, "JourneyMap chunk snapshot");
+                }
+                continue;
+            };
+            for (k, &id) in ids.iter().enumerate() {
+                let x = cx.wrapping_mul(4).wrapping_add(k % 4);
+                let z = cz.wrapping_mul(4).wrapping_add(k / 4);
+                if let Some(cell) = cells.get_mut(z.wrapping_mul(CELL_SIDE).wrapping_add(x)) {
+                    *cell = id;
+                }
+            }
+        }
+    }
+    match unknown {
+        Some(format) => Reading::Unknown(format),
+        None if whole => Reading::Whole,
+        None => Reading::Partly,
+    }
+}
+
+fn unpack<'a>(file: &[u8], from: usize, length: usize, buffer: &'a mut Vec<u8>) -> Option<&'a [u8]> {
+    // zlib: a 2-byte header, the stream, then Adler-32.
+    let packed = file.get(from..)?.get(..length)?.get(2..)?;
+    match codec::inflate(packed, buffer) {
+        Ok((written, _)) => buffer.get(..written),
+        Err(_) => None,
+    }
+}
+
+/// "c.-5.0.jmc" gives (-5, 0).
+pub fn region_name(name: &str) -> Option<(i64, i64)> {
+    let mut parts = name.as_bytes().split(|&c| c == b'.');
+    if parts.next()? != b"c" {
+        return None;
+    }
+    let x = json::small_int(parts.next()?)?;
+    let z = json::small_int(parts.next()?)?;
+    if parts.next()? != b"jmc" || parts.next().is_some() {
+        return None;
+    }
+    Some((x, z))
+}

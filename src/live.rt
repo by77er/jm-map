@@ -1,7 +1,7 @@
-//! Live updates: a stream of server-sent events that tells open maps which tiles JourneyMap has
-//! saved since they connected, so they can fetch those again without a reload.
+//! Live updates: a stream of server-sent events that tells open maps which tiles the map mod
+//! has saved since they connected, so they can fetch those again without a reload.
 //!
-//!   event: tile    data: {"path":[folders…],"x":X,"z":Z,"v":<when it changed, ms since 1970>}
+//!   event: tile    data: {<which layer, as in /api/layers>,"x":X,"z":Z,"v":<when it changed, ms since 1970>}
 //!   event: places  data: {}          the waypoints or the screenshot log changed
 //!   event: biomes  data: {}          the biome index changed
 //!
@@ -16,8 +16,9 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, UNIX_EPOCH};
 
-use crate::journeymap;
+use crate::journeymap::Source;
 use crate::json;
+use crate::model;
 
 /// When the file last changed, in milliseconds since 1970, or 0 if that can't be told.
 #[unconfined]
@@ -45,45 +46,37 @@ struct Seen {
 }
 
 #[unconfined]
-fn look(root: &Path, coords: &Path, areas: &Path) -> Seen {
+fn look(map: &Source, coords: &Path, areas: &Path) -> Seen {
     let mut tiles = HashMap::new();
-    for layer in journeymap::layers(root) {
-        let mut dir = root.to_path_buf();
+    for layer in map.layers() {
         let mut start = Vec::new();
-        json::raw(&mut start, "{\"path\":[");
-        for (j, part) in layer.path.iter().enumerate() {
-            if j > 0 {
-                start.push(b',');
-            }
-            json::quote(&mut start, part.as_str());
-            dir.push(part.as_str());
-        }
-        json::raw(&mut start, "]");
+        start.push(b'{');
+        model::layer_fields(&mut start, &layer);
         for &(x, z) in layer.tiles.iter() {
             let mut key = start.clone();
             json::raw(&mut key, ",\"x\":");
             json::int(&mut key, x);
             json::raw(&mut key, ",\"z\":");
             json::int(&mut key, z);
-            let when = changed(&dir.join(format!("{},{}.png", x, z).as_str()));
+            let when = changed(&map.tile_file(&layer.path, x, z));
             if let Ok(key) = String::from_utf8(key) {
                 tiles.insert(key, when);
             }
         }
     }
-    let mut places = journeymap::waypoints_json(&journeymap::waypoints(root));
+    let mut places = model::waypoints_json(&map.waypoints());
     json::int(&mut places, i64::try_from(changed(coords)).unwrap_or(0));
     Seen { tiles, places, biomes: changed(areas) }
 }
 
 /// Sends events to one open map until it goes away.
 #[unconfined]
-pub fn serve(mut stream: TcpStream, root: PathBuf, coords: PathBuf, areas: PathBuf) {
-    let mut seen = look(&root, &coords, &areas);
+pub fn serve(mut stream: TcpStream, map: Source, coords: PathBuf, areas: PathBuf) {
+    let mut seen = look(&map, &coords, &areas);
     let mut quiet: u32 = 0;
     loop {
         thread::sleep(Duration::from_secs(2));
-        let now = look(&root, &coords, &areas);
+        let now = look(&map, &coords, &areas);
         let mut out: Vec<u8> = Vec::new();
         for (key, &when) in now.tiles.iter() {
             let fresh = match seen.tiles.get(key) {

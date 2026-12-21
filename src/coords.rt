@@ -4,6 +4,7 @@
 
 use crate::json;
 use crate::json::Value;
+use crate::model;
 
 #[derive(Drop)]
 pub struct Spot {
@@ -42,7 +43,7 @@ pub fn parse(bytes: &[u8]) -> Vec<Spot> {
         };
         out.push(Spot {
             shot: text(e, "screenshot"),
-            dim: text(e, "dimension"),
+            dim: model::dimension_id(text(e, "dimension").as_str()),
             biome: text(e, "biome"),
             x,
             y,

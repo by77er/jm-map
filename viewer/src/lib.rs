@@ -1,4 +1,4 @@
-//! The jm-map viewer. JourneyMap's tiles, and the server's thumbnails of them, are drawn with
+//! The jm-map viewer. The map mod's tiles, and the server's thumbnails of them, are drawn with
 //! WebGL2. Pins, labels and the region and chunk grid go on a 2D canvas laid over it, and the
 //! panels around the map are plain HTML that this code fills in.
 //!
@@ -41,8 +41,42 @@ const BIOME_COLOR: &str = "#6fcf74";
 
 #[derive(Deserialize)]
 struct LayerJson {
-    path: Vec<String>,
+    #[serde(flatten)]
+    head: LayerHead,
+    #[serde(default)]
     tiles: Vec<(i64, i64)>,
+}
+
+// Which layer it is, in the server's own terms (src/model.rt).
+#[derive(Deserialize)]
+struct LayerHead {
+    path: Vec<String>,
+    world: WorldJson,
+    dimension: DimensionJson,
+    view: ViewJson,
+}
+
+#[derive(Deserialize)]
+struct WorldJson {
+    id: String,
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct DimensionJson {
+    id: String,
+    path: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+enum ViewJson {
+    Day,
+    Night,
+    Topo,
+    Biome,
+    Caves { from: i64, to: i64 },
+    Other { name: String },
 }
 
 // The patches of each biome in one dimension, from the server's /api/biomes: the biome's id, a
@@ -77,10 +111,11 @@ impl Cells {
     }
 }
 
-// A tile that JourneyMap saved again, from the server's /api/events stream.
+// A tile that was saved again, from the server's /api/events stream.
 #[derive(Deserialize)]
 struct TileEvent {
-    path: Vec<String>,
+    #[serde(flatten)]
+    layer: LayerHead,
     x: i64,
     z: i64,
     v: u64,
@@ -115,14 +150,11 @@ enum Dim {
     End,
 }
 
-fn dimension_of(text: &str) -> Dim {
-    let t = text.to_lowercase();
-    if t.contains("nether") || t == "-1" || t.contains("dim-1") {
-        Dim::Nether
-    } else if t.contains("end") || t == "1" || t.contains("dim1") {
-        Dim::End
-    } else {
-        Dim::Overworld
+fn dimension_of(id: &str) -> Dim {
+    match id {
+        "minecraft:the_nether" => Dim::Nether,
+        "minecraft:the_end" => Dim::End,
+        _ => Dim::Overworld,
     }
 }
 
@@ -136,29 +168,28 @@ impl Dim {
     }
 }
 
-// What a layer shows, from its folder's name. JourneyMap saves the surface by day and by night,
-// a topographic map, a biome map, and caves as one map per 16-block slice of height.
+// What a layer shows: the surface by day or night, a topographic map, a biome map, or the caves in
+// one slice of height.
 #[derive(Clone, Copy, PartialEq)]
 enum View {
     Day,
     Night,
     Topo,
     Biome,
-    Slice(i64),
+    // The slice's lowest and highest Y.
+    Slice(i64, i64),
     Other,
 }
 
 impl View {
-    fn of(folder: &str) -> View {
-        match folder.to_lowercase().as_str() {
-            "day" | "surface" => View::Day,
-            "night" => View::Night,
-            "topo" => View::Topo,
-            "biome" => View::Biome,
-            other => match other.parse::<i64>() {
-                Ok(n) => View::Slice(n),
-                Err(_) => View::Other,
-            },
+    fn of(json: &ViewJson) -> View {
+        match *json {
+            ViewJson::Day => View::Day,
+            ViewJson::Night => View::Night,
+            ViewJson::Topo => View::Topo,
+            ViewJson::Biome => View::Biome,
+            ViewJson::Caves { from, to } => View::Slice(from, to),
+            ViewJson::Other { .. } => View::Other,
         }
     }
 
@@ -168,17 +199,29 @@ impl View {
             View::Day | View::Night => "Surface",
             View::Topo => "Topo",
             View::Biome => "Biomes",
-            View::Slice(_) => "Caves",
+            View::Slice(..) => "Caves",
             View::Other => "Other",
         }
     }
 }
 
-fn slice_text(n: i64) -> String {
-    format!("Y {} to {}", n * 16, n * 16 + 15)
+fn slice_text((from, to): (i64, i64)) -> String {
+    format!("Y {} to {}", from, to)
 }
 
-// A folder name from JourneyMap's data, for people.
+// What the view is called beside its dimension's name.
+fn view_text(json: &ViewJson) -> String {
+    match json {
+        ViewJson::Day => "Day".into(),
+        ViewJson::Night => "Night".into(),
+        ViewJson::Topo => "Topography".into(),
+        ViewJson::Biome => "Biomes".into(),
+        ViewJson::Caves { from, to } => format!("Caves · {}", slice_text((*from, *to))),
+        ViewJson::Other { name } => pretty(name),
+    }
+}
+
+// An id such as "minecraft:the_nether" or "snowy_taiga", for people.
 fn pretty(segment: &str) -> String {
     let s = segment.to_lowercase();
     let s = s.strip_prefix("minecraft:").unwrap_or(&s).to_string();
@@ -186,32 +229,20 @@ fn pretty(segment: &str) -> String {
         "overworld" => "Overworld".into(),
         "the_nether" | "nether" | "dim-1" => "Nether".into(),
         "the_end" | "end" | "dim1" => "The End".into(),
-        "day" => "Day".into(),
-        "night" => "Night".into(),
-        "topo" => "Topography".into(),
-        "biome" => "Biomes".into(),
-        "surface" => "Surface".into(),
-        "underground" | "cave" | "caves" => "Caves".into(),
-        _ => match s.parse::<i64>() {
-            // Cave maps are saved per 16-block slice of height.
-            Ok(n) => format!("Caves · Y {} to {}", n * 16, n * 16 + 15),
-            // JourneyMap writes a world's spaces as `~` ("The~Hood~of~Sunnyvale"); its casing is the world's own.
-            Err(_) if segment.contains('~') => segment.replace('~', " "),
-            Err(_) => {
-                let words: Vec<String> = segment
-                    .split(['_', '-'])
-                    .filter(|w| !w.is_empty())
-                    .map(|w| {
-                        let mut c = w.chars();
-                        match c.next() {
-                            Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
-                            None => String::new(),
-                        }
-                    })
-                    .collect();
-                words.join(" ")
-            }
-        },
+        _ => {
+            let words: Vec<String> = segment
+                .split(['_', '-'])
+                .filter(|w| !w.is_empty())
+                .map(|w| {
+                    let mut c = w.chars();
+                    match c.next() {
+                        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+                        None => String::new(),
+                    }
+                })
+                .collect();
+            words.join(" ")
+        }
     }
 }
 
@@ -224,9 +255,10 @@ struct Layer {
     path: Vec<String>,
     // What the layer shows, such as "Overworld · Day".
     label: String,
-    // The URL folders of the layer's dimension, without the map type.
+    // The folders of the layer's dimension, and the same as a URL.
+    dim_folders: Vec<String>,
     dim_path: String,
-    // The world's folder pair ("mp/Realm"), which waypoints name, and its name for people.
+    // The world's id, which waypoints name, and its name for people.
     world: String,
     world_name: String,
     dim: Dim,
@@ -247,31 +279,19 @@ impl Layer {
                 .collect();
             levels.push(below);
         }
-        let url_path = json
-            .path
-            .iter()
-            .map(|p| String::from(js_sys::encode_uri_component(p)))
-            .collect::<Vec<_>>()
-            .join("/");
-        let rest: Vec<&String> = json.path.iter().skip(2).collect();
-        let label = if rest.is_empty() {
-            json.path.iter().map(|p| pretty(p)).collect::<Vec<_>>().join(" · ")
-        } else {
-            rest.iter().map(|p| pretty(p)).collect::<Vec<_>>().join(" · ")
-        };
-        let dim = dimension_of(&rest.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("/"));
-        let view = json.path.last().map(|f| View::of(f)).unwrap_or(View::Other);
+        let url = |path: &[String]| path.iter().map(|p| String::from(js_sys::encode_uri_component(p))).collect::<Vec<_>>().join("/");
+        let head = json.head;
         Layer {
-            label,
-            world: json.path.iter().take(2).cloned().collect::<Vec<_>>().join("/"),
-            // JourneyMap writes a world's spaces as `~`.
-            world_name: json.path.get(1).map(|w| w.replace('~', " ")).unwrap_or_else(|| "World".into()),
-            dim,
-            view,
+            label: format!("{} · {}", pretty(&head.dimension.id), view_text(&head.view)),
+            dim: dimension_of(&head.dimension.id),
+            view: View::of(&head.view),
+            world: head.world.id,
+            world_name: head.world.name,
             levels,
-            dim_path: url_path.rsplit_once('/').map(|(d, _)| d.to_string()).unwrap_or_default(),
-            url_path,
-            path: json.path,
+            dim_path: url(&head.dimension.path),
+            dim_folders: head.dimension.path,
+            url_path: url(&head.path),
+            path: head.path,
         }
     }
 
@@ -396,7 +416,7 @@ struct App {
     listed_at: Option<(i64, i64)>,
     last_hash: String,
     loading_shown: bool,
-    // The cave slice last looked at, so leaving the caves and coming back keeps the depth.
+    // The lowest Y of the cave slice last looked at, so leaving the caves and coming back keeps the depth.
     last_slice: Option<i64>,
 }
 
@@ -741,14 +761,14 @@ impl App {
         if l < 0.0 { 0 } else { (l as u32).min(MAX_LEVEL) }
     }
 
-    // JourneyMap saved a tile again: fetch it and the thumbnails over it afresh. What's on screen
+    // A tile was saved again: fetch it and the thumbnails over it afresh. What's on screen
     // stays until the new picture has loaded, so nothing flickers.
     fn tile_changed(&mut self, me: &Rc<RefCell<App>>, event: TileEvent) {
-        let index = match self.layers.iter().position(|l| l.path == event.path) {
+        let index = match self.layers.iter().position(|l| l.path == event.layer.path) {
             Some(i) => i,
             None => {
                 // A layer that didn't exist when the page loaded, such as the first trip to the Nether.
-                self.layers.push(Layer::new(LayerJson { path: event.path, tiles: Vec::new() }));
+                self.layers.push(Layer::new(LayerJson { head: event.layer, tiles: Vec::new() }));
                 self.update_controls();
                 self.layers.len() - 1
             }
@@ -1073,12 +1093,7 @@ impl App {
             let (dim, world) = (layer.dim, layer.world.clone());
             if self.show_waypoints {
                 for wp in &self.waypoints {
-                    let dims: Vec<Dim> = if wp.dims.is_empty() {
-                        vec![Dim::Overworld]
-                    } else {
-                        wp.dims.iter().map(|d| dimension_of(d)).collect()
-                    };
-                    if wp.world != world || !dims.contains(&dim) {
+                    if wp.world != world || !wp.dims.iter().any(|d| dimension_of(d) == dim) {
                         continue;
                     }
                     self.places.push(Place {
@@ -1136,8 +1151,7 @@ impl App {
     // This dimension's biome patches.
     fn areas(&self) -> &[(String, i64, i64, i64)] {
         let Some(here) = self.layers.get(self.current) else { return &[] };
-        let path = &here.path[..here.path.len().saturating_sub(1)];
-        self.biomes.iter().find(|b| b.path == path).map(|b| b.areas.as_slice()).unwrap_or(&[])
+        self.biomes.iter().find(|b| b.path == here.dim_folders).map(|b| b.areas.as_slice()).unwrap_or(&[])
     }
 
     // Lists the biomes found, nearest the middle of the map first: the nearest patch of each, or
@@ -1435,7 +1449,7 @@ impl App {
         let dim = dim.unwrap_or(here.dim);
         let style = style.unwrap_or(here.view.style()).to_string();
         let night = night.unwrap_or(here.view == View::Night);
-        let slice = slice.or(self.last_slice).unwrap_or(3);
+        let slice = slice.or(self.last_slice).unwrap_or(48);
         let score = |l: &Layer| -> i64 {
             let mut s = 0;
             if l.world == world {
@@ -1453,7 +1467,7 @@ impl App {
             match l.view {
                 View::Day if !night => s += 100,
                 View::Night if night => s += 100,
-                View::Slice(n) => s -= (n - slice).abs().min(99),
+                View::Slice(from, _) => s -= (from - slice).abs().min(4_000),
                 _ => {}
             }
             s
@@ -1537,23 +1551,16 @@ impl App {
         element::<HtmlElement>("night-row").set_hidden(!(surface && has(View::Day) && has(View::Night)));
         element::<HtmlInputElement>("night").set_checked(here.view == View::Night);
 
-        let mut slices: Vec<i64> = here_too
-            .iter()
-            .filter_map(|l| match l.view {
-                View::Slice(n) => Some(n),
-                _ => None,
-            })
-            .collect();
-        slices.sort();
+        let slices = self.slices();
         let depth: HtmlInputElement = element("depth");
-        if let View::Slice(n) = here.view {
+        if let View::Slice(from, to) = here.view {
             // With one slice saved so far, the slider shows where depth will be, but can't move.
             element::<HtmlElement>("depth-row").set_hidden(false);
             depth.set_disabled(slices.len() < 2);
             depth.set_max(&(slices.len().saturating_sub(1)).to_string());
-            depth.set_value(&slices.iter().position(|&s| s == n).unwrap_or(0).to_string());
-            let _ = depth.set_attribute("aria-valuetext", &slice_text(n));
-            element::<HtmlElement>("depth-text").set_inner_text(&slice_text(n));
+            depth.set_value(&slices.iter().position(|&s| s == (from, to)).unwrap_or(0).to_string());
+            let _ = depth.set_attribute("aria-valuetext", &slice_text((from, to)));
+            element::<HtmlElement>("depth-text").set_inner_text(&slice_text((from, to)));
         } else {
             element::<HtmlElement>("depth-row").set_hidden(true);
         }
@@ -1563,14 +1570,14 @@ impl App {
     }
 
     // The cave slices of the current world and dimension, from the deepest up.
-    fn slices(&self) -> Vec<i64> {
+    fn slices(&self) -> Vec<(i64, i64)> {
         let Some(here) = self.layers.get(self.current) else { return Vec::new() };
-        let mut out: Vec<i64> = self
+        let mut out: Vec<(i64, i64)> = self
             .layers
             .iter()
             .filter(|l| l.world == here.world && l.dim == here.dim)
             .filter_map(|l| match l.view {
-                View::Slice(n) => Some(n),
+                View::Slice(from, to) => Some((from, to)),
                 _ => None,
             })
             .collect();
@@ -1580,11 +1587,11 @@ impl App {
 
     // One slice up (+1) or down (-1), in the caves.
     fn step_depth(&mut self, by: i64) {
-        let Some(View::Slice(n)) = self.layers.get(self.current).map(|l| l.view) else { return };
+        let Some(View::Slice(from, to)) = self.layers.get(self.current).map(|l| l.view) else { return };
         let slices = self.slices();
-        let Some(at) = slices.iter().position(|&s| s == n) else { return };
+        let Some(at) = slices.iter().position(|&s| s == (from, to)) else { return };
         let next = (at as i64 + by).clamp(0, slices.len() as i64 - 1) as usize;
-        self.choose(None, None, Some("Caves"), None, Some(slices[next]));
+        self.choose(None, None, Some("Caves"), None, Some(slices[next].0));
     }
 
     fn set_layer(&mut self, i: usize) {
@@ -1594,8 +1601,8 @@ impl App {
         self.fading_from = Some((self.current, now()));
         self.fading_ratio = 1.0;
         self.current = i;
-        if let View::Slice(n) = self.layers[i].view {
-            self.last_slice = Some(n);
+        if let View::Slice(from, _) = self.layers[i].view {
+            self.last_slice = Some(from);
         }
         self.update_controls();
         self.update_titles();
@@ -1776,20 +1783,14 @@ pub async fn start() -> Result<(), JsValue> {
     let mut layers: Vec<Layer> = layers.into_iter().map(Layer::new).collect();
     layers.sort_by(|a, b| (&a.world_name, a.dim as u8, &a.label).cmp(&(&b.world_name, b.dim as u8, &b.label)));
 
-    let preferred = layers
-        .iter()
-        .position(|l| {
-            let p = l.path.join("/").to_lowercase();
-            p.contains("overworld") && p.ends_with("day")
-        })
-        .unwrap_or(0);
+    let preferred = layers.iter().position(|l| l.dim == Dim::Overworld && l.view == View::Day).unwrap_or(0);
     let hash = parse_hash(&window().location().hash().unwrap_or_default());
     let current = match hash.and_then(|h| h.3) {
         Some(i) if i < layers.len() => i,
         _ => preferred,
     };
 
-    // The world menu, shown only when JourneyMap has more than one world.
+    // The world menu, shown only when there is more than one world.
     let select: HtmlSelectElement = element("world-select");
     let mut worlds: Vec<(String, String)> = Vec::new();
     for l in &layers {
@@ -1854,8 +1855,8 @@ pub async fn start() -> Result<(), JsValue> {
     }));
     {
         let mut a = app.borrow_mut();
-        if let Some(View::Slice(n)) = a.layers.get(a.current).map(|l| l.view) {
-            a.last_slice = Some(n);
+        if let Some(View::Slice(from, _)) = a.layers.get(a.current).map(|l| l.view) {
+            a.last_slice = Some(from);
         }
         a.update_controls();
         a.update_titles();
@@ -2134,7 +2135,7 @@ pub async fn start() -> Result<(), JsValue> {
         listen(target, "input", true, move |_: web_sys::Event| {
             let mut a = app.borrow_mut();
             let slices = a.slices();
-            if let Some(&n) = i2.value().parse::<usize>().ok().and_then(|k| slices.get(k)) {
+            if let Some(&(n, _)) = i2.value().parse::<usize>().ok().and_then(|k| slices.get(k)) {
                 a.choose(None, None, Some("Caves"), None, Some(n));
             }
         });

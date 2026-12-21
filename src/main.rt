@@ -10,8 +10,8 @@
 //!
 //! Routes (GET and HEAD only):
 //!   /, /style.css, /pkg/viewer.js, /pkg/viewer_bg.wasm   the viewer, built into the binary
-//!   /api/layers                      every tile folder and the tiles in it
-//!   /api/waypoints                   JourneyMap's waypoints
+//!   /api/layers                      every layer of tiles: its world, dimension and view, and its tiles
+//!   /api/waypoints                   the waypoints
 //!   /api/coords                      rows of the screenshot log
 //!   /api/biomes                      each patch of each explored biome (see biomes.rt)
 //!   /biomes/<folders…>/<x>,<z>.json  a region's biomes, cell by cell
@@ -26,8 +26,10 @@ mod assets;
 mod biomes;
 mod coords;
 mod journeymap;
+mod journeymap_cache;
 mod json;
 mod live;
+mod model;
 mod nbt;
 mod png;
 mod thumbs;
@@ -39,9 +41,11 @@ use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::time::Duration;
 
+use journeymap::Source;
+
 #[derive(Drop)]
 struct Config {
-    jm_data: PathBuf,
+    map: Source,
     coords_file: PathBuf,
     cache_dir: PathBuf,
 }
@@ -122,7 +126,8 @@ fn after<'a>(path: &'a [u8], prefix: &[u8]) -> Option<&'a [u8]> {
 /// /tiles/<folders…>/<x>,<z>.png
 #[unconfined]
 fn tile(config: &Config, rest: &[u8]) -> Response {
-    let mut path = config.jm_data.clone();
+    let mut layer: Vec<String> = Vec::new();
+    let mut at: Option<(i64, i64)> = None;
     let parts: Vec<&[u8]> = rest.split(|&c| c == b'/').collect();
     if parts.len() < 2 || parts.len() > 8 {
         return text("404 Not Found", "no such tile");
@@ -132,12 +137,16 @@ fn tile(config: &Config, rest: &[u8]) -> Response {
         let Some(name) = segment(part) else {
             return text("400 Bad Request", "bad path");
         };
-        if i == last && journeymap::tile_name(name.as_str()).is_none() {
-            return text("404 Not Found", "no such tile");
+        if i == last {
+            at = model::tile_name(name.as_str());
+        } else {
+            layer.push(name);
         }
-        path.push(name.as_str());
     }
-    match fs::read(&path) {
+    let Some((x, z)) = at else {
+        return text("404 Not Found", "no such tile");
+    };
+    match fs::read(config.map.tile_file(&layer, x, z)) {
         Ok(body) => file_response(body),
         Err(_) => text("404 Not Found", "no such tile"),
     }
@@ -165,22 +174,22 @@ fn thumb(config: &Config, rest: &[u8]) -> Response {
         },
         None => return text("400 Bad Request", "bad path"),
     };
-    let mut source = config.jm_data.clone();
+    let mut layer: Vec<String> = Vec::new();
     let mut cache = config.cache_dir.clone();
     for part in parts.iter().skip(1).take(parts.len().saturating_sub(2)) {
         let Some(folder) = segment(part) else {
             return text("400 Bad Request", "bad path");
         };
-        source.push(folder.as_str());
         cache.push(folder.as_str());
+        layer.push(folder);
     }
     let Some(name) = segment(last) else {
         return text("400 Bad Request", "bad path");
     };
-    let Some((x, z)) = journeymap::tile_name(name.as_str()) else {
+    let Some((x, z)) = model::tile_name(name.as_str()) else {
         return text("404 Not Found", "no such tile");
     };
-    match thumbs::get(&source, &cache, level, x, z) {
+    match thumbs::get(&config.map, &layer, &cache, level, x, z) {
         Some(body) => file_response(body),
         None => text("404 Not Found", "no such tile"),
     }
@@ -221,12 +230,10 @@ fn route(config: &Config, path: &[u8]) -> Response {
         return Response { status: "200 OK", content_type, cache: "no-cache", body };
     }
     if path == b"/api/layers" {
-        let layers = journeymap::layers(&config.jm_data);
-        return json_response(journeymap::layers_json(&layers));
+        return json_response(model::layers_json(&config.map.layers()));
     }
     if path == b"/api/waypoints" {
-        let points = journeymap::waypoints(&config.jm_data);
-        return json_response(journeymap::waypoints_json(&points));
+        return json_response(model::waypoints_json(&config.map.waypoints()));
     }
     if path == b"/api/coords" {
         let spots = match fs::read(&config.coords_file) {
@@ -390,10 +397,10 @@ fn handle(config: &Config, mut stream: TcpStream) {
             return;
         }
         eprintln!("200 /api/events (open)");
-        let root = config.jm_data.clone();
+        let map = config.map.clone();
         let coords = config.coords_file.clone();
         let areas = biomes::areas_file(&config.cache_dir);
-        std::thread::spawn_detached(move || live::serve(stream, root, coords, areas));
+        std::thread::spawn_detached(move || live::serve(stream, map, coords, areas));
         return;
     }
     let (response, is_head) = if words.len() != 3 {
@@ -443,7 +450,7 @@ fn handle(config: &Config, mut stream: TcpStream) {
 #[unconfined]
 fn main() {
     let config = Config {
-        jm_data: PathBuf::from(setting("JM_DATA", "./journeymap/data")),
+        map: Source::new(PathBuf::from(setting("JM_DATA", "./journeymap/data"))),
         coords_file: PathBuf::from(setting("COORDS_FILE", "./minecraft-coordinates.json")),
         cache_dir: PathBuf::from(setting("CACHE_DIR", format!("{}/.cache/jm-map", setting("HOME", ".")).as_str())),
     };
@@ -453,8 +460,8 @@ fn main() {
         std::process::exit(1);
     };
     eprintln!("jm-map: listening on http://{}", address);
-    let (root, cache) = (config.jm_data.clone(), config.cache_dir.clone());
-    std::thread::spawn_detached(move || biomes::keep(root, cache));
+    let (map, cache) = (config.map.clone(), config.cache_dir.clone());
+    std::thread::spawn_detached(move || biomes::keep(map, cache));
     for stream in listener.incoming() {
         if let Ok(stream) = stream {
             handle(&config, stream);

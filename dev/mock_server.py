@@ -18,6 +18,7 @@ WEB = Path(os.environ.get("WEB_ROOT", ROOT / "web"))
 PKG = Path(os.environ.get("PKG_ROOT", WEB / "pkg"))
 COORDS = Path(os.environ.get("COORDS_FILE", "/mnt/c/Users/bit/Claude/minecraft-coordinates.json"))
 PORT = int(os.environ.get("PORT", "8095"))
+DIMENSIONS = {"Overworld": "minecraft:overworld", "Nether": "minecraft:the_nether", "End": "minecraft:the_end"}
 LAYER = ["mp", "Test Realm", "overworld", "day"]
 # Regions around the logged screenshot spots, so their pins land on tiles.
 TILES = [(x, z) for x in range(-16, -2) for z in range(-6, 0)]
@@ -48,7 +49,7 @@ def coords():
     out = []
     for e in json.loads(COORDS.read_text(encoding="utf-8"))["screenshots"]:
         if "x" in e:
-            out.append({"shot": e["screenshot"], "dim": e["dimension"], "biome": e["biome"] or "—",
+            out.append({"shot": e["screenshot"], "dim": DIMENSIONS.get(e["dimension"], e["dimension"]), "biome": e["biome"] or "—",
                         "x": e["x"], "y": e["y"], "z": e["z"], "notes": e["notes"]})
     return out
 
@@ -94,7 +95,9 @@ class Handler(BaseHTTPRequestHandler):
             file = PKG / name[4:] if name.startswith("pkg/") else WEB / name
             return self.send(200, kind, file.read_bytes())
         if path == "/api/layers":
-            return self.send(200, "application/json", json.dumps([{"path": LAYER, "tiles": TILES}]).encode())
+            return self.send(200, "application/json", json.dumps([{
+                "path": LAYER, "world": {"id": "mp/Test Realm", "name": "Test Realm"},
+                "dimension": {"id": "minecraft:overworld", "path": LAYER[:3]}, "view": {"kind": "day"}, "tiles": TILES}]).encode())
         if path == "/api/waypoints":
             points = [{"world": "mp/Test Realm", "name": "Allay cage", "x": -3489, "y": 82, "z": -1028,
                        "color": 0x33CCFF, "dims": ["minecraft:overworld"]},

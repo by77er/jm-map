@@ -1,0 +1,257 @@
+//! What the map is made of, whichever mod drew it: worlds, dimensions, layers of tiles, waypoints
+//! and biomes. The rest of the server knows only these; journeymap.rt turns JourneyMap's folders and
+//! files into them, and journeymap_cache.rt its chunk cache.
+//!
+//! A tile is a 512×512 PNG of one region, one block a pixel. Dimensions go by the game's own ids,
+//! such as "minecraft:the_nether".
+
+use std::path::PathBuf;
+
+use crate::json;
+
+/// What a layer shows.
+#[derive(Drop)]
+pub enum View {
+    Day,
+    Night,
+    Topo,
+    Biome,
+    /// The caves between two heights, both included.
+    Caves { from: i64, to: i64 },
+    /// Anything else, by the name its source gives it.
+    Other(String),
+}
+
+#[derive(Drop)]
+pub struct World {
+    pub id: String,
+    /// Its name for people.
+    pub name: String,
+}
+
+#[derive(Drop)]
+pub struct Dimension {
+    /// The game's id, or the source's own name if it isn't one of the game's three.
+    pub id: String,
+    /// The folders that stand for it in this server's URLs.
+    pub path: Vec<String>,
+}
+
+#[derive(Drop)]
+pub struct Layer {
+    /// The folders that stand for it in this server's URLs.
+    pub path: Vec<String>,
+    pub world: World,
+    pub dimension: Dimension,
+    pub view: View,
+    /// The regions that have a tile.
+    pub tiles: Vec<(i64, i64)>,
+}
+
+#[derive(Drop)]
+pub struct Waypoint {
+    /// The id of its world.
+    pub world: String,
+    pub name: String,
+    pub x: i64,
+    pub y: i64,
+    pub z: i64,
+    /// The ids of the dimensions it shows in, at least one.
+    pub dims: Vec<String>,
+    /// 0xRRGGBB
+    pub color: i64,
+}
+
+/// A region whose biomes can be read.
+#[derive(Drop)]
+pub struct BiomeRegion {
+    /// Its dimension's folders.
+    pub path: Vec<String>,
+    pub x: i64,
+    pub z: i64,
+    pub file: PathBuf,
+}
+
+/// Biome cells along a region's side, 4×4 blocks each, and in a region.
+pub const CELL_SIDE: usize = 128;
+pub const CELLS: usize = 16384;
+
+/// How reading a region's biomes went. Cells that couldn't be read stay as they were.
+#[derive(Drop)]
+pub enum Reading {
+    Whole,
+    /// Some of it can't be read; the source may be writing it at that moment.
+    Partly,
+    /// It is in a format this server doesn't know, which this names.
+    Unknown(String),
+}
+
+/// The biomes met so far, by the game's ids; a biome's number is its place here. 0 is unexplored.
+#[derive(Drop)]
+pub struct Names {
+    list: Vec<String>,
+}
+
+impl Names {
+    pub fn new() -> Names {
+        Names { list: vec![String::new()] }
+    }
+
+    pub fn number(&mut self, name: &[u8]) -> u8 {
+        for (i, known) in self.list.iter().enumerate() {
+            if known.as_bytes() == name {
+                return u8::try_from(i).unwrap_or(0);
+            }
+        }
+        let Ok(number) = u8::try_from(self.list.len()) else {
+            return 0;
+        };
+        let Ok(name) = String::from_utf8(name.to_vec()) else {
+            return 0;
+        };
+        self.list.push(name);
+        number
+    }
+
+    pub fn name(&self, number: u8) -> &str {
+        match self.list.get(usize::from(number)) {
+            Some(n) => n.as_str(),
+            None => "",
+        }
+    }
+
+    pub fn all(&self) -> &[String] {
+        &self.list
+    }
+}
+
+/// The game's id for a dimension under any of the names in use for it: "DIM-1", "the_nether" and
+/// "Nether" are all "minecraft:the_nether". Any other name stays as it is.
+pub fn dimension_id(name: &str) -> String {
+    let lower = name.to_lowercase();
+    let short = match lower.strip_prefix("minecraft:") {
+        Some(rest) => rest,
+        None => lower.as_str(),
+    };
+    if short.contains("nether") || short == "-1" || short == "dim-1" {
+        String::from("minecraft:the_nether")
+    } else if short.contains("the_end") || short == "end" || short == "1" || short == "dim1" {
+        String::from("minecraft:the_end")
+    } else if short.is_empty() || short == "overworld" || short == "0" || short == "dim0" {
+        String::from("minecraft:overworld")
+    } else {
+        String::from(name)
+    }
+}
+
+/// A tile's name in this server's URLs: "3,-7.png" gives (3, -7).
+pub fn tile_name(name: &str) -> Option<(i64, i64)> {
+    let mut dot = name.as_bytes().split(|&c| c == b'.');
+    let stem = dot.next()?;
+    if dot.next()? != b"png" || dot.next().is_some() {
+        return None;
+    }
+    let mut comma = stem.split(|&c| c == b',');
+    let x = json::small_int(comma.next()?)?;
+    let z = json::small_int(comma.next()?)?;
+    if comma.next().is_some() {
+        return None;
+    }
+    Some((x, z))
+}
+
+pub fn strings_json(out: &mut Vec<u8>, items: &[String]) {
+    out.push(b'[');
+    for (i, s) in items.iter().enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        json::quote(out, s.as_str());
+    }
+    out.push(b']');
+}
+
+/// The fields that say which layer this is, without the braces around them.
+pub fn layer_fields(out: &mut Vec<u8>, layer: &Layer) {
+    json::raw(out, "\"path\":");
+    strings_json(out, &layer.path);
+    json::raw(out, ",\"world\":{\"id\":");
+    json::quote(out, layer.world.id.as_str());
+    json::raw(out, ",\"name\":");
+    json::quote(out, layer.world.name.as_str());
+    json::raw(out, "},\"dimension\":{\"id\":");
+    json::quote(out, layer.dimension.id.as_str());
+    json::raw(out, ",\"path\":");
+    strings_json(out, &layer.dimension.path);
+    json::raw(out, "},\"view\":{\"kind\":");
+    match &layer.view {
+        View::Day => json::raw(out, "\"day\""),
+        View::Night => json::raw(out, "\"night\""),
+        View::Topo => json::raw(out, "\"topo\""),
+        View::Biome => json::raw(out, "\"biome\""),
+        View::Caves { from, to } => {
+            json::raw(out, "\"caves\",\"from\":");
+            json::int(out, *from);
+            json::raw(out, ",\"to\":");
+            json::int(out, *to);
+        }
+        View::Other(name) => {
+            json::raw(out, "\"other\",\"name\":");
+            json::quote(out, name.as_str());
+        }
+    }
+    out.push(b'}');
+}
+
+pub fn layers_json(layers: &[Layer]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.push(b'[');
+    for (i, layer) in layers.iter().enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        out.push(b'{');
+        layer_fields(&mut out, layer);
+        json::raw(&mut out, ",\"tiles\":[");
+        for (j, &(x, z)) in layer.tiles.iter().enumerate() {
+            if j > 0 {
+                out.push(b',');
+            }
+            out.push(b'[');
+            json::int(&mut out, x);
+            out.push(b',');
+            json::int(&mut out, z);
+            out.push(b']');
+        }
+        json::raw(&mut out, "]}");
+    }
+    out.push(b']');
+    out
+}
+
+pub fn waypoints_json(points: &[Waypoint]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.push(b'[');
+    for (i, w) in points.iter().enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        json::raw(&mut out, "{\"world\":");
+        json::quote(&mut out, w.world.as_str());
+        json::raw(&mut out, ",\"name\":");
+        json::quote(&mut out, w.name.as_str());
+        json::raw(&mut out, ",\"x\":");
+        json::int(&mut out, w.x);
+        json::raw(&mut out, ",\"y\":");
+        json::int(&mut out, w.y);
+        json::raw(&mut out, ",\"z\":");
+        json::int(&mut out, w.z);
+        json::raw(&mut out, ",\"color\":");
+        json::int(&mut out, w.color);
+        json::raw(&mut out, ",\"dims\":");
+        strings_json(&mut out, &w.dims);
+        out.push(b'}');
+    }
+    out.push(b']');
+    out
+}
