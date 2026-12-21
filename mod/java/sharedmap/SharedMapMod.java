@@ -1,0 +1,121 @@
+package sharedmap;
+
+import com.mojang.realmsclient.dto.RealmsServer;
+import java.nio.file.Path;
+import java.util.Optional;
+import java.util.concurrent.atomic.AtomicReference;
+import net.fabricmc.api.ClientModInitializer;
+import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientChunkEvents;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLifecycleEvents;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+import net.fabricmc.loader.api.FabricLoader;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.client.multiplayer.ClientPacketListener;
+import org.jspecify.annotations.Nullable;
+import sharedmap.capture.Capture;
+import sharedmap.capture.Scanner;
+import sharedmap.format.WorldCode;
+import sharedmap.ui.Commands;
+import sharedmap.ui.Notices;
+import sharedmap.ui.SettingsScreen;
+import sharedmap.upload.Courier;
+
+/** Starts the mod and connects its parts to the game. */
+public final class SharedMapMod implements ClientModInitializer {
+  // The game creates the mixins and Mod Menu's hook itself, so they need one place to look.
+  private static final AtomicReference<@Nullable SharedMapMod> STARTED = new AtomicReference<>();
+
+  private final CurrentWorld currentWorld = new CurrentWorld();
+  private final Courier courier;
+  private final Scanner scanner;
+  private final Capture capture;
+
+  // Used on the game thread only.
+  private Optional<ClientPacketListener> connection = Optional.empty();
+  private Optional<WorldCode> world = Optional.empty();
+
+  public SharedMapMod() {
+    Path game = FabricLoader.getInstance().getGameDir();
+    Path settings = FabricLoader.getInstance().getConfigDir().resolve("sharedmap.json");
+    courier = new Courier(game.resolve("sharedmap"), settings, Notices::show);
+    scanner = new Scanner(courier);
+    capture = new Capture(scanner);
+  }
+
+  /** Empty until the mod has started. */
+  public static Optional<SharedMapMod> started() {
+    return Optional.ofNullable(STARTED.get());
+  }
+
+  @Override
+  public void onInitializeClient() {
+    STARTED.set(this);
+    courier.start();
+    scanner.start();
+    ClientChunkEvents.CHUNK_LOAD.register(capture::chunkLoaded);
+    ClientChunkEvents.CHUNK_UNLOAD.register(capture::chunkUnloaded);
+    ClientTickEvents.END_CLIENT_TICK.register(this::tick);
+    ClientLifecycleEvents.CLIENT_STOPPING.register(_ -> capture.leave());
+    ClientCommandRegistrationCallback.EVENT.register(
+        (dispatcher, _) -> Commands.register(dispatcher, this));
+    // Whichever way the game ends, short of a crash, this saves what isn't sent yet.
+    Runtime.getRuntime().addShutdownHook(new Thread(this::stop, "Shared Map goodbye"));
+  }
+
+  private void stop() {
+    scanner.close();
+    courier.close();
+  }
+
+  private void tick(Minecraft client) {
+    noticeConnection(client);
+    if (client.level != null && client.player != null) {
+      capture.tick(client.level, client.player, recording());
+    }
+  }
+
+  /**
+   * The world to record now. The courier decides, but it runs a little behind, and in that moment
+   * land from the next world must not get the last one's name.
+   */
+  private Optional<WorldCode> recording() {
+    return courier.status().collecting().filter(c -> world.isPresent() && c.equals(world.get()));
+  }
+
+  /** Looked at every tick, as there is no event that comes both on time and always. */
+  private void noticeConnection(Minecraft client) {
+    Optional<ClientPacketListener> now =
+        client.player == null ? Optional.empty() : Optional.ofNullable(client.getConnection());
+    if (!now.equals(connection)) {
+      if (connection.isPresent()) {
+        capture.leave();
+      }
+      connection = now;
+      world = now.isPresent() ? currentWorld.code(client) : Optional.empty();
+      courier.enter(world);
+    }
+  }
+
+  public Courier courier() {
+    return courier;
+  }
+
+  public Capture capture() {
+    return capture;
+  }
+
+  public void joiningRealm(RealmsServer server) {
+    currentWorld.joiningRealm(server);
+  }
+
+  /** The code of the world the player is in, or empty where nothing is ever recorded. */
+  public Optional<WorldCode> world() {
+    return world;
+  }
+
+  public Screen settingsScreen(@Nullable Screen parent) {
+    return new SettingsScreen(parent, courier, world);
+  }
+}

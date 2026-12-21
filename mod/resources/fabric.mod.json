@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "sharedmap",
+  "version": "${version}",
+  "name": "Shared Map",
+  "description": "Sends the terrain you see to a map you share with friends. Nothing is recorded or sent until you paste a key.",
+  "license": "All rights reserved",
+  "environment": "client",
+  "entrypoints": {
+    "client": ["sharedmap.SharedMapMod"],
+    "modmenu": ["sharedmap.ui.ModMenuHook"]
+  },
+  "mixins": ["sharedmap.mixins.json"],
+  "depends": {
+    "fabricloader": ">=0.20.0",
+    "minecraft": ">=26.4 <=26.4.1",
+    "java": ">=25",
+    "fabric-api": ">=0.169.2"
+  },
+  "suggests": { "modmenu": "*" }
+}

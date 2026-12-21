@@ -57,3 +57,6 @@ crate.from_cargo(
     ],
 )
 use_repo(crate, "crates")
+
+# The Fabric mod that friends upload their maps with.
+include("//mod:deps.MODULE.bazel")

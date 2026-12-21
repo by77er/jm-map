@@ -1,0 +1,85 @@
+"""What the Fabric mod in this folder needs. None of it is fetched for the map, its viewer or its server."""
+
+bazel_dep(name = "rules_fabric")
+local_path_override(
+    module_name = "rules_fabric",
+    path = "bazel/rules_fabric",
+)
+
+bazel_dep(name = "rules_java", version = "9.9.0")
+
+fabric = use_extension("@rules_fabric//:extensions.bzl", "fabric")
+
+# The oldest versions that work. The mod is compiled against these, so it can't use anything newer.
+fabric.game(
+    name = "minecraft_oldest",
+    api = "0.169.2+26.4",
+    api_modules = [
+        "fabric-api-base",
+        "fabric-command-api-v2",
+        "fabric-lifecycle-events-v1",
+    ],
+    loader = "0.20.0",
+    minecraft = "26.4",
+)
+
+# What most people have. The same jar is tested on both.
+fabric.game(
+    name = "minecraft_newest",
+    api = "0.170.0+26.4.1",
+    api_modules = [],
+    loader = "0.20.1",
+    minecraft = "26.4.1",
+)
+use_repo(fabric, "minecraft_newest", "minecraft_oldest")
+
+http_jar = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_jar")
+
+http_jar(
+    name = "jspecify",
+    sha256 = "070d75f261fe4c5b8202508366715f7f2d4660f88c8ef7e6d3575e48c9683b66",
+    url = "https://repo1.maven.org/maven2/org/jspecify/jspecify/1.0.1/jspecify-1.0.1.jar",
+)
+
+http_jar(
+    name = "nullaway",
+    sha256 = "98c2efffc689fe6061b62da5390f6bbd53ddd88445b22d46e8946665669044ed",
+    url = "https://repo1.maven.org/maven2/com/uber/nullaway/nullaway/0.14.4/nullaway-0.14.4.jar",
+)
+
+http_jar(
+    name = "nullaway_dataflow",
+    sha256 = "0eae3bd08f709e37f3c172d6943acab7469c56f7bd6d133d1759ad51fd0e07d3",
+    url = "https://repo1.maven.org/maven2/org/checkerframework/dataflow-nullaway/4.5.0/dataflow-nullaway-4.5.0.jar",
+)
+
+http_jar(
+    name = "google_java_format",
+    sha256 = "c78feb48c549fa7114b7ea11db3b456808f7b371ffe84e6643a44dd2f9588639",
+    url = "https://repo1.maven.org/maven2/com/google/googlejavaformat/google-java-format/2.0.0/google-java-format-2.0.0-all-deps.jar",
+)
+
+http_jar(
+    name = "junit",
+    sha256 = "e62b96ac475dbcde8599ea905d088f65d90778f86e259b856a49fa5c4ea256ec",
+    url = "https://repo1.maven.org/maven2/org/junit/platform/junit-platform-console-standalone/6.1.3/junit-platform-console-standalone-6.1.3.jar",
+)
+
+# For NullAway only.
+http_jar(
+    name = "guava",
+    sha256 = "97b79ec3f2c0a6313a0c2df51ce1abdf8907e6531803467b81efcaaf99b35161",
+    url = "https://repo1.maven.org/maven2/com/google/guava/guava/33.8.0-jre/guava-33.8.0-jre.jar",
+)
+
+http_jar(
+    name = "guava_failureaccess",
+    sha256 = "cbfc3906b19b8f55dd7cfd6dfe0aa4532e834250d7f080bd8d211a3e246b59cb",
+    url = "https://repo1.maven.org/maven2/com/google/guava/failureaccess/1.0.3/failureaccess-1.0.3.jar",
+)
+
+http_jar(
+    name = "checker_qual",
+    sha256 = "1e75841c20bfb389fcd21eb89e84b2f7849577e2470124e9a7b8f65874643d20",
+    url = "https://repo1.maven.org/maven2/org/checkerframework/checker-qual/4.5.0/checker-qual-4.5.0.jar",
+)

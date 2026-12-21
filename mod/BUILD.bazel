@@ -1,0 +1,100 @@
+load("@rules_fabric//:defs.bzl", "fabric_client", "fabric_mod")
+load("@rules_java//java:java_library.bzl", "java_library")
+load(":java.bzl", "formatted", "junit_test", "strict_java_library")
+load(":version.bzl", "VERSION")
+
+package(default_visibility = ["//visibility:private"])
+
+# The format, the queue and the uploads. Knows nothing of Minecraft or Fabric.
+strict_java_library(
+    name = "core",
+    srcs = glob([
+        "java/sharedmap/format/*.java",
+        "java/sharedmap/threads/*.java",
+        "java/sharedmap/upload/*.java",
+    ]),
+    deps = [
+        "@minecraft_oldest//lib:gson",
+        "@minecraft_oldest//lib:slf4j-api",
+    ],
+)
+
+formatted(
+    name = "formatted",
+    srcs = glob(["**/*.java"]),
+)
+
+strict_java_library(
+    name = "testkit",
+    testonly = True,
+    srcs = glob(["javatests/sharedmap/testkit/*.java"]) + ["javatests/sharedmap/upload/QuickTiming.java"],
+    deps = [":core"],
+)
+
+[junit_test(
+    name = name,
+    srcs = ["javatests/sharedmap/" + src],
+    deps = [
+        ":core",
+        ":testkit",
+    ],
+    size = "medium",
+) for name, src in {
+    "courier_stress_test": "upload/CourierStressTest.java",
+    "courier_test": "upload/CourierTest.java",
+    "format_test": "format/FormatTest.java",
+    "key_and_address_test": "upload/KeyAndAddressTest.java",
+    "outbox_test": "upload/OutboxTest.java",
+}.items()]
+
+# What reads the game. Compiled against the oldest version that works.
+strict_java_library(
+    name = "game",
+    srcs = glob([
+        "java/sharedmap/capture/*.java",
+        "java/sharedmap/mixin/*.java",
+        "java/sharedmap/ui/*.java",
+        "java/sharedmap/*.java",
+    ]),
+    deps = [
+        ":core",
+        ":mod_menu_api",
+        "@minecraft_oldest//:api",
+        "@minecraft_oldest//:loader",
+        "@minecraft_oldest//:minecraft",
+    ],
+)
+
+# Mod Menu is optional. These two interfaces are all the mod uses of it, and aren't in the jar.
+java_library(
+    name = "mod_menu_api",
+    srcs = glob(["stubs/**/*.java"]),
+    neverlink = True,
+    deps = ["@minecraft_oldest//:minecraft"],
+)
+
+# The mod: one jar for the mods folder.
+fabric_mod(
+    name = "shared_map",
+    embed = [
+        ":core",
+        ":game",
+    ],
+    game = "@minecraft_oldest",
+    jar_name = "shared-map-" + VERSION,
+    manifest = "resources/fabric.mod.json",
+    resource_strip_prefix = "resources",
+    resources = glob(
+        ["resources/**"],
+        exclude = ["resources/fabric.mod.json"],
+    ),
+    version = VERSION,
+    visibility = ["//visibility:public"],
+)
+
+# bazel run //mod:play
+fabric_client(
+    name = "play",
+    game = "@minecraft_newest",
+    mods = [":shared_map"],
+)

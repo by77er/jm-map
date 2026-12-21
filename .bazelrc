@@ -8,3 +8,9 @@ try-import %workspace%/user.bazelrc
 # WebAssembly stays small.
 build --compilation_mode=opt
 build --@rules_rust//rust/settings:lto=fat
+
+# The Fabric mod is Java 25, like the game. Bazel fetches this JDK the first time the mod is built.
+common --java_language_version=25
+common --java_runtime_version=remotejdk_25
+common --tool_java_language_version=25
+common --tool_java_runtime_version=remotejdk_25

@@ -1,0 +1,515 @@
+package sharedmap.upload;
+
+import java.io.IOException;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.EnumSet;
+import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import sharedmap.format.Body;
+import sharedmap.format.WorldCode;
+
+/**
+ * Keeps what the player saw until the map server has it.
+ *
+ * <p>One thread owns everything in here and deals with one message at a time. Requests run on
+ * threads of their own and come back as messages. Everyone else sends messages, which never waits
+ * for the disk or the network, and looks at {@link #status}, which never changes once published.
+ */
+public final class Courier implements AutoCloseable {
+  private static final Logger LOG = LoggerFactory.getLogger("Shared Map");
+  private static final int MOST_UNREAD = 256;
+  private static final Duration LONGEST_NAP = Duration.ofMinutes(1);
+  private static final Duration AFTER_A_MISHAP = Duration.ofSeconds(30);
+  private static final Duration SAVE_EVERY = Duration.ofMinutes(10);
+  private static final Duration LAST_WORDS = Duration.ofSeconds(5);
+
+  private final BlockingQueue<Message> inbox = new LinkedBlockingQueue<>();
+
+  /** Bounds the chunks in the inbox. The few other messages always fit. */
+  private final Semaphore room = new Semaphore(MOST_UNREAD);
+
+  private final Thread thread = new Thread(this::run, "Shared Map courier");
+  private final Path folder;
+  private final SettingsFile settingsFile;
+  private final Timing timing;
+  private final Consumer<Notice> notices;
+  private final MapServer server = new MapServer();
+  private volatile Status status = Status.AT_START;
+
+  /** The question that is out, if any. */
+  private sealed interface Asked {
+    record Nothing() implements Asked {}
+
+    record Hello(long question) implements Asked {}
+
+    record Upload(long question, Batch batch, int bytes) implements Asked {}
+  }
+
+  // From here on, only the courier's own thread. Times are in milliseconds of System.nanoTime.
+  private Settings settings = Settings.DEFAULT;
+  private Optional<WorldCode> world = Optional.empty();
+  private KnownMap known = KnownMap.NONE;
+  private Link link = new Link.Connecting();
+  private Asked asked = new Asked.Nothing();
+  private long questions;
+  private boolean helloDue = true;
+  private boolean heardFromServer;
+  private int failures;
+  private int refusals;
+  private int mostChunks = Body.MOST_CHUNKS;
+  private int mostBytes = Body.MOST_PACKED;
+  private long notBefore = now();
+  private long lastHello = now();
+  private long lastSave = now();
+  private final Set<Notice> told = EnumSet.noneOf(Notice.class);
+  private String lastMishap = "";
+  private long sentChunks;
+  private long sentBytes;
+  private long requests;
+
+  /**
+   * @param folder where unsent chunks go; safe to delete while the game is closed
+   * @param notices called on the courier's thread
+   */
+  public Courier(Path folder, Path settingsFile, Consumer<Notice> notices) {
+    this(folder, settingsFile, notices, Timing.NORMAL);
+  }
+
+  Courier(Path folder, Path settingsFile, Consumer<Notice> notices, Timing timing) {
+    this.folder = folder;
+    this.settingsFile = new SettingsFile(settingsFile);
+    this.notices = notices;
+    this.timing = timing;
+    thread.setPriority(Thread.MIN_PRIORITY);
+    thread.setDaemon(true);
+  }
+
+  public void start() {
+    thread.start();
+  }
+
+  public Status status() {
+    return status;
+  }
+
+  /**
+   * Hands over a chunk. Waits while the courier is far behind, so never call it on the game thread.
+   */
+  public void take(Captured c) throws InterruptedException {
+    room.acquire();
+    inbox.add(new Message.Seen(c));
+  }
+
+  public void configure(Settings s) {
+    inbox.add(new Message.Configure(s));
+  }
+
+  public void enter(Optional<WorldCode> w) {
+    inbox.add(new Message.Enter(w));
+  }
+
+  public void askNow() {
+    inbox.add(new Message.AskNow());
+  }
+
+  public void clear() {
+    inbox.add(new Message.Clear());
+  }
+
+  /** Puts everything on disk and stops. Waits for that, so never call it on the game thread. */
+  @Override
+  public void close() {
+    inbox.add(new Message.Quit());
+    try {
+      if (!thread.join(LAST_WORDS)) {
+        LOG.warn("Unsent chunks weren't saved in time");
+      }
+    } catch (InterruptedException _) {
+      Thread.currentThread().interrupt();
+    }
+  }
+
+  private static long now() {
+    return System.nanoTime() / 1_000_000;
+  }
+
+  private void run() {
+    try (Outbox outbox = open()) {
+      long nap = 0;
+      while (true) {
+        Message m = inbox.poll(nap, TimeUnit.MILLISECONDS);
+        if (m instanceof Message.Quit) {
+          return;
+        }
+        nap = step(outbox, Optional.ofNullable(m));
+      }
+    } catch (IOException e) {
+      LOG.error("Shared Map can't use its folder, so nothing is recorded", e);
+    } catch (InterruptedException _) {
+      LOG.debug("Interrupted");
+    }
+  }
+
+  private Outbox open() throws IOException {
+    settings = settingsFile.load();
+    var outbox = new Outbox(folder);
+    outbox.limitDisk(settings.diskLimitBytes());
+    recall(outbox);
+    LOG.info("Shared Map is ready ({})", settings);
+    return outbox;
+  }
+
+  /** What was learned earlier about the server in the settings, if it is the same one. */
+  private void recall(Outbox outbox) throws IOException {
+    known = KnownMap.load(knownFile());
+    if (!known.server().equals(settings.address())) {
+      known = KnownMap.NONE;
+      outbox.forgetSent();
+    }
+  }
+
+  private Path knownFile() {
+    return folder.resolve("map.json");
+  }
+
+  /** Deals with one message and says how long to wait for the next. One mishap never stops it. */
+  private long step(Outbox outbox, Optional<Message> message) {
+    long nap;
+    try {
+      if (message.isPresent()) {
+        handle(outbox, message.get());
+      }
+      nap = act(outbox);
+    } catch (IOException | RuntimeException e) {
+      report(e);
+      nap = AFTER_A_MISHAP.toMillis();
+    }
+    publish(outbox);
+    return nap;
+  }
+
+  /** Logs a mishap, but not the same one over and over. */
+  private void report(Exception e) {
+    if (!e.toString().equals(lastMishap)) {
+      lastMishap = e.toString();
+      LOG.warn("Shared Map had a problem and carries on", e);
+    }
+  }
+
+  private void handle(Outbox outbox, Message message) throws IOException {
+    switch (message) {
+      case Message.Seen(Captured c) -> {
+        room.release();
+        if (settings.enabled() && known.worlds().containsKey(c.world())) {
+          outbox.add(c, now());
+        }
+      }
+      case Message.Configure(Settings s) -> configure(outbox, s);
+      case Message.Enter(Optional<WorldCode> w) -> {
+        world = w;
+        told.remove(Notice.WORLD_NOT_ACCEPTED);
+        if (w.isPresent()) {
+          startOver();
+        } else {
+          outbox.store();
+          outbox.saveSent();
+        }
+      }
+      case Message.AskNow() -> startOver();
+      case Message.Clear() -> outbox.clear();
+      case Message.Answered(long question, Answer a) -> answered(outbox, question, a);
+      case Message.Quit() -> throw new IllegalStateException("handled by the loop");
+    }
+  }
+
+  private void configure(Outbox outbox, Settings s) throws IOException {
+    if (s.equals(settings)) {
+      return;
+    }
+    boolean otherServer = !s.address().equals(settings.address());
+    boolean otherKey = !s.key().equals(settings.key());
+    settings = s;
+    if (otherServer) {
+      recall(outbox);
+    }
+    if (otherServer || otherKey) {
+      asked = new Asked.Nothing(); // an answer still under way isn't about these
+      outbox.forgetSent();
+    }
+    told.clear();
+    startOver();
+    outbox.limitDisk(s.diskLimitBytes());
+    settingsFile.save(s);
+  }
+
+  /** Forgets earlier failures and asks the server who and what it is. */
+  private void startOver() {
+    helloDue = true;
+    failures = 0;
+    if (!(link instanceof Link.Retrying(Link.Problem why, _) && why == Link.Problem.BUSY)) {
+      notBefore = Math.min(notBefore, now()); // but if the server asked for a pause, it gets it
+      link = new Link.Connecting();
+    }
+  }
+
+  /** Does whatever is due and says how long until something else may be. */
+  private long act(Outbox outbox) throws IOException {
+    long now = now();
+    if (now - lastSave > SAVE_EVERY.toMillis()) {
+      lastSave = now;
+      outbox.saveSent();
+    }
+    Optional<ServerAddress> address = settings.parsedAddress();
+    Optional<Key> key = settings.parsedKey();
+    if (!settings.enabled()) {
+      link = new Link.Off();
+    } else if (address.isEmpty()) {
+      link = new Link.BadAddress();
+    } else if (settings.key().isEmpty()) {
+      link = new Link.NoKey();
+    } else if (key.isEmpty()) {
+      link = new Link.Stopped(Link.Reason.BAD_KEY);
+    } else {
+      talk(outbox, address.get(), key.get(), now);
+    }
+    storeIfStuck(outbox, now);
+    return nap(now);
+  }
+
+  private void talk(Outbox outbox, ServerAddress address, Key key, long now) throws IOException {
+    if (!(asked instanceof Asked.Nothing) || link instanceof Link.Stopped || now < notBefore) {
+      return;
+    }
+    if (helloDue || (isWorldRefused() && now - lastHello > timing.askAgain().toMillis())) {
+      helloDue = false;
+      lastHello = now;
+      asked = new Asked.Hello(ask(() -> server.hello(address, key)));
+      return;
+    }
+    Optional<Batch> next =
+        outbox.next(now - timing.settle().toMillis(), mostChunks, known.worlds()::containsKey);
+    if (next.isEmpty()) {
+      return;
+    }
+    Batch batch = next.get();
+    byte[] body = batch.body().packed();
+    if (body.length > mostBytes) {
+      tooBig(outbox, batch);
+      return;
+    }
+    long question = ask(() -> server.send(address, key, batch.world(), body));
+    asked = new Asked.Upload(question, batch, body.length);
+  }
+
+  private interface Question {
+    Answer ask() throws InterruptedException;
+  }
+
+  private long ask(Question q) {
+    long question = ++questions;
+    Thread.ofVirtual()
+        .name("Shared Map request")
+        .start(() -> {
+          Answer a = new Answer.Failed(Link.Problem.NO_ANSWER);
+          try {
+            a = q.ask();
+          } catch (InterruptedException _) {
+            Thread.currentThread().interrupt();
+          } finally {
+            inbox.add(new Message.Answered(question, a));
+          }
+        });
+    return question;
+  }
+
+  private void answered(Outbox outbox, long question, Answer answer) throws IOException {
+    switch (asked) {
+      case Asked.Hello(long expected) when expected == question -> {
+        asked = new Asked.Nothing();
+        greeted(answer);
+      }
+      case Asked.Upload(long expected, Batch batch, int bytes) when expected == question -> {
+        asked = new Asked.Nothing();
+        delivered(outbox, batch, bytes, answer);
+      }
+      case Asked.Nothing(), Asked.Hello(_), Asked.Upload(_, _, _) -> {}
+    }
+  }
+
+  private void greeted(Answer answer) throws IOException {
+    switch (answer) {
+      case Answer.Welcome(var map, var friend, var worlds, int chunks, int bytes) -> {
+        var fresh = new KnownMap(settings.address(), worlds);
+        if (!fresh.equals(known)) {
+          known = fresh;
+          fresh.save(knownFile());
+        }
+        mostChunks = chunks;
+        mostBytes = bytes;
+        helloDue = false;
+        heardFromServer = true;
+        failures = 0;
+        link = new Link.Connected(map, friend);
+        if (isWorldRefused()) {
+          tell(Notice.WORLD_NOT_ACCEPTED);
+        }
+      }
+      case Answer.SlowDown(Duration wait) -> {
+        helloDue = true;
+        slowDown(wait);
+      }
+      case Answer.Stop(Link.Reason why) -> stop(why);
+      case Answer.Failed(Link.Problem why) -> {
+        helloDue = true;
+        retry(why);
+      }
+      case Answer.Accepted(), Answer.BadBody(), Answer.WrongWorld(), Answer.TooBig() -> {
+        helloDue = true;
+        retry(Link.Problem.NOT_A_MAP);
+      }
+    }
+  }
+
+  private void delivered(Outbox outbox, Batch batch, int bytes, Answer answer) throws IOException {
+    switch (answer) {
+      case Answer.Accepted() -> {
+        outbox.done(batch);
+        sentChunks += batch.chunks().size();
+        sentBytes += bytes;
+        requests++;
+        failures = 0;
+        refusals = 0;
+        notBefore = now() + pauseAfter(bytes);
+      }
+      case Answer.BadBody() -> {
+        LOG.warn("The map server couldn't read {} chunks. Dropped them.", batch.chunks().size());
+        outbox.done(batch);
+        notBefore = now() + timing.between().toMillis();
+      }
+      case Answer.TooBig() -> tooBig(outbox, batch);
+      case Answer.WrongWorld() -> {
+        // The list may have changed since the last hello. The chunks stay, in case it changes back.
+        helloDue = true;
+        notBefore = now() + backoff(refusals++);
+      }
+      case Answer.SlowDown(Duration wait) -> slowDown(wait);
+      case Answer.Stop(Link.Reason why) -> stop(why);
+      case Answer.Failed(Link.Problem why) -> retry(why);
+      case Answer.Welcome _ -> retry(Link.Problem.NOT_A_MAP);
+    }
+  }
+
+  private void tooBig(Outbox outbox, Batch batch) throws IOException {
+    if (batch.chunks().size() > 1) {
+      mostChunks = batch.chunks().size() / 2;
+    } else {
+      LOG.warn("One chunk is too big for the map server. Dropped it.");
+      outbox.done(batch);
+    }
+    notBefore = now() + timing.between().toMillis();
+  }
+
+  /** Keeps to the server's limit, and to the player's own. */
+  private long pauseAfter(int bytes) {
+    long perSecond = settings.uploadLimitKb() * 1024L;
+    long ours = perSecond == 0 ? 0 : bytes * 1000L / perSecond;
+    return Math.max(ours, timing.between().toMillis());
+  }
+
+  private void slowDown(Duration wait) {
+    waitFor(wait.toMillis(), Link.Problem.BUSY);
+  }
+
+  /**
+   * Waits twice as long each time, with some chance in it so that friends don't all come at once.
+   */
+  private void retry(Link.Problem why) {
+    waitFor(backoff(failures++), why);
+  }
+
+  private long backoff(int earlier) {
+    long doubled = timing.firstRetry().toMillis() << Math.min(earlier, 20);
+    long wait = Math.min(doubled, timing.longestRetry().toMillis());
+    return (long) (wait * ThreadLocalRandom.current().nextDouble(0.5, 1));
+  }
+
+  private void waitFor(long millis, Link.Problem why) {
+    notBefore = now() + millis;
+    link = new Link.Retrying(why, System.currentTimeMillis() + millis);
+    helloDue = true;
+  }
+
+  private void stop(Link.Reason why) {
+    link = new Link.Stopped(why);
+    switch (why) {
+      case BAD_KEY -> tell(Notice.BAD_KEY);
+      case OLD_MOD -> tell(Notice.OLD_MOD);
+      case FULL -> tell(Notice.FULL);
+      case NOT_OPEN -> {} // nothing the player can do, and it may well be on purpose
+    }
+  }
+
+  private void tell(Notice n) {
+    if (told.add(n)) {
+      notices.accept(n);
+    }
+  }
+
+  /** Chunks go to disk once they have waited a while for a server that isn't there. */
+  private void storeIfStuck(Outbox outbox, long now) throws IOException {
+    if (!(link instanceof Link.Connected)
+        && outbox.anyInMemorySince(now - timing.patience().toMillis())) {
+      outbox.store();
+    }
+  }
+
+  private long nap(long now) {
+    long tick = Math.min(timing.between().toMillis(), 1000);
+    long untilAllowed = notBefore - now;
+    return Math.clamp(Math.max(tick, untilAllowed), 1, LONGEST_NAP.toMillis());
+  }
+
+  private boolean isWorldRefused() {
+    return world.isPresent() && !known.worlds().containsKey(world.get());
+  }
+
+  private Standing standing() {
+    if (world.isEmpty()) {
+      return new Standing.Nowhere();
+    }
+    String name = known.worlds().get(world.get());
+    if (name != null) {
+      return new Standing.Accepted(name);
+    }
+    return heardFromServer ? new Standing.NotAccepted() : new Standing.Unknown();
+  }
+
+  private void publish(Outbox outbox) {
+    Standing standing = standing();
+    boolean collecting =
+        settings.enabled()
+            && settings.parsedKey().isPresent()
+            && settings.parsedAddress().isPresent()
+            && standing instanceof Standing.Accepted;
+    status =
+        new Status(
+            settings,
+            link,
+            standing,
+            collecting ? world : Optional.empty(),
+            outbox.chunks(),
+            outbox.diskBytes(),
+            sentChunks,
+            sentBytes,
+            requests);
+  }
+}
