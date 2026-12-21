@@ -1,0 +1,81 @@
+//! An answer to a request: its status, its header fields and its body. This is the only place that
+//! writes a status line or a header, so that one answer can go out over HTTP/1.1 or HTTP/2 alike.
+
+use crate::json;
+
+#[derive(Drop)]
+pub struct Answer {
+    /// Such as "200 OK".
+    pub status: &'static str,
+    /// The header fields, in order. Content-Length is one of them when the answer has it; Connection
+    /// isn't, as it belongs to HTTP/1.1 alone.
+    pub fields: Vec<(&'static str, Vec<u8>)>,
+    pub body: Vec<u8>,
+}
+
+impl Answer {
+    pub fn new(status: &'static str) -> Answer {
+        Answer { status, fields: Vec::new(), body: Vec::new() }
+    }
+
+    /// Adds a header field.
+    pub fn field(mut self, name: &'static str, value: &[u8]) -> Answer {
+        self.fields.push((name, value.to_vec()));
+        self
+    }
+
+    pub fn text(self, name: &'static str, value: &str) -> Answer {
+        self.field(name, value.as_bytes())
+    }
+
+    /// Adds a header field that is a number, such as Retry-After.
+    pub fn number(self, name: &'static str, value: i64) -> Answer {
+        let mut out = Vec::new();
+        json::int(&mut out, value);
+        self.field(name, &out)
+    }
+
+    /// Adds Content-Length, for a body of this many bytes.
+    pub fn length(self, length: usize) -> Answer {
+        self.number("Content-Length", i64::try_from(length).unwrap_or(0))
+    }
+
+    pub fn body(mut self, body: Vec<u8>) -> Answer {
+        self.body = body;
+        self
+    }
+
+    /// The three digits of the status.
+    pub fn code(&self) -> &[u8] {
+        self.status.as_bytes().get(..3).unwrap_or(b"500")
+    }
+}
+
+/// The answer as HTTP/1.1 bytes. `close` says that the connection ends after it.
+pub fn http1(answer: &Answer, close: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    json::raw(&mut out, "HTTP/1.1 ");
+    json::raw(&mut out, answer.status);
+    for (name, value) in answer.fields.iter() {
+        json::raw(&mut out, "\r\n");
+        json::raw(&mut out, name);
+        json::raw(&mut out, ": ");
+        out.extend_from_slice(value);
+    }
+    if close {
+        json::raw(&mut out, "\r\nConnection: close");
+    }
+    json::raw(&mut out, "\r\n\r\n");
+    out.extend_from_slice(&answer.body);
+    out
+}
+
+/// Too many at once. The client may try again soon.
+pub fn busy() -> Answer {
+    Answer::new("503 Service Unavailable")
+        .text("Content-Type", "text/plain; charset=utf-8")
+        .length(5)
+        .text("Retry-After", "2")
+        .text("Cache-Control", "no-store")
+        .body(b"busy\n".to_vec())
+}

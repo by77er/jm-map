@@ -52,6 +52,7 @@
 /// Generated at build time by tools/embed.sh: the page and the viewer, as byte arrays.
 mod account;
 mod agenda;
+mod answer;
 mod assets;
 mod batch;
 mod biomes;
@@ -92,6 +93,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::Builder;
 
 use agenda::Agenda;
+use answer::Answer;
 use draw::{Outcome, Painter};
 use map::Map;
 use net::{Job, Net, Order, Then};
@@ -455,8 +457,7 @@ fn handle(config: &Config, stream: TcpStream, head: Vec<u8>, rest: Vec<u8>) -> O
             Vec::new()
         };
         let status = if body.is_empty() { "403 Forbidden" } else { "200 OK" };
-        let mut out = format!("HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n", status, body.len()).into_bytes();
-        out.extend_from_slice(&body);
+        let out = Answer::new(status).text("Content-Type", "application/json").length(body.len()).text("Cache-Control", "no-store").body(body);
         log::note(format!("{} /api/local/players", status).as_str());
         return Order::Send(stream, out, Then::Close);
     }
@@ -466,10 +467,15 @@ fn handle(config: &Config, stream: TcpStream, head: Vec<u8>, rest: Vec<u8>) -> O
         None => target,
     };
     if words.len() == 3 && method == b"GET" && bare == b"/api/events" {
-        let start = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store, no-transform\r\nX-Accel-Buffering: no\r\nX-Content-Type-Options: nosniff\r\n\r\nretry: 5000\n\n";
         log::note("200 /api/events (open)");
-        let mut out = start.as_bytes().to_vec();
-        out.extend_from_slice(&watch::players_now(&config.players, &config.store));
+        let mut body = b"retry: 5000\n\n".to_vec();
+        body.extend_from_slice(&watch::players_now(&config.players, &config.store));
+        let out = Answer::new("200 OK")
+            .text("Content-Type", "text/event-stream")
+            .text("Cache-Control", "no-store, no-transform")
+            .text("X-Accel-Buffering", "no")
+            .text("X-Content-Type-Options", "nosniff")
+            .body(body);
         return Order::Send(stream, out, Then::Follow);
     }
     let (response, is_head) = if words.len() != 3 {
@@ -490,27 +496,19 @@ fn handle(config: &Config, stream: TcpStream, head: Vec<u8>, rest: Vec<u8>) -> O
             None => false,
         };
     let status = if not_modified { "304 Not Modified" } else { response.status };
-    let mut out: Vec<u8> = Vec::new();
-    json::raw(&mut out, "HTTP/1.1 ");
-    json::raw(&mut out, status);
-    json::raw(&mut out, "\r\nContent-Type: ");
-    json::raw(&mut out, response.content_type);
+    let mut out = Answer::new(status).text("Content-Type", response.content_type);
     if !not_modified {
-        json::raw(&mut out, "\r\nContent-Length: ");
-        json::int(&mut out, i64::try_from(response.body.len()).unwrap_or(0));
+        out = out.length(response.body.len());
     }
     if ok {
-        json::raw(&mut out, "\r\nETag: ");
-        out.extend_from_slice(&tag);
+        out = out.field("ETag", &tag);
     }
-    json::raw(&mut out, "\r\nCache-Control: ");
-    json::raw(&mut out, response.cache);
-    json::raw(&mut out, "\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n");
-    if !is_head && !not_modified {
-        out.extend_from_slice(&response.body);
-    }
+    out = out.text("Cache-Control", response.cache).text("X-Content-Type-Options", "nosniff").text("Referrer-Policy", "no-referrer");
     if let Ok(p) = String::from_utf8(target.to_vec()) {
         log::note(format!("{} {} {}", status, p, if not_modified { 0 } else { response.body.len() }).as_str());
+    }
+    if !is_head && !not_modified {
+        out = out.body(response.body);
     }
     Order::Send(stream, out, Then::Close)
 }

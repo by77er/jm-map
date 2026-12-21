@@ -8,6 +8,7 @@ use std::net::TcpStream;
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::AtomicUsize;
 
+use crate::answer;
 use crate::batch;
 use crate::batch::Refusal;
 use crate::clock;
@@ -130,21 +131,15 @@ fn refuse(status: &'static str, code: &str, message: &str, wait: i64) -> Answer 
     Answer { status, wait, body }
 }
 
-fn written(answer: &Answer) -> Vec<u8> {
-    let mut out = Vec::new();
-    json::raw(&mut out, "HTTP/1.1 ");
-    json::raw(&mut out, answer.status);
+fn written(answer: &Answer) -> answer::Answer {
+    let mut out = answer::Answer::new(answer.status);
     if answer.status != "204 No Content" {
-        json::raw(&mut out, "\r\nContent-Type: application/json\r\nContent-Length: ");
-        json::int(&mut out, i64::try_from(answer.body.len()).unwrap_or(0));
+        out = out.text("Content-Type", "application/json").length(answer.body.len());
     }
     if answer.wait > 0 {
-        json::raw(&mut out, "\r\nRetry-After: ");
-        json::int(&mut out, answer.wait);
+        out = out.number("Retry-After", answer.wait);
     }
-    json::raw(&mut out, "\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n");
-    out.extend_from_slice(&answer.body);
-    out
+    out.text("Cache-Control", "no-store").text("X-Content-Type-Options", "nosniff").body(answer.body.clone())
 }
 
 #[unconfined]

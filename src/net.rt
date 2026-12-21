@@ -17,8 +17,8 @@ use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use crate::answer::{self, Answer};
 use crate::clock;
-use crate::json;
 use crate::log;
 use crate::queue::Queue;
 
@@ -113,7 +113,7 @@ pub enum Then {
 /// What a worker answers.
 #[derive(Drop)]
 pub enum Order {
-    Send(TcpStream, Vec<u8>, Then),
+    Send(TcpStream, Answer, Then),
     /// Read a body of this many bytes. Some of it may have come already.
     Read(TcpStream, Upload, Vec<u8>, usize),
     /// Send the first to every live stream, but the second instead to those of signed-in people.
@@ -181,10 +181,7 @@ impl Net {
 }
 
 pub fn busy_answer() -> Vec<u8> {
-    let mut out = Vec::new();
-    json::raw(&mut out, "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 5\r\n");
-    json::raw(&mut out, "Retry-After: 2\r\nCache-Control: no-store\r\nConnection: close\r\n\r\nbusy\n");
-    out
+    answer::http1(&answer::busy(), true)
 }
 
 #[derive(Drop)]
@@ -517,9 +514,10 @@ impl Loop {
     #[unconfined]
     fn follow(&mut self, order: Order, now: i64) {
         match order {
-            Order::Send(stream, bytes, then) => {
-                let full = (then == Then::Follow || then == Then::FollowFriend) && self.streams().len() >= MAX_STREAMS;
-                let (bytes, then) = if full { (busy_answer(), Then::Close) } else { (bytes, then) };
+            Order::Send(stream, answer, then) => {
+                let follows = then == Then::Follow || then == Then::FollowFriend;
+                let full = follows && self.streams().len() >= MAX_STREAMS;
+                let (bytes, then) = if full { (busy_answer(), Then::Close) } else { (answer::http1(&answer, !follows), then) };
                 self.start(stream, Phase::Answer(bytes, 0, then), ANSWER_TIME, now);
             }
             Order::Read(stream, upload, start, length) => {
