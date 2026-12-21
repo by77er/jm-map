@@ -311,6 +311,9 @@ struct App {
     spots: Vec<Spot>,
     current: usize,
     fading_from: Option<(usize, f64)>,
+    // How many of the fading layer's blocks one block of the current layer stands for: 8 when
+    // crossing into the Nether, 1/8 when crossing out, otherwise 1.
+    fading_ratio: f64,
     cx: f64,
     cz: f64,
     scale: f64,
@@ -1130,15 +1133,25 @@ impl App {
         if !p.sub.is_empty() {
             let _ = info.append_child(&el("div", "pop-sub", &p.sub));
         }
-        if self.layers.get(self.current).map(|l| l.dim) == Some(Dim::Nether) {
-            let text = format!("Overworld ≈ {}, {}", p.x * 8, p.z * 8);
-            let _ = info.append_child(&el("div", "pop-sub", &text));
+        let there = match self.layers.get(self.current).map(|l| l.dim) {
+            Some(Dim::Nether) => format!("Overworld ≈ {}, {}", p.x * 8, p.z * 8),
+            Some(Dim::Overworld) => format!("Nether ≈ {}, {}", p.x.div_euclid(8), p.z.div_euclid(8)),
+            _ => String::new(),
+        };
+        if !there.is_empty() {
+            let _ = info.append_child(&el("div", "pop-sub", &there));
         }
         let actions = el("div", "pop-actions", "");
         for (label, text) in [("Copy coordinates", format!("{} {} {}", p.x, p.y, p.z))] {
             let b = el("button", "", label);
             let _ = b.set_attribute("type", "button");
             let _ = b.set_attribute("data-copy", &text);
+            let _ = actions.append_child(&b);
+        }
+        if let Some((dim, _)) = self.other_side() {
+            let b = el("button", "", &format!("See in {}", dim.name()));
+            let _ = b.set_attribute("type", "button");
+            let _ = b.set_attribute("data-cross", "");
             let _ = actions.append_child(&b);
         }
         let _ = info.append_child(&actions);
@@ -1250,6 +1263,40 @@ impl App {
         }
     }
 
+    // The dimension that portals lead to from this one, if the map has it, and how many of its
+    // blocks one block here is worth.
+    fn other_side(&self) -> Option<(Dim, f64)> {
+        let here = self.layers.get(self.current)?;
+        let (dim, factor) = match here.dim {
+            Dim::Overworld => (Dim::Nether, 1.0 / 8.0),
+            Dim::Nether => (Dim::Overworld, 8.0),
+            Dim::End => return None,
+        };
+        self.layers.iter().any(|l| l.world == here.world && l.dim == dim).then_some((dim, factor))
+    }
+
+    // Shows the same stretch of land in the dimension portals lead to. A Nether block is drawn 8
+    // times the size of an Overworld one, so each covers what it stands for; coordinates stay
+    // the game's own. With a place, the view then moves to its matching spot.
+    fn cross(&mut self, place: Option<(i64, i64)>) {
+        let Some((dim, factor)) = self.other_side() else { return };
+        self.fly = None;
+        self.zoom_goal = None;
+        // The middle of the uncovered part is what has to stay put, should the zoom hit its limit.
+        let middle = self.cx + self.left_inset() / 2.0 / self.scale;
+        let style = if dim == Dim::Overworld { Some("Surface") } else { None };
+        self.choose(None, Some(dim), style, None, None);
+        self.scale = (self.scale / factor).clamp(MIN_SCALE, MAX_SCALE);
+        let log_scale = self.scale.log2();
+        (self.cx, self.cz) = self.centre_for(middle * factor, self.cz * factor, log_scale);
+        self.fading_ratio = 1.0 / factor;
+        self.dirty = true;
+        if let Some((x, z)) = place {
+            let (x, z) = self.centre_for((x as f64 + 0.5) * factor, (z as f64 + 0.5) * factor, log_scale);
+            self.fly_to(x, z, log_scale);
+        }
+    }
+
     // Shows the controls for what the current world and dimension have: dimension buttons, map
     // type buttons, a night switch for the surface and a depth slider for the caves.
     fn update_controls(&self) {
@@ -1265,6 +1312,15 @@ impl App {
         }
         dims.sort_by_key(|d| *d as u8);
         segmented("dims", dims.iter().map(|d| (d.name().to_string(), *d == here.dim)).collect());
+
+        let see_in: HtmlElement = element("see-in");
+        match self.other_side() {
+            Some((dim, _)) => {
+                see_in.set_inner_text(&format!("See in {}", dim.name()));
+                see_in.set_hidden(false);
+            }
+            None => see_in.set_hidden(true),
+        }
 
         let mut styles: Vec<&str> = Vec::new();
         for l in &here_too {
@@ -1336,6 +1392,7 @@ impl App {
             return;
         }
         self.fading_from = Some((self.current, now()));
+        self.fading_ratio = 1.0;
         self.current = i;
         if let View::Slice(n) = self.layers[i].view {
             self.last_slice = Some(n);
@@ -1407,7 +1464,11 @@ impl App {
             match self.fading_from {
                 Some((from, start)) if fading => {
                     let t = ((now() - start) / FADE_MS).clamp(0.0, 1.0);
+                    // The old layer keeps its place on screen, whatever its blocks are worth.
+                    let (view, ratio) = ((self.cx, self.cz, self.scale), self.fading_ratio);
+                    (self.cx, self.cz, self.scale) = (view.0 * ratio, view.1 * ratio, view.2 / ratio);
                     self.draw_layer(me, from, 1.0);
+                    (self.cx, self.cz, self.scale) = view;
                     self.draw_layer(me, self.current, ease(t));
                 }
                 _ => {
@@ -1546,6 +1607,7 @@ pub async fn start() -> Result<(), JsValue> {
         spots,
         current,
         fading_from: None,
+        fading_ratio: 1.0,
         cx: hash.map(|h| h.0).unwrap_or(0.0),
         cz: hash.map(|h| h.1).unwrap_or(0.0),
         scale: hash.map(|h| 2f64.powf(h.2)).unwrap_or(0.25),
@@ -1778,6 +1840,12 @@ pub async fn start() -> Result<(), JsValue> {
                 app.borrow_mut().select(None);
                 return;
             }
+            if target_with(&e, "data-cross").is_some() {
+                let mut a = app.borrow_mut();
+                let place = a.selected.and_then(|i| a.places.get(i)).map(|p| (p.x as i64, p.z as i64));
+                a.cross(place);
+                return;
+            }
             let Some(button) = target_with(&e, "data-copy") else { return };
             copy_to_clipboard(&button.get_attribute("data-copy").unwrap_or_default());
             let label = button.text_content().unwrap_or_default();
@@ -1809,6 +1877,10 @@ pub async fn start() -> Result<(), JsValue> {
             app.borrow_mut().choose(Some(s.value()), None, None, None, None);
             let _ = s.blur();
         });
+    }
+    {
+        let app = app.clone();
+        on_click("see-in", move |_| app.borrow_mut().cross(None));
     }
     for id in ["dims", "styles"] {
         let app = app.clone();
