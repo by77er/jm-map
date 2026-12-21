@@ -67,6 +67,7 @@ mod queue;
 mod receive;
 mod sha256;
 mod store;
+mod swamp;
 mod thumbs;
 mod uploads;
 mod watch;

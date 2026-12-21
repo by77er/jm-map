@@ -83,4 +83,4 @@ keeps coming (`DRAW_QUIET` and `DRAW_LONGEST`, in milliseconds). An upload that 
 the server stopped is tried again by itself; if the server crashes at that too, it is moved to
 `land/CODE/aside` and left alone.
 
-`tools/colors.py` makes the blocks' colours from the mod's export of the game's textures.
+`tools/colors.py` makes the blocks' colours from the mod's export of the game's textures. `tools/measured.txt` has the ones that JourneyMap shows differently, measured on a test world.

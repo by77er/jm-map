@@ -1,0 +1,74 @@
+//! The two greens of a swamp's grass. The game picks one for each block by a noise that is the same in
+//! every world. In whole numbers: ONE stands for 1.
+
+const ONE: i64 = 1_000_000;
+
+/// The order that the game's random numbers for this noise put 0 to 255 in.
+const ORDER: [u8; 256] = [
+    64, 175, 124, 148, 10, 239, 244, 91, 138, 73, 228, 171, 27, 134, 77, 122,
+    238, 196, 202, 181, 211, 7, 49, 173, 48, 165, 120, 217, 129, 56, 153, 8,
+    140, 141, 21, 130, 71, 100, 132, 23, 176, 250, 29, 104, 149, 159, 180, 237,
+    247, 11, 252, 241, 14, 2, 219, 75, 178, 151, 233, 251, 103, 45, 52, 201,
+    222, 18, 223, 88, 136, 34, 227, 235, 35, 160, 0, 131, 51, 214, 39, 216,
+    207, 26, 137, 185, 41, 13, 249, 54, 112, 5, 66, 242, 157, 158, 28, 89,
+    86, 192, 172, 17, 69, 204, 38, 221, 65, 166, 9, 226, 33, 30, 84, 240,
+    59, 224, 127, 108, 92, 146, 99, 195, 255, 98, 126, 4, 133, 236, 189, 121,
+    144, 183, 80, 109, 191, 218, 161, 53, 25, 93, 72, 150, 163, 234, 205, 152,
+    61, 37, 197, 78, 81, 32, 85, 70, 187, 63, 96, 115, 117, 184, 139, 79,
+    74, 46, 188, 182, 76, 31, 174, 57, 68, 198, 90, 245, 230, 106, 94, 212,
+    190, 16, 200, 213, 206, 44, 43, 215, 231, 12, 177, 203, 220, 24, 170, 19,
+    209, 82, 95, 125, 194, 248, 208, 55, 67, 1, 87, 110, 135, 162, 128, 3,
+    60, 225, 15, 186, 232, 145, 119, 142, 113, 154, 102, 164, 42, 156, 210, 22,
+    253, 147, 169, 193, 83, 143, 118, 123, 254, 167, 111, 114, 6, 50, 40, 199,
+    179, 246, 20, 107, 168, 97, 229, 101, 155, 62, 47, 58, 116, 243, 105, 36,
+];
+
+fn order(n: i64) -> i64 {
+    i64::from(ORDER.get(usize::try_from(n & 255).unwrap_or(0)).copied().unwrap_or(0))
+}
+
+/// What one corner of the triangle around a point adds, from its direction and how far off it is.
+fn corner(direction: i64, x: i64, z: i64) -> i64 {
+    let near = (ONE / 2).wrapping_sub(x.wrapping_mul(x).wrapping_add(z.wrapping_mul(z)) / ONE);
+    if near <= 0 {
+        return 0;
+    }
+    let near = near.wrapping_mul(near) / ONE;
+    let near = near.wrapping_mul(near) / ONE;
+    let along = match direction.checked_rem(12).unwrap_or(0) {
+        0 => x.wrapping_add(z),
+        1 => z.wrapping_sub(x),
+        2 => x.wrapping_sub(z),
+        3 => 0i64.wrapping_sub(x).wrapping_sub(z),
+        4 | 6 => x,
+        5 | 7 => 0i64.wrapping_sub(x),
+        8 | 10 => z,
+        _ => 0i64.wrapping_sub(z),
+    };
+    near.wrapping_mul(along) / ONE
+}
+
+/// Whether swamp grass at a block has the second, darker green.
+pub fn is_dark(x: i64, z: i64) -> bool {
+    // Simplex noise in two dimensions, at 0.0225 a block.
+    let x = x.wrapping_mul(22_500);
+    let z = z.wrapping_mul(22_500);
+    let sum = x.wrapping_add(z);
+    // In two parts, so that it fits at the edge of the world too.
+    let whole = sum.div_euclid(ONE).wrapping_mul(366_025_404).div_euclid(1000);
+    let skew = whole.wrapping_add(sum.rem_euclid(ONE).wrapping_mul(366_025_404).div_euclid(1_000_000_000));
+    let i = x.wrapping_add(skew).div_euclid(ONE);
+    let j = z.wrapping_add(skew).div_euclid(ONE);
+    let back = i.wrapping_add(j).wrapping_mul(211_324_865).div_euclid(1000);
+    let x = x.wrapping_add(back).wrapping_sub(i.wrapping_mul(ONE));
+    let z = z.wrapping_add(back).wrapping_sub(j.wrapping_mul(ONE));
+    let (right, down): (i64, i64) = if x > z { (1, 0) } else { (0, 1) };
+    let mut sum: i64 = 0;
+    for (k, l, shift) in [(0i64, 0i64, 0i64), (right, down, 211_325), (1, 1, 422_650)] {
+        let direction = order(i.wrapping_add(k).wrapping_add(order(j.wrapping_add(l))));
+        let x = x.wrapping_sub(k.wrapping_mul(ONE)).wrapping_add(shift);
+        let z = z.wrapping_sub(l.wrapping_mul(ONE)).wrapping_add(shift);
+        sum = sum.wrapping_add(corner(direction, x, z));
+    }
+    sum.wrapping_mul(70) < -ONE / 10
+}

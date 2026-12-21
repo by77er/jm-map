@@ -26,11 +26,12 @@ use crate::model;
 use crate::model::{CELLS, CELL_SIDE};
 use crate::png;
 use crate::store::{shown, Store};
+use crate::swamp;
 use crate::uploads;
 use crate::uploads::{Column, Sheet};
 
 /// Raise this to have every tile drawn again.
-const VERSION: &str = "4";
+const VERSION: &str = "5";
 const SIDE: usize = 512;
 /// The grids of heights and biomes have two more columns to the west and rows to the north, and one
 /// more on the other sides, from the regions there: a block's look depends on what is beside it.
@@ -38,8 +39,8 @@ const GRID: usize = 515;
 const NOWHERE: i64 = i64::MIN;
 const NO_TINT: u16 = u16::MAX;
 
-/// JourneyMap's colours for the height map, for every 5 blocks up from 0, for every 4 down from
-/// it, and for water every 10 up and every 4 down.
+/// JourneyMap's colours for the height map: for every 5 blocks up from 0, for every 4 up from -64,
+/// and for water every 10 up from 0 and every 4 up from -64.
 const LAND: [u32; 64] = [
     0x010c02, 0x041105, 0x071609, 0x0a1b0c, 0x0d200f, 0x102513, 0x132a16, 0x162f19, 0x19341c, 0x1b3a20, 0x1e3f23,
     0x214426, 0x24492a, 0x274e2d, 0x2a5330, 0x2d5834, 0x375f41, 0x41674d, 0x4b6e5a, 0x557567, 0x5f7c73, 0x698480,
@@ -62,7 +63,7 @@ const WATER_BELOW: [u32; 16] = [
     0x2e787f, 0x3b8389, 0x498e94, 0x57999e, 0x66a4a9,
 ];
 
-/// Lava on the height and biome maps.
+/// Lava, before any light.
 const LAVA: Color = [212, 90, 18];
 
 fn unpack(c: u32) -> Color {
@@ -84,6 +85,8 @@ enum Look {
 /// beside it.
 #[derive(Drop)]
 struct Land {
+    /// Which region it is, x and z.
+    region: (i64, i64),
     sheet: Sheet,
     /// The top of each column, with any fluid; GRID × GRID.
     top: Vec<i64>,
@@ -101,6 +104,15 @@ fn top(c: &Column) -> i64 {
     i64::from(c.height).wrapping_add(i64::from(c.depth))
 }
 
+/// Whether JourneyMap counts a block as no higher than the one below it.
+fn is_thin(state: &str) -> bool {
+    let name = state.strip_prefix("minecraft:").unwrap_or(state);
+    match name.split('[').next().unwrap_or(name) {
+        "snow" | "wheat" | "carrots" | "potatoes" | "beetroots" | "torchflower_crop" => true,
+        _ => false,
+    }
+}
+
 /// Where a region's column x, z is: which chunk, and which column of it.
 fn place(x: usize, z: usize) -> (usize, usize) {
     ((z / 16).wrapping_mul(32).wrapping_add(x / 16), (z % 16).wrapping_mul(16).wrapping_add(x % 16))
@@ -114,33 +126,74 @@ fn column(sheet: &Sheet, x: usize, z: usize) -> Option<&Column> {
     }
 }
 
+/// Where a region's column is in the world, along one axis.
+fn in_world(region: i64, column: usize) -> i64 {
+    region.wrapping_mul(512).wrapping_add(i64::try_from(column).unwrap_or(0))
+}
+
 fn cell(x: usize, z: usize) -> usize {
     z.wrapping_mul(GRID).wrapping_add(x)
 }
 
-/// Copies `count` columns and rows of a sheet, from `from`, into the grids at `to`.
-fn copy_beside(sheet: &Sheet, from: (usize, usize), to: (usize, usize), count: (usize, usize), colors: &Colors, land: &mut Land) {
+/// The greens of swamp grass (swamp.rt).
+const SWAMP: Color = [106, 112, 57];
+const DARK_SWAMP: Color = [76, 118, 60];
+
+fn is_swamp(biome: &str) -> bool {
+    match biome.strip_prefix("minecraft:").unwrap_or(biome) {
+        "swamp" | "mangrove_swamp" => true,
+        _ => false,
+    }
+}
+
+/// Copies `count` columns and rows of the sheet of a region, from `from`, into the grids at `to`.
+fn copy_beside(sheet: &Sheet, region: (i64, i64), from: (usize, usize), to: (usize, usize), count: (usize, usize), colors: &Colors, land: &mut Land) {
     let first = land.tints.len();
     for b in sheet.biomes.iter() {
         land.tints.push(colors.biome(b.as_str()));
     }
+    // Swamps have a second line, with the other green.
+    let mut dark: Vec<Option<usize>> = Vec::new();
+    for b in sheet.biomes.iter() {
+        dark.push(if is_swamp(b.as_str()) {
+            let mut tints = colors.biome(b.as_str());
+            tints.grass = DARK_SWAMP;
+            land.tints.push(tints);
+            land.tints.len().checked_sub(1)
+        } else {
+            None
+        });
+    }
+    let thin: Vec<bool> = sheet.blocks.iter().map(|b| is_thin(b.as_str())).collect();
     for z in 0..count.1 {
         for x in 0..count.0 {
             let Some(c) = column(sheet, from.0.wrapping_add(x), from.1.wrapping_add(z)) else {
                 continue;
             };
             let at = cell(to.0.wrapping_add(x), to.1.wrapping_add(z));
+            let sunk = c.fluid == 0 && thin.get(usize::from(c.block)).copied().unwrap_or(false);
             if let Some(slot) = land.top.get_mut(at) {
-                *slot = top(c);
+                *slot = if sunk { top(c).wrapping_sub(1) } else { top(c) };
             }
             if let Some(slot) = land.ground.get_mut(at) {
-                *slot = if c.fluid == 0 { i64::from(c.ground) } else { top(c) };
+                *slot = if c.fluid != 0 {
+                    top(c)
+                } else if sunk && c.ground == c.height {
+                    top(c).wrapping_sub(1)
+                } else {
+                    i64::from(c.ground)
+                };
             }
             if let Some(slot) = land.dry.get_mut(at) {
                 *slot = c.fluid != 1;
             }
             if let Some(slot) = land.biomes.get_mut(at) {
-                *slot = u16::try_from(first.saturating_add(usize::from(c.biome))).unwrap_or(NO_TINT);
+                let plain = first.saturating_add(usize::from(c.biome));
+                let tints = match dark.get(usize::from(c.biome)).copied().flatten() {
+                    Some(other) if swamp::is_dark(in_world(region.0, from.0.wrapping_add(x)), in_world(region.1, from.1.wrapping_add(z))) => other,
+                    _ => plain,
+                };
+                *slot = u16::try_from(tints).unwrap_or(NO_TINT);
             }
         }
     }
@@ -194,21 +247,20 @@ fn high(grid: &[i64], at: usize, own: i64) -> i64 {
 }
 
 const ONE: i64 = 1_000_000_000;
-/// JourneyMap compares heights by dividing them, counted from this far below 0.
-const DEEP: i64 = 130;
 
-/// How much higher a column is than others near it, on average: over ONE if it is higher.
+/// How much higher a column is than others near it, on average: over 0 if it is higher. The same
+/// step counts for less the higher up it is, as JourneyMap has it.
 fn slope(grid: &[i64], at: usize, back: &[usize]) -> i64 {
     let own = high(grid, at, 0);
-    let from_deep = std::cmp::max(own.wrapping_add(DEEP), 1);
     let mut sum: i64 = 0;
     let mut count: i64 = 0;
     for &b in back {
-        let other = std::cmp::max(high(grid, at.wrapping_sub(b), own).wrapping_add(DEEP), 1);
-        sum = sum.wrapping_add(from_deep.wrapping_mul(ONE).checked_div(other).unwrap_or(ONE));
+        let other = high(grid, at.wrapping_sub(b), own);
+        let whole = std::cmp::max(own.wrapping_add(other), 0).wrapping_add(64);
+        sum = sum.wrapping_add(own.wrapping_sub(other).wrapping_mul(ONE).checked_div(whole).unwrap_or(0));
         count = count.wrapping_add(1);
     }
-    sum.checked_div(count).unwrap_or(ONE)
+    sum.checked_div(count).unwrap_or(0)
 }
 
 /// North, west and north-west.
@@ -216,19 +268,26 @@ const NEAR: [usize; 3] = [GRID, 1, GRID + 1];
 /// The five two steps off in that direction.
 const FAR: [usize; 5] = [GRID * 2 + 2, GRID * 2, 2, GRID * 2 + 1, GRID + 2];
 
+/// What a slope does to the light, in hundredths: one that faces it, one that doesn't, and how much
+/// a slope two steps off changes.
+type Slopes = (i64, i64, i64);
+const OUTDOORS: Slopes = (120, 65, 5);
+const UNDERGROUND: Slopes = (105, 70, 1);
+
 /// How bright the slope of the land makes a column, of ONE.
-fn shade(grid: &[i64], at: usize) -> i64 {
+fn shade(grid: &[i64], at: usize, slopes: Slopes) -> i64 {
+    let (up, down, little) = slopes;
     let near = slope(grid, at, &NEAR);
-    let f = if near < ONE {
-        near.wrapping_mul(65) / 100
-    } else if near > ONE {
-        near.wrapping_mul(12) / 10
+    let f = if near < 0 {
+        ONE.wrapping_add(near).wrapping_mul(down) / 100
+    } else if near > 0 {
+        ONE.wrapping_add(near).wrapping_mul(up) / 100
     } else {
         let far = slope(grid, at, &FAR);
-        if far > ONE {
-            1_050_000_000
-        } else if far < ONE {
-            950_000_000
+        if far > 0 {
+            ONE.wrapping_add(little.wrapping_mul(ONE / 100))
+        } else if far < 0 {
+            ONE.wrapping_sub(little.wrapping_mul(ONE / 100))
         } else {
             ONE
         }
@@ -258,38 +317,75 @@ fn by_day(c: Color) -> Color {
 /// Lit by `light` of 150, and with the night sky's blue unless `dark`.
 fn lit(c: Color, light: i64, dark: bool) -> Color {
     let [r, g, b] = c;
-    // The sky adds 26 of 255 to the light. Over both, light is in 7650ths.
-    let sky = if dark { 0 } else { 780 };
-    let light = light.wrapping_mul(51);
-    [part(r, light, 7650), part(g, light, 7650), part(b, light.wrapping_add(sky), 7650)]
+    // The sky adds a tenth to the light.
+    let sky = if dark { 0 } else { 15 };
+    [part(r, light, 150), part(g, light, 150), part(b, light.wrapping_add(sky), 150)]
 }
 
-/// Water of a tint, before any light, or by day.
-fn water_color(tint: Color, day: bool) -> Color {
-    let [r, g, b] = tint;
+/// The colour of water of a tint, or of lava, before any light.
+fn fluid_color(c: &Column, tint: Color) -> Color {
+    if c.fluid == 2 {
+        return LAVA;
+    }
     // 177 is what the water's texture is on average.
-    let water = [part(r, 177, 255), part(g, 177, 255), part(b, 177, 255)];
-    if day { by_day(water) } else { water }
+    let [r, g, b] = tint;
+    [part(r, 177, 255), part(g, 177, 255), part(b, 177, 255)]
 }
 
-/// The colour of a column from above, by day or before any light. The second answer says it is
-/// shallow water.
-fn surface_color(c: &Column, block: Color, biome: &Tints, day: bool) -> (Color, bool) {
-    let block = if day { by_day(block) } else { block };
+/// What is seen of the ground through a fluid. Water makes it darker the deeper it is.
+fn bed_color(c: &Column, block: Color) -> Color {
+    if c.fluid == 2 {
+        return block;
+    }
+    let clear = 16i64.wrapping_sub(i64::from(c.depth));
+    let [r, g, b] = block;
+    [part(r, clear, 16), part(g, clear, 16), part(b, clear, 16)]
+}
+
+/// The deepest that a fluid can be seen through.
+const CLEAR: u8 = 7;
+
+/// The colour of a column from above by day.
+fn day_color(c: &Column, block: Color, biome: &Tints) -> Color {
     if c.fluid == 0 {
-        return (block, false);
+        return by_day(block);
     }
-    let water = water_color(biome.water, day);
-    if c.depth >= 8 {
-        return (water, false);
+    let fluid = by_day(fluid_color(c, biome.water));
+    if c.depth > CLEAR {
+        return fluid;
     }
-    // The bed shows through, darker the deeper it is.
-    let bed = 31i64.wrapping_sub(i64::from(c.depth).wrapping_mul(2));
+    // Of the bed only the day's colour is rounded, and down.
+    let clear = if c.fluid == 2 { 16 } else { 16i64.wrapping_sub(i64::from(c.depth)) };
     let mut out = [0i64; 3];
-    for ((slot, w), b) in out.iter_mut().zip(water).zip(block) {
-        *slot = w.wrapping_mul(845).wrapping_add(part(b, bed, 31).wrapping_mul(150)).wrapping_add(500) / 1000;
+    for ((slot, f), b) in out.iter_mut().zip(fluid).zip(block) {
+        let bed = std::cmp::min(b.wrapping_mul(clear).wrapping_mul(106) / 1600, 255);
+        *slot = part(f.wrapping_mul(84_275).wrapping_add(bed.wrapping_mul(15_050)), 1, 100_000);
     }
-    (out, true)
+    out
+}
+
+/// The colour of a column from above, lit as `lit` does. Fluids in caves can't be seen through.
+fn dark_color(c: &Column, block: Color, biome: &Tints, light: i64, look: Look) -> Color {
+    let dark = look == Look::NetherCaves;
+    if c.fluid == 0 {
+        return lit(block, light, dark);
+    }
+    let fluid = fluid_color(c, biome.water);
+    if c.depth > CLEAR || look != Look::Night {
+        return lit(fluid, light, dark);
+    }
+    // The fluid's colour in 255ths, for it isn't rounded before it is mixed.
+    let fine = |tint: i64, lava: i64| if c.fluid == 2 { lava.wrapping_mul(255) } else { tint.wrapping_mul(177) };
+    let [r, g, b] = biome.water;
+    let [lava_r, lava_g, lava_b] = LAVA;
+    let mixed = [fine(r, lava_r), fine(g, lava_g), fine(b, lava_b)];
+    let mut out = [0i64; 3];
+    for (i, ((slot, f), b)) in out.iter_mut().zip(mixed).zip(bed_color(c, block)).enumerate() {
+        let sky = if i == 2 { f.wrapping_mul(72 * 150) } else { 0 };
+        let both = f.wrapping_mul(861).wrapping_add(b.wrapping_mul(255 * 172));
+        *slot = part(both.wrapping_mul(light).wrapping_add(sky), 1, 255 * 150_000);
+    }
+    out
 }
 
 /// The step of the height map that a height is on, and its colour.
@@ -299,8 +395,8 @@ fn height_step(h: i64, wet: bool) -> (i64, Color) {
         let i = h.checked_div(every).unwrap_or(0);
         (i, up, i)
     } else {
-        let i = (-1i64).wrapping_sub(h) / 4;
-        ((-1i64).wrapping_sub(i), down, i)
+        let i = std::cmp::max(h.wrapping_add(64), 0) / 4;
+        (i.wrapping_sub(16), down, i)
     };
     let last = list.len().saturating_sub(1);
     let color = list.get(std::cmp::min(usize::try_from(i).unwrap_or(0), last)).copied().unwrap_or(0);
@@ -460,6 +556,7 @@ fn gather(files: &Files, key: &Key) -> Option<Sheet> {
 fn gather_land(files: &Files, key: &Key, colors: &Colors) -> Option<Land> {
     let sheet = gather(files, key)?;
     let mut land = Land {
+        region: (key.2, key.3),
         sheet: Sheet::new(),
         top: vec![NOWHERE; GRID * GRID],
         ground: vec![NOWHERE; GRID * GRID],
@@ -467,7 +564,7 @@ fn gather_land(files: &Files, key: &Key, colors: &Colors) -> Option<Land> {
         tints: Vec::new(),
         dry: vec![false; GRID * GRID],
     };
-    copy_beside(&sheet, (0, 0), (2, 2), (SIDE, SIDE), colors, &mut land);
+    copy_beside(&sheet, (key.2, key.3), (0, 0), (2, 2), (SIDE, SIDE), colors, &mut land);
     let last = SIDE - 2;
     let after = SIDE + 2;
     for (dx, dz, from, to, count) in [
@@ -482,7 +579,7 @@ fn gather_land(files: &Files, key: &Key, colors: &Colors) -> Option<Land> {
     ] {
         let beside = (key.0.clone(), key.1, key.2.wrapping_add(dx), key.3.wrapping_add(dz));
         if let Some(sheet) = gather(files, &beside) {
-            copy_beside(&sheet, from, to, count, colors, &mut land);
+            copy_beside(&sheet, (beside.2, beside.3), from, to, count, colors, &mut land);
         }
     }
     land.sheet = sheet;
@@ -493,7 +590,6 @@ fn gather_land(files: &Files, key: &Key, colors: &Colors) -> Option<Land> {
 fn paint(land: &Land, look: Look, colors: &Colors, sky: Option<&Sheet>, below: Option<(&png::Image, &Under)>) -> png::Image {
     let sheet = &land.sheet;
     let paints: Vec<crate::colors::Paint> = sheet.blocks.iter().map(|b| colors.block(b.as_str())).collect();
-    let tints: Vec<Tints> = sheet.biomes.iter().map(|b| colors.biome(b.as_str())).collect();
     let mut rgba: Vec<u8> = Vec::with_capacity(SIDE * SIDE * 4);
     let caves = match look {
         Look::Caves | Look::NetherCaves => true,
@@ -533,7 +629,8 @@ fn paint(land: &Land, look: Look, colors: &Colors, sky: Option<&Sheet>, below: O
                 Look::Biome => None,
                 _ => blend(land, at),
             };
-            let tint = match (mixed, tints.get(usize::from(c.biome))) {
+            let own = land.biomes.get(at).and_then(|&b| land.tints.get(usize::from(b)));
+            let tint = match (mixed, own) {
                 (Some(t), _) => t,
                 (None, Some(&t)) => t,
                 (None, None) => colors.biome(""),
@@ -545,9 +642,6 @@ fn paint(land: &Land, look: Look, colors: &Colors, sky: Option<&Sheet>, below: O
             let color = match look {
                 Look::Topo if c.fluid == 2 => LAVA,
                 Look::Topo => height_color(land, at, c.fluid == 1),
-                // Lava glows, and is as bright on any slope.
-                Look::Day if c.fluid == 2 => [200, 98, 24],
-                Look::Night | Look::Caves | Look::NetherCaves if c.fluid == 2 => [198, 84, 19],
                 Look::Biome => {
                     // Not those of a fixed colour, such as birch leaves.
                     let leaves = match paints.get(usize::from(c.block)) {
@@ -558,6 +652,13 @@ fn paint(land: &Land, look: Look, colors: &Colors, sky: Option<&Sheet>, below: O
                         None => false,
                     };
                     let biome = sheet.biomes.get(usize::from(c.biome)).map(|b| b.as_str()).unwrap_or("");
+                    let mut tint = tint;
+                    if is_swamp(biome) {
+                        // JourneyMap looks up this map's greens by chunk, not by block.
+                        let (rx, rz) = land.region;
+                        let dark = swamp::is_dark(in_world(rx, x).div_euclid(16), in_world(rz, z).div_euclid(16));
+                        tint.grass = if dark { DARK_SWAMP } else { SWAMP };
+                    }
                     biome_color(c, leaves, biome, &tint)
                 }
                 _ => {
@@ -572,16 +673,22 @@ fn paint(land: &Land, look: Look, colors: &Colors, sky: Option<&Sheet>, below: O
                         Look::Day => true,
                         _ => outdoors,
                     };
-                    let (plain, shallow) = surface_color(c, block, &tint, day);
+                    // Lava lights itself.
+                    let light = if c.fluid == 2 { std::cmp::max(light, 140) } else { light };
                     let seen = match look {
-                        Look::Day => plain,
-                        Look::NetherCaves => lit(plain, std::cmp::max(light, 20), true),
-                        _ if outdoors => [part(plain[0], 1, 2), part(plain[1], 1, 2), part(plain[2], 1, 2)],
-                        // Shallow water in the dark has a light of its own.
-                        _ if shallow && light < 40 => [part(plain[0], 245, 1000), part(plain[1], 245, 1000), part(plain[2], 319, 1000)],
-                        _ => lit(plain, std::cmp::max(light, 35), false),
+                        _ if day => day_color(c, block, &tint),
+                        // Without any light, caves are black.
+                        Look::Caves if light == 0 => [0, 0, 0],
+                        Look::NetherCaves => dark_color(c, block, &tint, std::cmp::max(light, 20), look),
+                        _ => dark_color(c, block, &tint, std::cmp::max(light, 35), look),
                     };
-                    shaded(seen, shade(&land.top, at))
+                    let seen = if outdoors { [part(seen[0], 1, 2), part(seen[1], 1, 2), part(seen[2], 1, 2)] } else { seen };
+                    if c.fluid == 0 {
+                        shaded(seen, shade(&land.top, at, if caves && !outdoors { UNDERGROUND } else { OUTDOORS }))
+                    } else {
+                        // Fluids look the same on any slope.
+                        seen
+                    }
                 }
             };
             for v in color {
@@ -945,7 +1052,7 @@ impl Painter {
                         all.lay_all(&sheet);
                     }
                 }
-                Some(Land { sheet: all, top: Vec::new(), ground: Vec::new(), biomes: Vec::new(), tints: Vec::new(), dry: Vec::new() })
+                Some(Land { region: (x, z), sheet: all, top: Vec::new(), ground: Vec::new(), biomes: Vec::new(), tints: Vec::new(), dry: Vec::new() })
             }
         };
         let sky = if caves { gather(&files, &sky) } else { None };
