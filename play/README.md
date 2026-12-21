@@ -40,8 +40,8 @@ they are turned on. The first time:
 ```
 jm-map uploads map mp/The~Hood~of~Sunnyvale     # the folder in JourneyMap's data they add to
 jm-map friends add NAME                         # prints where the key is; send that file's text privately
-jm-map uploads on
-jm-map uploads accept-world                     # once a mod with a working key has connected
+jm-map uploads accept-world                     # once a mod with that key has joined the Realm
+jm-map uploads on                               # and that player joins again
 ```
 
 `accept-world` ties the map to the world that the first mod reported, so land from another world is
