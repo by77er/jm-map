@@ -47,5 +47,5 @@ viewer without Minecraft or JourneyMap, `bazel run //:mock` serves made-up tiles
 | `web/` | the page and its styles |
 | `play/` | installing and serving it |
 | `tools/` | block colours, the screenshot log, and packing the page into the binary |
-| `dev/` | the stand-in server behind `//:mock` |
+| `dev/` | the stand-in server behind `//:mock`, and tests |
 | `proofs/` | the tactic Rattle proves the server's checks with |
