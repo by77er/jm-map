@@ -436,6 +436,23 @@ impl Layer {
         }
     }
 
+    // What a link calls this layer: its dimension and view, and the lowest Y of a cave slice.
+    fn link_name(&self) -> String {
+        let dim = match self.dim {
+            Dim::Overworld => "overworld",
+            Dim::Nether => "nether",
+            Dim::End => "end",
+        };
+        match self.view {
+            View::Day => format!("{}/day", dim),
+            View::Night => format!("{}/night", dim),
+            View::Topo => format!("{}/topo", dim),
+            View::Biome => format!("{}/biomes", dim),
+            View::Slice(from, _) => format!("{}/caves/{}", dim, from),
+            View::Other => format!("{}/other", dim),
+        }
+    }
+
     // A tile that changed since the page loaded gets its change time in the query, so no cache
     // on the way can answer with the old picture.
     fn url(&self, level: u32, x: i64, z: i64, version: Option<u64>) -> String {
@@ -737,14 +754,25 @@ fn program(gl: &GL) -> Result<WebGlProgram, String> {
     }
 }
 
-// Parses the address's #x,z,log2(scale),layer.
-fn parse_hash(hash: &str) -> Option<(f64, f64, f64, Option<usize>)> {
-    let parts: Vec<f64> = hash.trim_start_matches('#').split(',').filter_map(|p| p.trim().parse().ok()).collect();
-    if parts.len() < 3 || parts.iter().any(|p| !p.is_finite()) {
-        return None;
-    }
-    let layer = parts.get(3).filter(|&&l| l >= 0.0).map(|&l| l as usize);
-    Some((parts[0], parts[1], parts[2].clamp(MIN_SCALE.log2(), MAX_SCALE.log2()), layer))
+// Parses the address's #x,z,log2(scale), and the view a link may name after them, such as
+// nether/caves/48. Older addresses have a number there, which no view is called.
+fn parse_hash(hash: &str) -> Option<(f64, f64, f64, Option<String>)> {
+    let mut parts = hash.trim_start_matches('#').split(',').map(str::trim);
+    let mut number = || parts.next()?.parse::<f64>().ok().filter(|n| n.is_finite());
+    let (x, z, s) = (number()?, number()?, number()?);
+    let view = parts.next().filter(|v| !v.is_empty()).map(str::to_lowercase);
+    Some((x, z, s.clamp(MIN_SCALE.log2(), MAX_SCALE.log2()), view))
+}
+
+// The layer an address opens: the one it names, or else the Overworld's surface by day. Prefers
+// the given world; without a surface it's the first layer there is.
+fn opening_layer(layers: &[Layer], world: Option<&str>, view: Option<&str>) -> usize {
+    let find = |fits: &dyn Fn(&Layer) -> bool| {
+        layers.iter().position(|l| Some(l.world.as_str()) == world && fits(l)).or_else(|| layers.iter().position(|l| fits(l)))
+    };
+    view.and_then(|v| find(&|l| l.link_name() == v))
+        .or_else(|| find(&|l| l.dim == Dim::Overworld && l.view == View::Day))
+        .unwrap_or(0)
 }
 
 fn round_rect(ctx: &CanvasRenderingContext2d, x: f64, y: f64, w: f64, h: f64, r: f64) {
@@ -2053,7 +2081,13 @@ impl App {
         if self.fly.is_some() || self.zoom_goal.is_some() {
             return;
         }
-        let hash = format!("#{:.0},{:.0},{:.2},{}", self.cx, self.cz, self.scale.log2(), self.current);
+        // Only the place, as a reload always starts on the Overworld's surface. From the Nether
+        // that is the matching place there.
+        let factor = match self.other_side() {
+            Some((Dim::Overworld, factor)) => factor,
+            _ => 1.0,
+        };
+        let hash = format!("#{:.0},{:.0},{:.2}", self.cx * factor, self.cz * factor, (self.scale / factor).log2());
         if hash != self.last_hash {
             let _ = window().history().and_then(|h| h.replace_state_with_url(&JsValue::NULL, "", Some(&hash)));
             self.last_hash = hash;
@@ -2143,12 +2177,8 @@ pub async fn start() -> Result<(), JsValue> {
     let mut layers: Vec<Layer> = layers.into_iter().map(Layer::new).collect();
     layers.sort_by(|a, b| (&a.world_name, a.dim as u8, &a.label).cmp(&(&b.world_name, b.dim as u8, &b.label)));
 
-    let preferred = layers.iter().position(|l| l.dim == Dim::Overworld && l.view == View::Day).unwrap_or(0);
     let hash = parse_hash(&window().location().hash().unwrap_or_default());
-    let current = match hash.and_then(|h| h.3) {
-        Some(i) if i < layers.len() => i,
-        _ => preferred,
-    };
+    let current = opening_layer(&layers, None, hash.as_ref().and_then(|h| h.3.as_deref()));
 
     // The world menu, shown only when there is more than one world.
     let select: HtmlSelectElement = element("world-select");
@@ -2183,9 +2213,9 @@ pub async fn start() -> Result<(), JsValue> {
         current,
         fading_from: None,
         fading_ratio: 1.0,
-        cx: hash.map(|h| h.0).unwrap_or(0.0),
-        cz: hash.map(|h| h.1).unwrap_or(0.0),
-        scale: hash.map(|h| 2f64.powf(h.2)).unwrap_or(0.25),
+        cx: hash.as_ref().map(|h| h.0).unwrap_or(0.0),
+        cz: hash.as_ref().map(|h| h.1).unwrap_or(0.0),
+        scale: hash.as_ref().map(|h| 2f64.powf(h.2)).unwrap_or(0.25),
         textures: HashMap::new(),
         versions: HashMap::new(),
         frame: 0,
@@ -2510,7 +2540,7 @@ pub async fn start() -> Result<(), JsValue> {
         });
     }
     {
-        // Someone edited or pasted a #x,z,zoom,layer address into this page.
+        // Someone edited or pasted a #x,z,zoom address, perhaps with a view, into this page.
         let app = app.clone();
         let target: web_sys::EventTarget = window().into();
         listen(&target, "hashchange", true, move |_: web_sys::Event| {
@@ -2519,10 +2549,10 @@ pub async fn start() -> Result<(), JsValue> {
             if hash == a.last_hash {
                 return;
             }
-            if let Some((x, z, s, layer)) = parse_hash(&hash) {
-                if let Some(l) = layer {
-                    a.set_layer(l);
-                }
+            if let Some((x, z, s, view)) = parse_hash(&hash) {
+                let world = a.layers.get(a.current).map(|l| l.world.clone());
+                let layer = opening_layer(&a.layers, world.as_deref(), view.as_deref());
+                a.set_layer(layer);
                 a.fly_to(x, z, s);
             }
         });
