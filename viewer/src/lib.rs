@@ -284,7 +284,7 @@ struct Spot {
     notes: String,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Dim {
     Overworld,
     Nether,
@@ -587,8 +587,13 @@ struct App {
     listed_at: Option<(i64, i64)>,
     last_hash: String,
     loading_shown: bool,
-    // The lowest Y of the cave slice last looked at, so leaving the caves and coming back keeps the depth.
-    last_slice: Option<i64>,
+    // What each dimension of each world last showed, and the lowest Y of its last cave slice, so
+    // that coming back finds it as it was.
+    last_view: HashMap<(String, Dim), View>,
+    last_slice: HashMap<(String, Dim), i64>,
+    // The view left by the last switch between dimensions, and the one arrived at, to go back to
+    // exactly if nothing moved in between.
+    switched: Option<(Dim, [f64; 3], [f64; 3])>,
 }
 
 fn window() -> web_sys::Window {
@@ -765,14 +770,32 @@ fn parse_hash(hash: &str) -> Option<(f64, f64, f64, Option<String>)> {
 }
 
 // The layer an address opens: the one it names, or else the Overworld's surface by day. Prefers
-// the given world; without a surface it's the first layer there is.
+// the given world; without a surface it's what the first dimension there is opens with.
 fn opening_layer(layers: &[Layer], world: Option<&str>, view: Option<&str>) -> usize {
     let find = |fits: &dyn Fn(&Layer) -> bool| {
         layers.iter().position(|l| Some(l.world.as_str()) == world && fits(l)).or_else(|| layers.iter().position(|l| fits(l)))
     };
     view.and_then(|v| find(&|l| l.link_name() == v))
         .or_else(|| find(&|l| l.dim == Dim::Overworld && l.view == View::Day))
+        .or_else(|| {
+            let world = world.or(layers.first().map(|l| l.world.as_str()))?;
+            [Dim::Overworld, Dim::Nether, Dim::End].into_iter().find_map(|dim| first_view(layers, world, dim))
+        })
         .unwrap_or(0)
+}
+
+// The layer a dimension opens with: the surface, or in the Nether, which has none, the caves. The
+// slice is the one with most explored, the highest of equals; a biome map only if there's no other.
+fn first_view(layers: &[Layer], world: &str, dim: Dim) -> Option<usize> {
+    let rank = |l: &Layer| match l.view {
+        View::Slice(from, _) => (if dim == Dim::Nether { 6 } else { 3 }, l.levels[0].len(), from),
+        View::Day => (5, 0, 0),
+        View::Night => (4, 0, 0),
+        View::Topo => (2, 0, 0),
+        View::Other => (1, 0, 0),
+        View::Biome => (0, 0, 0),
+    };
+    (0..layers.len()).filter(|&i| layers[i].world == world && layers[i].dim == dim).max_by_key(|&i| rank(&layers[i]))
 }
 
 fn round_rect(ctx: &CanvasRenderingContext2d, x: f64, y: f64, w: f64, h: f64, r: f64) {
@@ -1544,12 +1567,6 @@ impl App {
             let _ = b.set_attribute("data-copy", &text);
             let _ = actions.append_child(&b);
         }
-        if let Some((dim, _)) = self.other_side() {
-            let b = el("button", "", &format!("See in {}", dim.name()));
-            let _ = b.set_attribute("type", "button");
-            let _ = b.set_attribute("data-cross", "");
-            let _ = actions.append_child(&b);
-        }
         let _ = info.append_child(&actions);
         info.set_hidden(false);
         self.place_popup();
@@ -1821,74 +1838,91 @@ impl App {
         doc().set_title(&format!("{} · Realm map", layer.world_name));
     }
 
-    // Picks the layer that best fits what was asked for, keeping the rest of the view: the same
-    // world and dimension, the same map type, day or night, and the nearest cave slice.
-    fn choose(&mut self, world: Option<String>, dim: Option<Dim>, style: Option<&str>, night: Option<bool>, slice: Option<i64>) {
+    // Shows another map type of this dimension, if it has that: by day or night, or the cave slice
+    // nearest a Y, by default the last one seen here.
+    fn choose(&mut self, style: &str, night: bool, slice: Option<i64>) {
         let Some(here) = self.layers.get(self.current) else { return };
-        let world = world.unwrap_or_else(|| here.world.clone());
-        let dim = dim.unwrap_or(here.dim);
-        let style = style.unwrap_or(here.view.style()).to_string();
-        let night = night.unwrap_or(here.view == View::Night);
-        let slice = slice.or(self.last_slice).unwrap_or(48);
-        let score = |l: &Layer| -> i64 {
-            let mut s = 0;
-            if l.world == world {
-                s += 1_000_000;
-            }
-            if l.dim == dim {
-                s += 100_000;
-            }
-            if l.view.style() == style {
-                s += 10_000;
-            } else if l.view == View::Day {
-                // Failing the type asked for, the surface by day.
-                s += 5_000;
-            }
-            match l.view {
-                View::Day if !night => s += 100,
-                View::Night if night => s += 100,
-                View::Slice(from, _) => s -= (from - slice).abs().min(4_000),
-                _ => {}
-            }
-            s
+        let place = (here.world.clone(), here.dim);
+        let first = first_view(&self.layers, &place.0, place.1).and_then(|i| self.slice_of(i));
+        let slice = slice.or(self.last_slice.get(&place).copied()).or(first).unwrap_or(48);
+        let off = |l: &Layer| match l.view {
+            View::Day => night as i64,
+            View::Night => !night as i64,
+            View::Slice(from, _) => (from - slice).abs(),
+            _ => 0,
         };
-        if let Some(best) = (0..self.layers.len()).max_by_key(|&i| (score(&self.layers[i]), std::cmp::Reverse(i))) {
+        let best = (0..self.layers.len())
+            .filter(|&i| self.layers[i].world == place.0 && self.layers[i].dim == place.1 && self.layers[i].view.style() == style)
+            .min_by_key(|&i| off(&self.layers[i]));
+        if let Some(best) = best {
             self.set_layer(best);
         }
     }
 
-    // The dimension that portals lead to from this one, if the map has it, and how many of its
-    // blocks one block here is worth.
-    fn other_side(&self) -> Option<(Dim, f64)> {
-        let here = self.layers.get(self.current)?;
-        let (dim, factor) = match here.dim {
-            Dim::Overworld => (Dim::Nether, 1.0 / 8.0),
-            Dim::Nether => (Dim::Overworld, 8.0),
-            Dim::End => return None,
-        };
-        self.layers.iter().any(|l| l.world == here.world && l.dim == dim).then_some((dim, factor))
+    fn slice_of(&self, i: usize) -> Option<i64> {
+        match self.layers.get(i)?.view {
+            View::Slice(from, _) => Some(from),
+            _ => None,
+        }
     }
 
-    // Shows the same stretch of land in the dimension portals lead to. A Nether block is drawn 8
-    // times the size of an Overworld one, so each covers what it stands for; coordinates stay
-    // the game's own. With a place, the view then moves to its matching spot.
-    fn cross(&mut self, place: Option<(i64, i64)>) {
-        let Some((dim, factor)) = self.other_side() else { return };
+    // Notes what the current dimension shows, for coming back to it.
+    fn remember_view(&mut self) {
+        let Some(here) = self.layers.get(self.current) else { return };
+        let (place, view) = ((here.world.clone(), here.dim), here.view);
+        if let View::Slice(from, _) = view {
+            self.last_slice.insert(place.clone(), from);
+        }
+        self.last_view.insert(place, view);
+    }
+
+    // Opens a dimension of a world as it was last seen in this visit, or as it first opens.
+    fn enter(&mut self, world: &str, dim: Dim) {
+        let last = self.last_view.get(&(world.to_string(), dim)).copied();
+        let layer = last
+            .and_then(|v| self.layers.iter().position(|l| l.world == world && l.dim == dim && l.view == v))
+            .or_else(|| first_view(&self.layers, world, dim));
+        if let Some(i) = layer {
+            self.set_layer(i);
+        }
+    }
+
+    // How many blocks of dimension `to` one block here stands for, by way of a portal.
+    fn portal_factor(&self, to: Dim) -> f64 {
+        match (self.layers.get(self.current).map(|l| l.dim), to) {
+            (Some(Dim::Overworld), Dim::Nether) => 1.0 / 8.0,
+            (Some(Dim::Nether), Dim::Overworld) => 8.0,
+            _ => 1.0,
+        }
+    }
+
+    // Switches dimension and keeps to the matching place. A Nether block is drawn 8 times the size
+    // of an Overworld one, so each view covers the same land, unless that would be too close to
+    // make anything out; coordinates stay the game's own.
+    fn switch_dim(&mut self, dim: Dim) {
+        let Some((world, from)) = self.layers.get(self.current).map(|l| (l.world.clone(), l.dim)) else { return };
+        if dim == from {
+            return;
+        }
         self.fly = None;
         self.zoom_goal = None;
+        let factor = self.portal_factor(dim);
+        let left = [self.cx, self.cz, self.scale];
         // The middle of the uncovered part is what has to stay put, should the zoom hit its limit.
         let middle = self.cx + self.left_inset() / 2.0 / self.scale;
-        let style = if dim == Dim::Overworld { Some("Surface") } else { None };
-        self.choose(None, Some(dim), style, None, None);
-        self.scale = (self.scale / factor).clamp(MIN_SCALE, MAX_SCALE);
-        let log_scale = self.scale.log2();
-        (self.cx, self.cz) = self.centre_for(middle * factor, self.cz * factor, log_scale);
+        self.enter(&world, dim);
+        match self.switched {
+            Some((back, view, arrived)) if back == dim && arrived == left => [self.cx, self.cz, self.scale] = view,
+            _ if factor != 1.0 => {
+                let closest = if factor < 1.0 { self.scale.max(8.0 * dpr()) } else { MAX_SCALE };
+                self.scale = (self.scale / factor).min(closest).clamp(MIN_SCALE, MAX_SCALE);
+                (self.cx, self.cz) = self.centre_for(middle * factor, self.cz * factor, self.scale.log2());
+            }
+            _ => {}
+        }
+        self.switched = Some((from, left, [self.cx, self.cz, self.scale]));
         self.fading_ratio = 1.0 / factor;
         self.dirty = true;
-        if let Some((x, z)) = place {
-            let (x, z) = self.centre_for((x as f64 + 0.5) * factor, (z as f64 + 0.5) * factor, log_scale);
-            self.fly_to(x, z, log_scale);
-        }
     }
 
     // Shows the controls for what the current world and dimension have: dimension buttons, map
@@ -1906,15 +1940,6 @@ impl App {
         }
         dims.sort_by_key(|d| *d as u8);
         segmented("dims", dims.iter().map(|d| (d.name().to_string(), *d == here.dim)).collect());
-
-        let see_in: HtmlElement = element("see-in");
-        match self.other_side() {
-            Some((dim, _)) => {
-                see_in.set_inner_text(&format!("See in {}", dim.name()));
-                see_in.set_hidden(false);
-            }
-            None => see_in.set_hidden(true),
-        }
 
         let mut styles: Vec<&str> = Vec::new();
         for l in &here_too {
@@ -1971,7 +1996,7 @@ impl App {
         let slices = self.slices();
         let Some(at) = slices.iter().position(|&s| s == (from, to)) else { return };
         let next = (at as i64 + by).clamp(0, slices.len() as i64 - 1) as usize;
-        self.choose(None, None, Some("Caves"), None, Some(slices[next].0));
+        self.choose("Caves", false, Some(slices[next].0));
     }
 
     fn set_layer(&mut self, i: usize) {
@@ -1981,9 +2006,7 @@ impl App {
         self.fading_from = Some((self.current, now()));
         self.fading_ratio = 1.0;
         self.current = i;
-        if let View::Slice(from, _) = self.layers[i].view {
-            self.last_slice = Some(from);
-        }
+        self.remember_view();
         self.update_controls();
         self.update_titles();
         self.refresh_places();
@@ -2083,10 +2106,7 @@ impl App {
         }
         // Only the place, as a reload always starts on the Overworld's surface. From the Nether
         // that is the matching place there.
-        let factor = match self.other_side() {
-            Some((Dim::Overworld, factor)) => factor,
-            _ => 1.0,
-        };
+        let factor = self.portal_factor(Dim::Overworld);
         let hash = format!("#{:.0},{:.0},{:.2}", self.cx * factor, self.cz * factor, (self.scale / factor).log2());
         if hash != self.last_hash {
             let _ = window().history().and_then(|h| h.replace_state_with_url(&JsValue::NULL, "", Some(&hash)));
@@ -2249,14 +2269,14 @@ pub async fn start() -> Result<(), JsValue> {
         biome_limit: PATCHES,
         listed_at: None,
         last_hash: String::new(),
-        last_slice: None,
+        last_view: HashMap::new(),
+        last_slice: HashMap::new(),
+        switched: None,
         loading_shown: false,
     }));
     {
         let mut a = app.borrow_mut();
-        if let Some(View::Slice(from, _)) = a.layers.get(a.current).map(|l| l.view) {
-            a.last_slice = Some(from);
-        }
+        a.remember_view();
         a.update_controls();
         a.update_titles();
         a.refresh_places();
@@ -2397,7 +2417,7 @@ pub async fn start() -> Result<(), JsValue> {
                 "Escape" => a.select(None),
                 "n" | "N" => {
                     let night = a.layers.get(a.current).map(|l| l.view == View::Night).unwrap_or(false);
-                    a.choose(None, None, Some("Surface"), Some(!night), None);
+                    a.choose("Surface", !night, None);
                 }
                 "[" => a.step_depth(-1),
                 "]" => a.step_depth(1),
@@ -2453,12 +2473,6 @@ pub async fn start() -> Result<(), JsValue> {
                 app.borrow_mut().select(None);
                 return;
             }
-            if target_with(&e, "data-cross").is_some() {
-                let mut a = app.borrow_mut();
-                let place = a.selected.and_then(|i| a.places.get(i)).map(|p| (p.x as i64, p.z as i64));
-                a.cross(place);
-                return;
-            }
             let Some(button) = target_with(&e, "data-copy") else { return };
             copy_to_clipboard(&button.get_attribute("data-copy").unwrap_or_default());
             let label = button.text_content().unwrap_or_default();
@@ -2487,13 +2501,17 @@ pub async fn start() -> Result<(), JsValue> {
         let s = select.clone();
         let target: &web_sys::EventTarget = select.as_ref();
         listen(target, "change", true, move |_: web_sys::Event| {
-            app.borrow_mut().choose(Some(s.value()), None, None, None, None);
+            let mut a = app.borrow_mut();
+            let world = s.value();
+            // The same dimension there, or else the first it has.
+            let here = a.layers.get(a.current).map(|l| l.dim);
+            let dims = here.into_iter().chain([Dim::Overworld, Dim::Nether, Dim::End]);
+            let dim = dims.into_iter().find(|&d| a.layers.iter().any(|l| l.world == world && l.dim == d));
+            if let Some(dim) = dim {
+                a.enter(&world, dim);
+            }
             let _ = s.blur();
         });
-    }
-    {
-        let app = app.clone();
-        on_click("see-in", move |_| app.borrow_mut().cross(None));
     }
     for id in ["dims", "styles"] {
         let app = app.clone();
@@ -2510,10 +2528,12 @@ pub async fn start() -> Result<(), JsValue> {
             let value = button.get_attribute("data-value").unwrap_or_default();
             let mut a = app.borrow_mut();
             if id == "dims" {
-                let dim = [Dim::Overworld, Dim::Nether, Dim::End].into_iter().find(|d| d.name() == value);
-                a.choose(None, dim, None, None, None);
+                if let Some(dim) = [Dim::Overworld, Dim::Nether, Dim::End].into_iter().find(|d| d.name() == value) {
+                    a.switch_dim(dim);
+                }
             } else {
-                a.choose(None, None, Some(value.as_str()), None, None);
+                let night = a.layers.get(a.current).map(|l| l.view == View::Night).unwrap_or(false);
+                a.choose(&value, night, None);
             }
         });
     }
@@ -2523,7 +2543,7 @@ pub async fn start() -> Result<(), JsValue> {
         let i2 = input.clone();
         let target: &web_sys::EventTarget = input.as_ref();
         listen(target, "change", true, move |_: web_sys::Event| {
-            app.borrow_mut().choose(None, None, Some("Surface"), Some(i2.checked()), None);
+            app.borrow_mut().choose("Surface", i2.checked(), None);
         });
     }
     {
@@ -2535,7 +2555,7 @@ pub async fn start() -> Result<(), JsValue> {
             let mut a = app.borrow_mut();
             let slices = a.slices();
             if let Some(&(n, _)) = i2.value().parse::<usize>().ok().and_then(|k| slices.get(k)) {
-                a.choose(None, None, Some("Caves"), None, Some(n));
+                a.choose("Caves", false, Some(n));
             }
         });
     }
