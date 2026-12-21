@@ -96,7 +96,8 @@ enum ViewJson {
     Other { name: String },
 }
 
-// The patches of each biome in one dimension, from the server's /api/biomes: the biome's id, a
+// The patches of each biome on a dimension's surface or in one slice of its caves, from the server's
+// /api/biomes: the folders of the dimension or of the cave map, and for each patch the biome's id, a
 // block in its middle, and its size in 4×4-block cells.
 #[derive(Deserialize)]
 struct BiomesJson {
@@ -134,8 +135,11 @@ enum Region {
     Known(Cells),
 }
 
-// A biome patch, by its dimension's URL folders and a block in it.
+// A biome patch, by the URL folders its biomes are in and a block in it.
 type PatchKey = (String, i64, i64);
+
+// A listed patch: which of App::biomes it is in, and its place there.
+type PatchAt = (usize, usize);
 
 // In a patch being worked out: a cell of another biome, one that may belong, and one that does.
 const OTHER: u8 = 0;
@@ -255,8 +259,8 @@ impl Spread {
 // come while it is busy filling the list; the next frame takes them up.
 #[derive(Default)]
 struct Pointed {
-    over: Cell<Option<(i64, i64)>>,
-    focused: Cell<Option<(i64, i64)>>,
+    over: Cell<Option<(usize, i64, i64)>>,
+    focused: Cell<Option<(usize, i64, i64)>>,
     // Set by a click, which moves the list under the pointer, until the pointer moves again.
     held: Cell<bool>,
 }
@@ -400,6 +404,16 @@ fn biome_name(id: &str) -> String {
     pretty(id.rsplit(':').next().unwrap_or(id))
 }
 
+// Folders as a URL.
+fn url_of(path: &[String]) -> String {
+    path.iter().map(|p| String::from(js_sys::encode_uri_component(p))).collect::<Vec<_>>().join("/")
+}
+
+// Whether a biome belongs underground. A little of one can still be open to the sky.
+fn is_cave(id: &str) -> bool {
+    id.ends_with("_caves") || id.ends_with(":deep_dark")
+}
+
 struct Layer {
     path: Vec<String>,
     // What the layer shows, such as "Overworld · Day".
@@ -428,7 +442,6 @@ impl Layer {
                 .collect();
             levels.push(below);
         }
-        let url = |path: &[String]| path.iter().map(|p| String::from(js_sys::encode_uri_component(p))).collect::<Vec<_>>().join("/");
         let head = json.head;
         Layer {
             label: format!("{} · {}", pretty(&head.dimension.id), view_text(&head.view)),
@@ -437,9 +450,9 @@ impl Layer {
             world: head.world.id,
             world_name: head.world.name,
             levels,
-            dim_path: url(&head.dimension.path),
+            dim_path: url_of(&head.dimension.path),
             dim_folders: head.dimension.path,
-            url_path: url(&head.path),
+            url_path: url_of(&head.path),
             path: head.path,
         }
     }
@@ -588,7 +601,9 @@ struct App {
     selected: Option<usize>,
     search: String,
     biomes: Vec<BiomesJson>,
-    // Regions whose biomes have been asked for, by dimension.
+    // Which of those is the pinned patch in.
+    pinned_in: usize,
+    // Regions whose biomes have been asked for, by the URL folders they are in.
     cells: HashMap<(String, i64, i64), Region>,
     pointed: Rc<Pointed>,
     // The patch to light up, since when, and the work on its shape.
@@ -1473,10 +1488,49 @@ impl App {
         ((self.cx + self.left_inset() / 2.0 / self.scale).floor() as i64, self.cz.floor() as i64)
     }
 
-    // This dimension's biome patches.
-    fn areas(&self) -> &[(String, i64, i64, i64)] {
-        let Some(here) = self.layers.get(self.current) else { return &[] };
-        self.biomes.iter().find(|b| b.path == here.dim_folders).map(|b| b.areas.as_slice()).unwrap_or(&[])
+    // Where a layer's biomes are among those the server has: a cave slice has its own, and the rest
+    // go by their dimension's.
+    fn biomes_of(&self, layer: &Layer) -> Option<usize> {
+        let find = |path: &[String]| self.biomes.iter().position(|b| b.path == path);
+        let own = matches!(layer.view, View::Slice(..)).then(|| find(&layer.path)).flatten();
+        own.or_else(|| find(&layer.dim_folders))
+    }
+
+    // This view's biome patches, and from the dimension's other heights those of cave biomes and of
+    // any that this view has none of. The rest would only repeat the land above.
+    fn areas(&self) -> Vec<PatchAt> {
+        let Some(here) = self.layers.get(self.current) else { return Vec::new() };
+        let own = self.biomes_of(here);
+        let mut out: Vec<PatchAt> = Vec::new();
+        let mut kinds: HashSet<&str> = HashSet::new();
+        if let Some(b) = own {
+            out.extend((0..self.biomes[b].areas.len()).map(|i| (b, i)));
+            kinds.extend(self.biomes[b].areas.iter().map(|a| a.0.as_str()));
+        }
+        for (b, other) in self.biomes.iter().enumerate() {
+            let same = other.path == here.dim_folders || self.slice_with(b).is_some_and(|i| self.layers[i].dim_folders == here.dim_folders);
+            if Some(b) != own && same {
+                out.extend(other.areas.iter().enumerate().filter(|(_, a)| is_cave(&a.0) || !kinds.contains(a.0.as_str())).map(|(i, _)| (b, i)));
+            }
+        }
+        out
+    }
+
+    // The cave map that these biomes are for; None for a dimension's surface.
+    fn slice_with(&self, biomes: usize) -> Option<usize> {
+        let path = &self.biomes.get(biomes)?.path;
+        self.layers.iter().position(|l| matches!(l.view, View::Slice(..)) && l.path == *path)
+    }
+
+    // Where a patch is, if this view doesn't show it.
+    fn elsewhere(&self, biomes: usize) -> Option<String> {
+        if self.layers.get(self.current).and_then(|l| self.biomes_of(l)) == Some(biomes) {
+            return None;
+        }
+        Some(match self.slice_with(biomes).map(|i| self.layers[i].view) {
+            Some(View::Slice(from, to)) => format!("Caves, {}", slice_text((from, to))),
+            _ => "Surface".into(),
+        })
     }
 
     // Lists the biomes found, nearest the middle of the map first: the nearest patch of each, or
@@ -1489,10 +1543,14 @@ impl App {
         self.listed_at = Some(at);
         let far = |x: i64, z: i64| (((x - at.0) as f64).powi(2) + ((z - at.1) as f64).powi(2)).sqrt();
         let q = self.biome_search.trim().to_lowercase();
-        let areas = self.areas();
-        let mut order: Vec<usize> = (0..areas.len()).collect();
-        order.sort_by(|&a, &b| far(areas[a].1, areas[a].2).total_cmp(&far(areas[b].1, areas[b].2)));
-        let kinds: HashSet<&str> = areas.iter().map(|a| a.0.as_str()).collect();
+        let area = |(b, i): PatchAt| &self.biomes[b].areas[i];
+        let mut order = self.areas();
+        let none = order.is_empty();
+        // What this view shows comes first, then what is at other heights.
+        let own = self.layers.get(self.current).and_then(|l| self.biomes_of(l));
+        let away = |a: PatchAt| Some(a.0) != own;
+        order.sort_by(|&a, &b| away(a).cmp(&away(b)).then(far(area(a).1, area(a).2).total_cmp(&far(area(b).1, area(b).2))));
+        let kinds: HashSet<&str> = order.iter().map(|&a| area(a).0.as_str()).collect();
         let list: Element = element("biome-list");
         list.set_inner_html("");
         self.pointed.focused.set(None);
@@ -1501,7 +1559,7 @@ impl App {
         let limit = if q.is_empty() { usize::MAX } else { self.biome_limit };
         let mut matches = 0;
         for i in order {
-            let (id, x, z, _) = &areas[i];
+            let (id, x, z, _) = area(i);
             let name = biome_name(id);
             let first = seen.insert(id);
             if (q.is_empty() && !first) || (!q.is_empty() && !name.to_lowercase().contains(&q)) {
@@ -1514,7 +1572,7 @@ impl App {
             let item = el("li", "", "");
             let button = el("button", "place", "");
             let _ = button.set_attribute("type", "button");
-            let _ = button.set_attribute("data-area", &i.to_string());
+            let _ = button.set_attribute("data-area", &format!("{},{}", i.0, i.1));
             let _ = button.set_attribute("data-at", &format!("{},{}", x, z));
             let blocks = far(*x, *z);
             let arrow = el("span", "arrow", "");
@@ -1529,6 +1587,9 @@ impl App {
                 format!("{} blocks {} · {}, {}", grouped(blocks.round() as i64), compass(turn), x, z)
             };
             let _ = text.append_child(&el("span", "place-xyz", &how_far));
+            if let Some(place) = self.elsewhere(i.0) {
+                let _ = text.append_child(&el("span", "place-xyz", &place));
+            }
             let _ = button.append_child(&arrow);
             let _ = button.append_child(&text);
             let _ = item.append_child(&button);
@@ -1546,7 +1607,7 @@ impl App {
             let _ = list.append_child(&item);
         }
         element::<Element>("biomes-count").set_text_content(Some(&kinds.len().to_string()));
-        element::<HtmlElement>("biomes").set_hidden(areas.is_empty());
+        element::<HtmlElement>("biomes").set_hidden(none);
     }
 
     // Lists the next patches of a search, and moves the focus to the first of them.
@@ -1563,11 +1624,18 @@ impl App {
         list.set_scroll_top(top);
     }
 
-    // Flies to a biome patch and pins it.
-    fn show_area(&mut self, i: usize) {
-        let Some((id, x, z, cells)) = self.areas().get(i).cloned() else { return };
+    // Flies to a biome patch and pins it, in a view that shows it.
+    fn show_area(&mut self, (b, i): PatchAt) {
+        let Some((id, x, z, cells)) = self.biomes.get(b).and_then(|b| b.areas.get(i)).cloned() else { return };
+        if self.elsewhere(b).is_some() {
+            match self.slice_with(b) {
+                Some(slice) => self.set_layer(slice),
+                None => self.choose("Surface", self.night, None),
+            }
+        }
         let Some(dim) = self.layers.get(self.current).map(|l| l.dim) else { return };
         self.select(None);
+        self.pinned_in = b;
         self.places.push(Place {
             kind: Kind::Biome,
             dim,
@@ -1764,10 +1832,10 @@ impl App {
         let (rx, rz) = (x.div_euclid(512), z.div_euclid(512));
         // Asking for a region that isn't there would only get an error. The Nether and the End have
         // tiles but may have no biomes.
-        if !layer.levels[0].contains(&(rx, rz)) || !self.biomes.iter().any(|b| b.path == layer.dim_folders) {
+        if !layer.levels[0].contains(&(rx, rz)) {
             return None;
         }
-        let key = (layer.dim_path.clone(), rx, rz);
+        let key = (url_of(&self.biomes[self.biomes_of(layer)?].path), rx, rz);
         self.ask_region(me, &key);
         let Some(Region::Known(known)) = self.cells.get(&key) else { return None };
         let at = z.rem_euclid(512) as usize / 4 * CELLS + x.rem_euclid(512) as usize / 4;
@@ -1802,14 +1870,16 @@ impl App {
         let passed = time - self.lit_at;
         self.lit_at = time;
         let Some(here) = self.layers.get(self.current).map(|l| l.dim_path.clone()) else { return };
-        let pinned = self.selected.and_then(|i| self.places.get(i)).filter(|p| p.kind == Kind::Biome).map(|p| (p.x, p.z));
-        let wanted = self.pointed.over.get().or(self.pointed.focused.get()).or(pinned).map(|(x, z)| (here.clone(), x, z));
+        let pinned = self.selected.and_then(|i| self.places.get(i)).filter(|p| p.kind == Kind::Biome).map(|p| (self.pinned_in, p.x, p.z));
+        let wanted = self.pointed.over.get().or(self.pointed.focused.get()).or(pinned);
+        let wanted = wanted.and_then(|(b, x, z)| Some((url_of(&self.biomes.get(b)?.path), x, z)));
         if wanted != self.wanted {
             self.wanted = wanted;
             self.wanted_since = time;
             self.spread = None;
         }
-        if self.lit.as_ref().is_some_and(|(key, _)| key.0 != here) {
+        // Another dimension's patch. A slice's folders are inside its dimension's.
+        if self.lit.as_ref().is_some_and(|(key, _)| key.0 != here && !key.0.starts_with(&format!("{}/", here))) {
             self.lit = None;
             self.light = 0.0;
             self.dirty = true;
@@ -1861,7 +1931,7 @@ impl App {
                 None => {
                     let region = (key.0.clone(), x, z);
                     // Asking for a region that isn't there would only get an error.
-                    if !self.layers.iter().any(|l| l.dim_path == key.0 && l.levels[0].contains(&(x, z))) {
+                    if !self.layers.iter().any(|l| (l.dim_path == key.0 || l.url_path == key.0) && l.levels[0].contains(&(x, z))) {
                         s.reached.insert((x, z), None);
                         continue;
                     }
@@ -2392,11 +2462,12 @@ fn target_with(e: &web_sys::Event, attribute: &str) -> Option<Element> {
     e.target()?.dyn_into::<Element>().ok()?.closest(&format!("[{}]", attribute)).ok().flatten()
 }
 
-// The listed patch under an event, by the block in it.
-fn patch_with(e: &web_sys::Event) -> Option<(i64, i64)> {
-    let at = target_with(e, "data-at")?.get_attribute("data-at")?;
+// The listed patch under an event: which of App::biomes it is in, and the block in it.
+fn patch_with(e: &web_sys::Event) -> Option<(usize, i64, i64)> {
+    let button = target_with(e, "data-at")?;
+    let (area, at) = (button.get_attribute("data-area")?, button.get_attribute("data-at")?);
     let (x, z) = at.split_once(',')?;
-    Some((x.parse().ok()?, z.parse().ok()?))
+    Some((area.split_once(',')?.0.parse().ok()?, x.parse().ok()?, z.parse().ok()?))
 }
 
 fn start_loop(app: Rc<RefCell<App>>) {
@@ -2505,6 +2576,7 @@ pub async fn start() -> Result<(), JsValue> {
         selected: None,
         search: String::new(),
         biomes,
+        pinned_in: 0,
         cells: HashMap::new(),
         pointed: Rc::new(Pointed::default()),
         wanted: None,
@@ -2886,7 +2958,10 @@ pub async fn start() -> Result<(), JsValue> {
                 return;
             }
             let Some(button) = target_with(&e, "data-area") else { return };
-            let Some(i) = button.get_attribute("data-area").and_then(|v| v.parse::<usize>().ok()) else { return };
+            let Some(i) = button.get_attribute("data-area").and_then(|v| {
+                let (b, i) = v.split_once(',')?;
+                Some((b.parse::<usize>().ok()?, i.parse::<usize>().ok()?))
+            }) else { return };
             fold_on_phones("biomes");
             let mut a = app.borrow_mut();
             // The popup's patch is the one to light up now, not what the list moves under the pointer.
@@ -3006,7 +3081,9 @@ fn listen_live(app: &Rc<RefCell<App>>) {
             wasm_bindgen_futures::spawn_local(async move {
                 let Some(biomes) = fetch_text("/api/biomes").await.and_then(|t| serde_json::from_str(&t).ok()) else { return };
                 let mut a = app.borrow_mut();
+                let pinned = a.biomes.get(a.pinned_in).map(|b| b.path.clone());
                 a.biomes = biomes;
+                a.pinned_in = a.biomes.iter().position(|b| Some(&b.path) == pinned.as_ref()).unwrap_or(usize::MAX);
                 // Regions are fetched again when next pointed at.
                 a.cells.clear();
                 a.spread = None;

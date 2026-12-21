@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::journeymap::Source;
-use crate::model::{BiomeRegion, Layer, Names, Reading, Waypoint};
+use crate::model::{BiomeRegion, Layer, Names, Reading, Wanted, Waypoint};
 
 #[derive(Drop, Clone)]
 pub struct Map {
@@ -123,9 +123,9 @@ impl Map {
         out
     }
 
-    /// Reads what a biome region's file holds into its cells. `buffer` is space to unpack in.
-    pub fn read_biomes(&self, file: &[u8], cells: &mut Vec<u8>, names: &mut Names, buffer: &mut Vec<u8>) -> Reading {
-        self.under.read_biomes(file, cells, names, buffer)
+    /// Reads what is wanted of a biome region's file. `buffer` is space to unpack in.
+    pub fn read_biomes(&self, file: &[u8], wanted: &mut Vec<Wanted>, names: &mut Names, buffer: &mut Vec<u8>) -> Reading {
+        self.under.read_biomes(file, wanted, names, buffer)
     }
 }
 

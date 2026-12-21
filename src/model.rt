@@ -62,15 +62,17 @@ pub struct Waypoint {
     pub color: i64,
 }
 
-/// A region whose biomes can be read.
+/// A region whose biomes can be read, on the surface or in one slice of the caves.
 #[derive(Drop)]
 pub struct BiomeRegion {
-    /// Its dimension's folders.
+    /// Its dimension's folders, and for a slice the cave map's own.
     pub path: Vec<String>,
     pub x: i64,
     pub z: i64,
     /// The map mod's file, if it has one.
     pub file: Option<PathBuf>,
+    /// The slice, and the mod's picture of it. Only what that shows is read.
+    pub caves: Option<(i64, PathBuf)>,
     /// What friends sent of it (draw.rt), which goes over that.
     pub over: Option<PathBuf>,
 }
@@ -78,6 +80,16 @@ pub struct BiomeRegion {
 /// Biome cells along a region's side, 4×4 blocks each, and in a region.
 pub const CELL_SIDE: usize = 128;
 pub const CELLS: usize = 16384;
+
+/// What to read of a region's biomes, and what was found.
+#[derive(Drop)]
+pub struct Wanted {
+    /// The slice of the caves, or the surface.
+    pub slice: Option<i64>,
+    /// Which cells of a slice may be read.
+    pub shown: Vec<bool>,
+    pub cells: Vec<u8>,
+}
 
 /// How reading a region's biomes went. Cells that couldn't be read stay as they were.
 #[derive(Drop)]

@@ -13,7 +13,7 @@ use crate::journeymap_cache;
 use crate::json;
 use crate::json::Value;
 use crate::model;
-use crate::model::{BiomeRegion, Dimension, Layer, Names, Reading, View, Waypoint, World};
+use crate::model::{BiomeRegion, Dimension, Layer, Names, Reading, View, Wanted, Waypoint, World};
 use crate::nbt;
 
 /// JourneyMap's data folder. Everything the server asks of a map mod goes through this, so another
@@ -79,7 +79,8 @@ impl Source {
         out
     }
 
-    /// Where draw.rt keeps the biomes that friends sent of a region. `path` ends in "biomes".
+    /// Where draw.rt keeps the biomes that friends sent of a region. `path` ends in "biomes" for the
+    /// surface, and is the cave map's own for a slice.
     pub fn biome_file(&self, path: &[String], x: i64, z: i64) -> PathBuf {
         self.folder(path).join(format!("{},{}.cells", x, z).as_str())
     }
@@ -89,26 +90,31 @@ impl Source {
     pub fn drawn_biomes(&self) -> Vec<BiomeRegion> {
         let mut out = Vec::new();
         for layer in self.layers() {
-            if layer.path.last().map(|v| v.as_str()) != Some("biome") {
-                continue;
-            }
+            // Where the files are, and whose biomes they are.
             let mut path = layer.path.clone();
-            path.pop();
-            let dimension = path.clone();
-            path.push(String::from("biomes"));
+            let mut whose = layer.path.clone();
+            match layer.view {
+                View::Biome => {
+                    whose.pop();
+                    path.pop();
+                    path.push(String::from("biomes"));
+                }
+                View::Caves { .. } => {}
+                _ => continue,
+            }
             for &(x, z) in layer.tiles.iter() {
                 let over = self.biome_file(&path, x, z);
                 if over.exists() {
-                    out.push(BiomeRegion { path: dimension.clone(), x, z, file: None, over: Some(over) });
+                    out.push(BiomeRegion { path: whose.clone(), x, z, file: None, caves: None, over: Some(over) });
                 }
             }
         }
         out
     }
 
-    /// Reads what a biome region's file holds into its cells. `buffer` is space to unpack in.
-    pub fn read_biomes(&self, file: &[u8], cells: &mut Vec<u8>, names: &mut Names, buffer: &mut Vec<u8>) -> Reading {
-        journeymap_cache::read(file, cells, names, buffer)
+    /// Reads what is wanted of a biome region's file. `buffer` is space to unpack in.
+    pub fn read_biomes(&self, file: &[u8], wanted: &mut Vec<Wanted>, names: &mut Names, buffer: &mut Vec<u8>) -> Reading {
+        journeymap_cache::read(file, wanted, names, buffer)
     }
 
     /// What a layer of these folders shows, without its tiles.
@@ -178,7 +184,16 @@ fn layer(path: &[String], tiles: Vec<(i64, i64)>) -> Layer {
     }
 }
 
-/// Every chunk_cache folder's region files, with the folders that lead to it.
+/// Whether a dimension's biomes are kept by depth. The Nether's are the same all the way up.
+pub fn deep(path: &[String]) -> bool {
+    match path.get(2..) {
+        Some(rest) => model::dimension_id(joined(rest).as_str()).as_str() != "minecraft:the_nether",
+        None => false,
+    }
+}
+
+/// Every chunk_cache folder's region files, with the folders that lead to it: for the surface, and
+/// then for each slice of the caves that has a picture of the region.
 #[unconfined]
 fn find_caches(dir: &Path, path: &mut Vec<String>, out: &mut Vec<BiomeRegion>) {
     if path.len() > 5 {
@@ -189,9 +204,27 @@ fn find_caches(dir: &Path, path: &mut Vec<String>, out: &mut Vec<BiomeRegion>) {
             continue;
         }
         if child.name.as_str() == "chunk_cache" {
+            let mut slices: Vec<(i64, String, Vec<(i64, i64)>)> = Vec::new();
+            if deep(path) {
+                for other in children(dir) {
+                    if let (true, Some(n)) = (other.is_dir, json::small_int(other.name.as_bytes())) {
+                        let tiles = children(&other.path).iter().filter_map(|t| model::tile_name(t.name.as_str())).collect();
+                        slices.push((n, other.name.clone(), tiles));
+                    }
+                }
+            }
             for file in children(&child.path) {
-                if let Some((x, z)) = journeymap_cache::region_name(file.name.as_str()) {
-                    out.push(BiomeRegion { path: path.clone(), x, z, file: Some(file.path.clone()), over: None });
+                let Some((x, z)) = journeymap_cache::region_name(file.name.as_str()) else {
+                    continue;
+                };
+                out.push(BiomeRegion { path: path.clone(), x, z, file: Some(file.path.clone()), caves: None, over: None });
+                for (n, name, tiles) in slices.iter() {
+                    if tiles.contains(&(x, z)) {
+                        let mut own = path.clone();
+                        own.push(name.clone());
+                        let picture = dir.join(name.as_str()).join(format!("{},{}.png", x, z).as_str());
+                        out.push(BiomeRegion { path: own, x, z, file: Some(file.path.clone()), caves: Some((*n, picture)), over: None });
+                    }
                 }
             }
             continue;

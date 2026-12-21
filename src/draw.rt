@@ -30,7 +30,7 @@ use crate::uploads;
 use crate::uploads::{Column, Sheet};
 
 /// Raise this to have every tile drawn again.
-const VERSION: &str = "3";
+const VERSION: &str = "4";
 const SIDE: usize = 512;
 /// The grids of heights and biomes have two more columns to the west and rows to the north, and one
 /// more on the other sides, from the regions there: a block's look depends on what is beside it.
@@ -962,8 +962,13 @@ impl Painter {
                 Outcome::Later => return Outcome::Later,
             }
         }
-        if views.iter().any(|v| v.1 == Look::Biome) {
-            let file = self.map.drawn.biome_file(&Painter::folders(&settings.map, dimension, "biomes"), x, z);
+        for (view, look) in views.iter() {
+            let kept = match look {
+                Look::Biome => "biomes",
+                Look::Caves => view.as_str(),
+                _ => continue,
+            };
+            let file = self.map.drawn.biome_file(&Painter::folders(&settings.map, dimension, kept), x, z);
             if !self.store.keep(&file, &biome_cells(&land.sheet)) {
                 return Outcome::Later;
             }
@@ -1069,6 +1074,7 @@ impl Painter {
         self.store.remove(&tile.with_extension("from"));
         self.store.remove(&tile.with_extension("look"));
         self.store.remove(&tile.with_extension("under"));
+        self.store.remove(&self.map.drawn.biome_file(folders, x, z));
         let gone = self.store.remove(&tile);
         if folders.last().map(|v| v.as_str()) == Some("biome") {
             if let Some(above) = folders.get(..3) {

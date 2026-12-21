@@ -655,6 +655,13 @@ fn main() {
         Ok(words) => words.skip(1).collect(),
         Err(_) => Vec::new(),
     };
+    // Whoever still sets these would otherwise get the default folder, and so the live map's.
+    for old in ["UPLOADS_DIR", "CACHE_DIR"] {
+        if !setting(old, "").is_empty() {
+            log::note(format!("jm-map: {} is gone; set DATA_DIR instead", old).as_str());
+            std::process::exit(1);
+        }
+    }
     let theirs = PathBuf::from(setting("JM_DATA", "./journeymap/data"));
     let own = PathBuf::from(setting("DATA_DIR", format!("{}/.local/share/jm-map", setting("HOME", ".")).as_str()));
     let store = match Store::open(&own, &theirs) {

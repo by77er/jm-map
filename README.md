@@ -6,7 +6,7 @@ A live web map of a Minecraft world, built from the tiles that
 
 - Overworld, Nether and End, with JourneyMap's day, night, topographic, biome and cave views
 - One dimension laid over the other, at the Nether's 1:8 scale
-- Biome names on hover, and a search for the nearest one
+- Biome names on hover, in the caves too, and a search for the nearest one
 - Waypoints, and places logged from screenshots
 - Updates by itself while someone plays, and works on phones
 

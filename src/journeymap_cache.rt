@@ -8,7 +8,7 @@
 //! checked: another one is named and left out, never guessed at. To support it, read it beside this one.
 
 use crate::json;
-use crate::model::{Names, Reading, CELL_SIDE};
+use crate::model::{Names, Reading, Wanted, CELL_SIDE};
 
 /// How a region's file starts: its magic, then its version.
 const ARCHIVE: &[u8] = b"JMCA\x01\x01";
@@ -55,6 +55,9 @@ impl<'a> Reader<'a> {
 #[derive(Drop)]
 struct Section<'a> {
     index: i32,
+    /// Which of the section's block states are air, and which state each block has, as two bytes.
+    air: Vec<bool>,
+    states: &'a [u8],
     palette: Vec<u8>,
     bits: u32,
     /// How many indexes a word holds.
@@ -63,7 +66,7 @@ struct Section<'a> {
 }
 
 impl<'a> Section<'a> {
-    fn read(index: i32, r: &mut Reader<'a>, names: &mut Names) -> Option<Section<'a>> {
+    fn read(index: i32, air: Vec<bool>, states: &'a [u8], r: &mut Reader<'a>, names: &mut Names) -> Option<Section<'a>> {
         let n = r.count(4)?;
         if n == 0 || n > BLOCKS {
             return None;
@@ -82,7 +85,7 @@ impl<'a> Section<'a> {
             return None;
         }
         let words = r.take(count.checked_mul(8)?)?;
-        Some(Section { index, palette, bits, each, words })
+        Some(Section { index, air, states, palette, bits, each, words })
     }
 
     /// The biome of the block at `at`: y × 256 + z × 16 + x.
@@ -98,8 +101,47 @@ impl<'a> Section<'a> {
     }
 }
 
-/// The surface biome of a chunk's 4×4 cells, row by row, from its unpacked snapshot.
-fn chunk_biomes(bytes: &[u8], names: &mut Names) -> Option<Vec<u8>> {
+impl<'a> Section<'a> {
+    fn is_air(&self, at: usize) -> bool {
+        let mut r = Reader { bytes: self.states, at: at.wrapping_mul(2) };
+        r.count(2).and_then(|state| self.air.get(state)).copied().unwrap_or(false)
+    }
+
+    /// The height in the section, from 0 to 15, of the highest cave floor in a column, which is what
+    /// a cave map shows. Where there is none, as in a tall cave, the section's middle.
+    fn floor(&self, column: usize) -> usize {
+        let mut above = false;
+        for y in (0..16usize).rev() {
+            let air = self.is_air(y.wrapping_mul(256).wrapping_add(column));
+            if above && !air {
+                return y;
+            }
+            above = air;
+        }
+        8
+    }
+}
+
+fn is_air(name: &[u8]) -> bool {
+    name == b"minecraft:air" || name == b"minecraft:cave_air" || name == b"minecraft:void_air"
+}
+
+/// A chunk's cell in its region, given the chunk's place there and the cell's in the chunk.
+fn cell_at(cx: usize, cz: usize, k: usize) -> usize {
+    let x = cx.wrapping_mul(4).wrapping_add(k % 4);
+    let z = cz.wrapping_mul(4).wrapping_add(k / 4);
+    z.wrapping_mul(CELL_SIDE).wrapping_add(x)
+}
+
+/// Whether anything is wanted of a chunk.
+fn asked(wanted: &[Wanted], cx: usize, cz: usize) -> bool {
+    wanted.iter().any(|w| {
+        w.slice.is_none() || (0..16usize).any(|k| w.shown.get(cell_at(cx, cz, k)).copied().unwrap_or(false))
+    })
+}
+
+/// Reads what is wanted of a chunk's 4×4 cells from its unpacked snapshot.
+fn chunk_biomes(bytes: &[u8], names: &mut Names, wanted: &mut Vec<Wanted>, cx: usize, cz: usize) -> Option<()> {
     let mut r = Reader { bytes, at: 0 };
     if r.take(5)? != SNAPSHOT {
         return None;
@@ -117,15 +159,16 @@ fn chunk_biomes(bytes: &[u8], names: &mut Names) -> Option<Vec<u8>> {
     for _ in 0..r.count(1)? {
         let index = i32::try_from(r.unsigned(1)?).ok()?;
         // The block states: a palette of names with properties, then 4096 two-byte indexes.
+        let mut air = Vec::new();
         for _ in 0..r.count(4)? {
-            r.text()?;
+            air.push(is_air(r.text()?));
             for _ in 0..r.count(1)? {
                 r.text()?;
                 r.text()?;
             }
         }
-        r.take(8192)?;
-        sections.push(Section::read(index, &mut r, names)?);
+        let states = r.take(8192)?;
+        sections.push(Section::read(index, air, states, &mut r, names)?);
     }
     // The height maps: which kind, then 256 heights, each the first block above the surface.
     let mut heights: Option<&[u8]> = None;
@@ -138,25 +181,39 @@ fn chunk_biomes(bytes: &[u8], names: &mut Names) -> Option<Vec<u8>> {
         }
     }
     let heights = heights?;
-    let mut out = Vec::new();
-    for cz in 0..4usize {
-        for cx in 0..4usize {
-            // The column in the middle of the cell.
-            let column = cz.wrapping_mul(4).wrapping_add(2).wrapping_mul(16).wrapping_add(cx.wrapping_mul(4)).wrapping_add(2);
-            let pair = heights.get(column.wrapping_mul(2)..)?.get(..2)?;
-            let y = i32::from(i16::from_be_bytes([*pair.first()?, *pair.get(1)?])).wrapping_sub(1);
-            let index = y.wrapping_shr(4).wrapping_sub(lowest);
-            let at = usize::try_from(y & 15).ok()?.wrapping_mul(256).wrapping_add(column);
-            let mut id = 0u8;
-            for section in sections.iter() {
-                if section.index == index {
-                    id = section.biome(at)?;
+    for k in 0..16usize {
+        // The column in the middle of the cell.
+        let column = (k / 4).wrapping_mul(4).wrapping_add(2).wrapping_mul(16).wrapping_add((k % 4).wrapping_mul(4)).wrapping_add(2);
+        let cell = cell_at(cx, cz, k);
+        for w in wanted.iter_mut() {
+            let id = match w.slice {
+                None => {
+                    let pair = heights.get(column.wrapping_mul(2)..)?.get(..2)?;
+                    let y = i32::from(i16::from_be_bytes([*pair.first()?, *pair.get(1)?])).wrapping_sub(1);
+                    let index = y.wrapping_shr(4).wrapping_sub(lowest);
+                    let at = usize::try_from(y & 15).ok()?.wrapping_mul(256).wrapping_add(column);
+                    match sections.iter().find(|s| s.index == index) {
+                        Some(section) => section.biome(at)?,
+                        None => 0,
+                    }
                 }
+                Some(n) => {
+                    if w.shown.get(cell).copied() != Some(true) {
+                        continue;
+                    }
+                    let index = i32::try_from(n).ok()?.wrapping_sub(lowest);
+                    let Some(section) = sections.iter().find(|s| s.index == index) else {
+                        continue;
+                    };
+                    section.biome(section.floor(column).wrapping_mul(256).wrapping_add(column))?
+                }
+            };
+            if let Some(slot) = w.cells.get_mut(cell) {
+                *slot = id;
             }
-            out.push(id);
         }
     }
-    Some(out)
+    Some(())
 }
 
 /// Which format a file or a chunk is in, if it isn't the known one.
@@ -179,8 +236,8 @@ fn stranger(bytes: &[u8], known: &[u8], what: &str) -> Option<String> {
     Some(format!("{} version {}", what, version))
 }
 
-/// Reads a region's file into its cells.
-pub fn read(file: &[u8], cells: &mut Vec<u8>, names: &mut Names, buffer: &mut Vec<u8>) -> Reading {
+/// Reads what is wanted of a region's file.
+pub fn read(file: &[u8], wanted: &mut Vec<Wanted>, names: &mut Names, buffer: &mut Vec<u8>) -> Reading {
     if let Some(format) = stranger(file, ARCHIVE, "JourneyMap chunk cache") {
         return Reading::Unknown(format);
     }
@@ -193,25 +250,17 @@ pub fn read(file: &[u8], cells: &mut Vec<u8>, names: &mut Names, buffer: &mut Ve
             let (Some(from), Some(length)) = (offsets.count(4), lengths.count(4)) else {
                 return Reading::Partly;
             };
-            if from == 0 || length == 0 {
+            if from == 0 || length == 0 || !asked(wanted, cx, cz) {
                 continue;
             }
             let Some(chunk) = unpack(file, from, length, buffer) else {
                 whole = false;
                 continue;
             };
-            let Some(ids) = chunk_biomes(chunk, names) else {
+            if chunk_biomes(chunk, names, wanted, cx, cz).is_none() {
                 whole = false;
                 if unknown.is_none() {
                     unknown = stranger(chunk, SNAPSHOT, "JourneyMap chunk snapshot");
-                }
-                continue;
-            };
-            for (k, &id) in ids.iter().enumerate() {
-                let x = cx.wrapping_mul(4).wrapping_add(k % 4);
-                let z = cz.wrapping_mul(4).wrapping_add(k / 4);
-                if let Some(cell) = cells.get_mut(z.wrapping_mul(CELL_SIDE).wrapping_add(x)) {
-                    *cell = id;
                 }
             }
         }
