@@ -2546,9 +2546,8 @@ pub async fn start() -> Result<(), JsValue> {
         listen(&target, "hashchange", true, move |_: web_sys::Event| {
             let hash = window().location().hash().unwrap_or_default();
             let mut a = app.borrow_mut();
-            if hash == a.last_hash {
-                return;
-            }
+            // Written again once there, without any view it named.
+            a.last_hash.clear();
             if let Some((x, z, s, view)) = parse_hash(&hash) {
                 let world = a.layers.get(a.current).map(|l| l.world.clone());
                 let layer = opening_layer(&a.layers, world.as_deref(), view.as_deref());
