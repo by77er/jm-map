@@ -85,3 +85,11 @@ game_test(
     game = "@minecraft_newest",
     scenario = "together",
 )
+
+# JourneyMap's tiles and this mod's uploads of the same made-up land, in the test's outputs. JourneyMap is
+# given as for `together`, and its settings with --test_env=JOURNEYMAP_SETTINGS=/a/folder
+game_test(
+    name = "reference",
+    game = "@minecraft_newest",
+    scenario = "reference",
+)

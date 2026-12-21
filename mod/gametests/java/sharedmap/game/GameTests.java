@@ -14,11 +14,14 @@ import sharedmap.testkit.FakeMapServer;
 public final class GameTests implements FabricClientGameTest {
   private static final Map<String, BiConsumer<Player, FakeMapServer>> SCENARIOS =
       Map.of(
+          "quitting", Quitting::quit,
+          "started_again", Quitting::startAgain,
           "basics", Basics::run,
           "caves", CavesOnly::run,
           "worlds", Worlds::run,
           "leaving", Leaving::run,
           "together", Together::run,
+          "reference", Reference::run,
           "refusals", (player, _) -> EveryRefusal.run(player),
           "live", (player, _) -> Live.run(player));
 

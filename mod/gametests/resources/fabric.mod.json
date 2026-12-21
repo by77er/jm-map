@@ -3,7 +3,10 @@
   "id": "sharedmap-tests",
   "version": "${version}",
   "environment": "client",
-  "entrypoints": { "fabric-client-gametest": ["sharedmap.game.GameTests"] },
+  "entrypoints": {
+    "fabric-client-gametest": ["sharedmap.game.GameTests"],
+    "preLaunch": ["sharedmap.game.Reference"]
+  },
   "mixins": ["sharedmap-tests.mixins.json"],
   "depends": { "minecraft": "*", "fabricloader": "*", "sharedmap": "*" }
 }

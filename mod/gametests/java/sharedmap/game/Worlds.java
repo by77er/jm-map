@@ -1,8 +1,11 @@
 package sharedmap.game;
 
+import java.io.IOException;
+import java.lang.management.ManagementFactory;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.stream.IntStream;
 import net.fabricmc.fabric.api.client.gametest.v1.context.TestDedicatedServerContext;
 import sharedmap.format.Body;
 import sharedmap.format.Chunk;
@@ -43,6 +46,8 @@ final class Worlds {
           got.layers(Dimension.END).allMatch(Received::isSurface), "only the surface of the End");
       sizes(got);
       travel(player, server, got);
+      awayFromTheMap(player, server, map, got);
+      memory(got);
     }
   }
 
@@ -78,5 +83,54 @@ final class Worlds {
     player.until("the last place arrives", () -> player.allArrived(got));
     Player.LOG.info("MEASURED {} chunks arrived from the journey", got.count() - before);
     CompareLand.check(server, got);
+  }
+
+  /** As above with the map server away, so that everything goes to disk. */
+  private static void awayFromTheMap(
+      Player player, TestDedicatedServerContext server, FakeMapServer map, Received got) {
+    map.goAway();
+    Meter.GAME_THREAD.reset();
+    for (int i = 0; i < 40; i++) {
+      server.runCommand("tp @a " + i * 100 + " 150 2000");
+      player.game().waitTicks(20);
+    }
+    player.measured("travelling with the map server away");
+    player.until("it is on disk", Player::isStoredOnDisk);
+    player.game().waitTicks(600);
+    Player.LOG.info(
+        "MEASURED {} chunks waiting, {} bytes on disk",
+        Player.status().waiting(),
+        Player.status().diskBytes());
+    Basics.comeBack(map);
+    Player.mod().courier().askNow();
+    player.until("the last place arrives", () -> player.allArrived(got));
+  }
+
+  /**
+   * What chunks take in memory: many times the same ones, so that the game's own use is lost in it.
+   */
+  private static void memory(Received got) {
+    List<Chunk> some = got.in(Dimension.OVERWORLD).limit(Body.MOST_CHUNKS).toList();
+    byte[] packed = new Body(Dimension.OVERWORLD, some).packed();
+    long before = heap();
+    List<Body> copies =
+        IntStream.range(0, 100)
+            .mapToObj(_ -> {
+              try {
+                return Body.unpack(packed);
+              } catch (IOException e) {
+                throw new AssertionError(e);
+              }
+            })
+            .toList();
+    long after = heap();
+    Player.LOG.info(
+        "MEASURED a chunk takes {} bytes in memory",
+        (after - before) / (copies.size() * (long) some.size()));
+  }
+
+  private static long heap() {
+    System.gc();
+    return ManagementFactory.getMemoryMXBean().getHeapMemoryUsage().getUsed();
   }
 }
