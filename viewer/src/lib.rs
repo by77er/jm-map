@@ -36,6 +36,13 @@ const THUMB_UP: u32 = 2;
 // How long the map has to hold still before the address and the biome list follow it.
 const SETTLE_MS: f64 = 150.0;
 const FADE_MS: f64 = 300.0;
+// How long a player's marker takes to fade in or out.
+const PLAYER_FADE_MS: f64 = 600.0;
+// Faster than this, in blocks a second, a player didn't walk, ride or fly there: the marker jumps.
+const JUMP_SPEED: f64 = 60.0;
+// The longest a move takes: a bit more than the mod waits between two places while one moves.
+const MOVE_MS: f64 = 3500.0;
+const PLAYER_COLOR: &str = "#4ad3ff";
 const FLY_MS: f64 = 650.0;
 // How many patches a biome search lists at a time.
 const PATCHES: usize = 20;
@@ -281,6 +288,56 @@ struct TileEvent {
     v: u64,
     #[serde(default)]
     gone: bool,
+}
+
+// Where a player is, from the live stream; or that their marker is gone.
+#[derive(Deserialize)]
+struct PlayerEvent {
+    id: String,
+    #[serde(default)]
+    dimension: String,
+    #[serde(default)]
+    x: f64,
+    #[serde(default)]
+    z: f64,
+    #[serde(default)]
+    yaw: f64,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    gone: bool,
+}
+
+// A player's marker, moving from where it was to where it was last said to be.
+struct Player {
+    name: Option<String>,
+    dim: Dim,
+    // x, z and heading in degrees, at the start and the end of the move.
+    from: [f64; 3],
+    to: [f64; 3],
+    start: f64,
+    // How long the move takes: about as long as it was since the one before.
+    dur: f64,
+    born: f64,
+    gone_at: Option<f64>,
+}
+
+impl Player {
+    fn at(&self, t: f64) -> [f64; 3] {
+        let k = if self.dur > 0.0 { ((t - self.start) / self.dur).clamp(0.0, 1.0) } else { 1.0 };
+        [0, 1, 2].map(|i| self.from[i] + (self.to[i] - self.from[i]) * k)
+    }
+
+    // How solid it is: it fades in when it comes, and out when it goes.
+    fn alpha(&self, t: f64) -> f64 {
+        let in_ = ((t - self.born) / PLAYER_FADE_MS).clamp(0.0, 1.0);
+        let out = self.gone_at.map(|g| 1.0 - ((t - g) / PLAYER_FADE_MS).clamp(0.0, 1.0)).unwrap_or(1.0);
+        in_.min(out)
+    }
+
+    fn still(&self, t: f64) -> bool {
+        t >= self.start + self.dur && t >= self.born + PLAYER_FADE_MS && self.gone_at.is_none()
+    }
 }
 
 #[derive(Deserialize, Clone)]
@@ -634,6 +691,10 @@ struct App {
     // The view left by the last switch between dimensions, and the one arrived at, to go back to
     // exactly if nothing moved in between.
     switched: Option<(Dim, [f64; 3], [f64; 3])>,
+    // Players' markers, by an id that names nobody.
+    players: HashMap<String, Player>,
+    // Whether a marker moved in the last frame, so that the frame after the move gets drawn too.
+    players_moved: bool,
 }
 
 fn window() -> web_sys::Window {
@@ -1386,6 +1447,8 @@ impl App {
             self.markers.push(Marker { sx, sy, place: i });
         }
 
+        self.draw_players();
+
         // The name of the one under the pointer. A selected one has its popup.
         let named = self.hovered.filter(|&i| Some(i) != self.selected);
         if let Some(m) = named.and_then(|i| self.markers.iter().find(|m| m.place == i)) {
@@ -1404,6 +1467,106 @@ impl App {
             ctx.set_fill_style_str("#f3f5fa");
             let _ = ctx.fill_text(&name, x + pad, m.sy + 0.5 * d);
         }
+    }
+
+    // Players' markers in the dimension on show: a dot with a point for the way they face, and the
+    // name for signed-in viewers.
+    fn draw_players(&self) {
+        let (w, h) = self.size();
+        let d = dpr();
+        let t = now();
+        let ctx = &self.ctx;
+        // A map without land yet shows where the Overworld would be.
+        let here = Some(self.layers.get(self.current).map(|l| l.dim).unwrap_or(Dim::Overworld));
+        let mut shown = Vec::new();
+        for (id, p) in self.players.iter() {
+            if Some(p.dim) != here {
+                continue;
+            }
+            let [x, z, yaw] = p.at(t);
+            let alpha = p.alpha(t);
+            shown.push(format!("{}:{:.2},{:.2},{:.1},{:.2}", id, x, z, yaw, alpha));
+            let (sx, sy) = self.to_screen(x, z);
+            if sx < -60.0 || sy < -60.0 || sx > w + 60.0 || sy > h + 60.0 || alpha <= 0.0 {
+                continue;
+            }
+            ctx.save();
+            ctx.set_global_alpha(alpha);
+            // 0 is south and 90 west: on the map, south is down.
+            let a = yaw.to_radians();
+            let (dx, dy) = (-a.sin(), a.cos());
+            let (r, tip) = (7.0 * d, 15.0 * d);
+            shadow(ctx, true, d);
+            ctx.begin_path();
+            ctx.move_to(sx + dx * tip, sy + dy * tip);
+            ctx.line_to(sx - dy * r * 0.9, sy + dx * r * 0.9);
+            ctx.line_to(sx + dy * r * 0.9, sy - dx * r * 0.9);
+            ctx.close_path();
+            ctx.set_fill_style_str(EDGE);
+            ctx.fill();
+            ctx.begin_path();
+            let _ = ctx.arc(sx, sy, r, 0.0, std::f64::consts::TAU);
+            ctx.set_fill_style_str(EDGE);
+            ctx.fill();
+            shadow(ctx, false, d);
+            ctx.begin_path();
+            let _ = ctx.arc(sx, sy, r - 2.0 * d, 0.0, std::f64::consts::TAU);
+            ctx.set_fill_style_str(PLAYER_COLOR);
+            ctx.fill();
+            if let Some(name) = &p.name {
+                ctx.set_font(&format!("600 {}px ui-sans-serif, system-ui, sans-serif", (12.0 * d).round()));
+                ctx.set_text_baseline("middle");
+                ctx.set_text_align("center");
+                let y = sy - r - 12.0 * d;
+                ctx.set_line_width(3.0 * d);
+                ctx.set_stroke_style_str("rgba(16,18,25,0.85)");
+                let _ = ctx.stroke_text(name, sx, y);
+                ctx.set_fill_style_str("#f3f5fa");
+                let _ = ctx.fill_text(name, sx, y);
+            }
+            ctx.restore();
+        }
+        // For tests: what is drawn, in blocks.
+        shown.sort();
+        let _ = self.overlay.set_attribute("data-players", &shown.join(";"));
+    }
+
+    // Where a player is now, or that they are gone.
+    fn player_changed(&mut self, e: PlayerEvent) {
+        let t = now();
+        if e.gone {
+            if let Some(p) = self.players.get_mut(&e.id) {
+                p.gone_at.get_or_insert(t);
+            }
+            return;
+        }
+        let dim = dimension_of(&e.dimension);
+        let to = [e.x + 0.5, e.z + 0.5, e.yaw];
+        let keep = match self.players.get(&e.id) {
+            Some(p) if p.gone_at.is_none() && p.dim == dim => {
+                let cur = p.at(t);
+                let gap = (t - p.start).clamp(300.0, MOVE_MS);
+                let far = ((to[0] - cur[0]).powi(2) + (to[1] - cur[1]).powi(2)).sqrt();
+                (far / (gap / 1000.0) <= JUMP_SPEED).then_some((cur, gap, p.born))
+            }
+            _ => None,
+        };
+        let player = match keep {
+            Some((cur, gap, born)) => {
+                // The short way round.
+                let turn = (to[2] - cur[2]).rem_euclid(360.0);
+                let turn = if turn > 180.0 { turn - 360.0 } else { turn };
+                Player { name: e.name, dim, from: cur, to: [to[0], to[1], cur[2] + turn], start: t, dur: gap, born, gone_at: None }
+            }
+            None => {
+                let born = match self.players.get(&e.id) {
+                    Some(p) if p.gone_at.is_none() => p.born,
+                    _ => t,
+                };
+                Player { name: e.name, dim, from: to, to, start: t, dur: 0.0, born, gone_at: None }
+            }
+        };
+        self.players.insert(e.id, player);
     }
 
     // Recomputes what to pin for the current layer and the toggles.
@@ -2352,6 +2515,16 @@ impl App {
             Some((_, start)) => now() - start < FADE_MS,
             None => false,
         };
+        let t = now();
+        let moving = self.players.values().any(|p| !p.still(t));
+        if !self.dirty && self.fading_from.is_none() && (moving || self.players_moved) {
+            self.players_moved = moving;
+            self.players.retain(|_, p| p.alpha(t) > 0.0 || p.gone_at.is_none());
+            self.draw_overlay();
+            self.place_popup();
+            return;
+        }
+        self.players_moved = moving;
         // A fade that just ended needs one more frame, without the old layer.
         if !self.dirty && self.fading_from.is_none() {
             if self.drawn_at.is_some_and(|at| now() - at >= SETTLE_MS) {
@@ -2575,6 +2748,8 @@ pub async fn start() -> Result<(), JsValue> {
         last_view: HashMap::new(),
         last_slice: HashMap::new(),
         switched: None,
+        players: HashMap::new(),
+        players_moved: false,
         loading_shown: false,
     }));
     let few = app.borrow().few();
@@ -3079,6 +3254,29 @@ fn listen_live(app: &Rc<RefCell<App>>) {
     };
     let _ = source.add_event_listener_with_callback("biomes", on_biomes.as_ref().unchecked_ref());
     on_biomes.forget();
+    let on_player = {
+        let app = app.clone();
+        Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |e: web_sys::MessageEvent| {
+            let Some(text) = e.data().as_string() else { return };
+            let Ok(event) = serde_json::from_str::<PlayerEvent>(&text) else { return };
+            app.borrow_mut().player_changed(event);
+        })
+    };
+    let _ = source.add_event_listener_with_callback("player", on_player.as_ref().unchecked_ref());
+    on_player.forget();
+    // After a reconnect the server sends every marker again; one it doesn't send is gone.
+    let on_open = {
+        let app = app.clone();
+        Closure::<dyn FnMut(web_sys::Event)>::new(move |_: web_sys::Event| {
+            let mut a = app.borrow_mut();
+            let t = now();
+            for p in a.players.values_mut() {
+                p.gone_at.get_or_insert(t);
+            }
+        })
+    };
+    let _ = source.add_event_listener_with_callback("open", on_open.as_ref().unchecked_ref());
+    on_open.forget();
     // The page keeps the stream for as long as it's open.
     std::mem::forget(source);
 }
