@@ -1,6 +1,6 @@
 //! Takes uploads over HTTP: /api/contribute/v1, as map-mod's PROTOCOL.md has it. This is the only
 //! part of the server that takes anything in, and all it does with a body is check it and hand it
-//! to uploads.rt. A key is checked before the body is read, and every limit before memory is used.
+//! to uploads.rt, or for where a player is, to players.rt. A key is checked before the body is read, and every limit before memory is used.
 //! The bytes themselves are read and written by net.rt.
 
 use std::collections::HashMap;
@@ -14,6 +14,8 @@ use crate::clock;
 use crate::friends;
 use crate::json;
 use crate::log;
+use crate::players;
+use crate::players::Players;
 use crate::net::{Order, Seat, Then, Upload};
 use crate::store::Store;
 use crate::uploads;
@@ -23,6 +25,9 @@ use crate::uploads::Taken;
 /// MAX_UNPACKED of memory, and about as much again for what it unpacks to. It is also less than the
 /// workers there are, so that uploads never hold up the map.
 pub const MAX_ARRIVING: usize = 3;
+/// The same for where players are, which are small. They have seats of their own, so that uploads
+/// never hold them up.
+const MAX_PLACING: usize = 8;
 
 /// Something that refills with time: `most` at once, then one every `every` milliseconds.
 #[derive(Drop, Clone, Copy)]
@@ -62,6 +67,7 @@ struct Asked {
 pub struct Limits {
     asked: Mutex<Asked>,
     arriving: Arc<AtomicUsize>,
+    placing: Arc<AtomicUsize>,
 }
 
 impl Limits {
@@ -69,18 +75,28 @@ impl Limits {
         Limits {
             asked: Mutex::new(Asked { keys: HashMap::new(), failed: Bucket { left: 0, filled: 0 } }),
             arriving: Arc::new(AtomicUsize::new(0)),
+            placing: Arc::new(AtomicUsize::new(0)),
         }
     }
 
     /// Takes one of a friend's requests, or gives how many seconds to wait.
     fn ask(&self, friend: &str, now: i64) -> Option<i64> {
+        self.take(String::from(friend), now, 20, 1000)
+    }
+
+    /// The same for where a player is, which has a limit of its own: 40 a minute.
+    fn ask_place(&self, friend: &str, now: i64) -> Option<i64> {
+        self.take(format!("{} place", friend), now, 10, 1500)
+    }
+
+    fn take(&self, key: String, now: i64, most: i64, every: i64) -> Option<i64> {
         let mut asked = self.asked.lock();
-        let mut bucket = match asked.keys.get(friend) {
+        let mut bucket = match asked.keys.get(key.as_str()) {
             Some(&b) => b,
-            None => Bucket { left: 20, filled: now },
+            None => Bucket { left: most, filled: now },
         };
-        let wait = bucket.take(now, 20, 1000);
-        asked.keys.insert(String::from(friend), bucket);
+        let wait = bucket.take(now, most, every);
+        asked.keys.insert(key, bucket);
         wait
     }
 
@@ -112,8 +128,10 @@ fn written(answer: &Answer) -> Vec<u8> {
     let mut out = Vec::new();
     json::raw(&mut out, "HTTP/1.1 ");
     json::raw(&mut out, answer.status);
-    json::raw(&mut out, "\r\nContent-Type: application/json\r\nContent-Length: ");
-    json::int(&mut out, i64::try_from(answer.body.len()).unwrap_or(0));
+    if answer.status != "204 No Content" {
+        json::raw(&mut out, "\r\nContent-Type: application/json\r\nContent-Length: ");
+        json::int(&mut out, i64::try_from(answer.body.len()).unwrap_or(0));
+    }
     if answer.wait > 0 {
         json::raw(&mut out, "\r\nRetry-After: ");
         json::int(&mut out, answer.wait);
@@ -125,8 +143,8 @@ fn written(answer: &Answer) -> Vec<u8> {
 
 #[unconfined]
 fn send(stream: TcpStream, answer: &Answer, then: Then) -> Order {
-    // Never the key, the server or the friend.
-    log::note(format!("{} (upload)", answer.status).as_str());
+    // Never the key, the server, the friend or where they are.
+    log::note(format!("{} (contribute)", answer.status).as_str());
     Order::Send(stream, written(answer), then)
 }
 
@@ -148,20 +166,34 @@ enum Next {
     Answer(Answer),
     /// Read this many bytes of chunks, from this friend and of this server.
     Body(String, String, usize),
+    /// The same for where the friend is.
+    Place(String, String, usize),
 }
 
 /// Answers a request, or has its body read. `start` is what of the body came with the head.
 #[unconfined]
-pub fn handle(dir: &Store, limits: &Limits, request: &Request, start: Vec<u8>, stream: TcpStream) -> Order {
+pub fn handle(dir: &Store, limits: &Limits, players: &Players, request: &Request, start: Vec<u8>, stream: TcpStream) -> Order {
     let has_body = request.chunked
         || match request.length {
             Some(l) => l != b"0",
             None => false,
         };
-    match decide(dir, limits, request) {
+    match decide(dir, limits, players, request) {
         Next::Answer(answer) => send(stream, &answer, if has_body { Then::Leave } else { Then::Close }),
+        // Such a small body has nearly always come with the head.
+        Next::Place(friend, server, length) if start.len() == length => {
+            let answer = place(dir, players, friend.as_str(), server.as_str(), &start);
+            send(stream, &answer, Then::Close)
+        }
+        Next::Place(friend, server, length) => match Seat::take(&limits.placing, MAX_PLACING) {
+            Some(seat) => Order::Read(stream, Upload { friend, server, seat, place: true }, start, length),
+            None => {
+                let answer = refuse("429 Too Many Requests", "slow_down", "The server is busy.", 2);
+                send(stream, &answer, Then::Leave)
+            }
+        },
         Next::Body(friend, server, length) => match Seat::take(&limits.arriving, MAX_ARRIVING) {
-            Some(seat) => Order::Read(stream, Upload { friend, server, seat }, start, length),
+            Some(seat) => Order::Read(stream, Upload { friend, server, seat, place: false }, start, length),
             None => {
                 let answer = refuse("429 Too Many Requests", "slow_down", "The server is busy with other uploads.", 2);
                 send(stream, &answer, Then::Leave)
@@ -186,7 +218,7 @@ fn digits(b: &[u8]) -> Option<usize> {
 
 /// Everything that is settled before any of the body is read.
 #[unconfined]
-fn decide(dir: &Store, limits: &Limits, request: &Request) -> Next {
+fn decide(dir: &Store, limits: &Limits, players: &Players, request: &Request) -> Next {
     let settings = friends::settings(dir);
     let friend = match request.authorization {
         Some(a) => friends::check(dir, a),
@@ -210,7 +242,8 @@ fn decide(dir: &Store, limits: &Limits, request: &Request) -> Next {
             Some(wait) => refuse("429 Too Many Requests", "slow_down", "Too many wrong keys. Please wait.", wait),
         });
     };
-    if let Some(wait) = limits.ask(friend.id.as_str(), now) {
+    let wait = if path == b"position" { limits.ask_place(friend.id.as_str(), now) } else { limits.ask(friend.id.as_str(), now) };
+    if let Some(wait) = wait {
         return Next::Answer(refuse("429 Too Many Requests", "slow_down", "Too many requests. Please wait.", wait));
     }
     // `hello` may leave the server out, and look for it in the answer.
@@ -248,14 +281,19 @@ fn decide(dir: &Store, limits: &Limits, request: &Request) -> Next {
         json::int(&mut body, i64::try_from(batch::MAX_BODY).unwrap_or(0));
         json::raw(&mut body, ",\"maxChunks\":");
         json::int(&mut body, i64::try_from(batch::MAX_CHUNKS).unwrap_or(0));
-        json::raw(&mut body, "}");
+        json::raw(&mut body, ",\"features\":[\"position\"]}");
         return Next::Answer(Answer { status: "200 OK", wait: 0, body });
     }
-    if path != b"chunks" {
+    let position = path == b"position";
+    if path != b"chunks" && !position {
         return Next::Answer(refuse("404 Not Found", "not_found", "There is nothing here.", 0));
     }
+    if position && request.method == b"DELETE" {
+        players.forget(friend.id.as_str());
+        return Next::Answer(Answer { status: "204 No Content", wait: 0, body: Vec::new() });
+    }
     if request.method != b"POST" {
-        return Next::Answer(refuse("405 Method Not Allowed", "bad_method", "Use POST here.", 0));
+        return Next::Answer(refuse("405 Method Not Allowed", "bad_method", if position { "Use POST or DELETE here." } else { "Use POST here." }, 0));
     }
     let length = match request.length {
         Some(l) if !request.chunked => digits(l),
@@ -264,28 +302,38 @@ fn decide(dir: &Store, limits: &Limits, request: &Request) -> Next {
     let Some(length) = length else {
         return Next::Answer(refuse("411 Length Required", "length_required", "The body needs a Content-Length.", 0));
     };
+    let server = match request.server.map(|w| std::str::from_utf8(w)) {
+        Some(Ok(w)) => String::from(w),
+        _ => String::new(),
+    };
+    if position {
+        if length > players::MAX_BODY {
+            return Next::Answer(refuse("413 Content Too Large", "too_big", "The body is too large.", 0));
+        }
+        if request.encoding.is_some() {
+            return Next::Answer(refuse("400 Bad Request", "bad_body", "Send the place as plain JSON.", 0));
+        }
+        return Next::Place(friend.id, server, length);
+    }
     if length > batch::MAX_BODY {
         return Next::Answer(refuse("413 Content Too Large", "too_big", "The body is too large.", 0));
     }
     if request.encoding != Some(b"gzip") {
         return Next::Answer(refuse("400 Bad Request", "bad_body", "The body must be gzip.", 0));
     }
-    let server = match request.server.map(|w| std::str::from_utf8(w)) {
-        Some(Ok(w)) => String::from(w),
-        _ => String::new(),
-    };
     Next::Body(friend.id, server, length)
 }
 
 /// Takes an upload whose body has come, or hasn't in time, and says whether something waits to be
 /// merged now.
 #[unconfined]
-pub fn arrive(dir: &Store, upload: &Upload, body: Option<Vec<u8>>, stream: TcpStream) -> (Order, bool) {
+pub fn arrive(dir: &Store, players: &Players, upload: &Upload, body: Option<Vec<u8>>, stream: TcpStream) -> (Order, bool) {
     let (answer, whole) = match body {
+        Some(body) if upload.place => (place(dir, players, upload.friend.as_str(), upload.server.as_str(), &body), true),
         Some(body) => (store(dir, upload.friend.as_str(), upload.server.as_str(), &body), true),
         None => (refuse("503 Service Unavailable", "incomplete", "The body didn't come whole. Please send it again.", 0), false),
     };
-    let new = whole && answer.status == "200 OK";
+    let new = whole && !upload.place && answer.status == "200 OK";
     (send(stream, &answer, if whole { Then::Close } else { Then::Leave }), new)
 }
 
@@ -293,6 +341,23 @@ pub fn arrive(dir: &Store, upload: &Upload, body: Option<Vec<u8>>, stream: TcpSt
 #[unconfined]
 fn welcome(dir: &Store, friend: &str) -> bool {
     friends::settings(dir).open && friends::list(dir).iter().any(|f| f.active && f.id.as_str() == friend)
+}
+
+/// Notes where a friend is.
+#[unconfined]
+fn place(dir: &Store, players: &Players, friend: &str, server: &str, body: &[u8]) -> Answer {
+    let place = match players::read(body) {
+        Ok(place) => place,
+        Err(why) => return refuse("400 Bad Request", "bad_body", why, 0),
+    };
+    if !welcome(dir, friend) {
+        return refuse("401 Unauthorized", "bad_key", "This key doesn't work.", 0);
+    }
+    if !friends::takes(dir, server.as_bytes()) {
+        return refuse("403 Forbidden", "wrong_world", "This map doesn't take land of this server.", 0);
+    }
+    players.set(friend, server, place, clock::now());
+    Answer { status: "204 No Content", wait: 0, body: Vec::new() }
 }
 
 #[unconfined]

@@ -80,10 +80,21 @@ struct Reader<'a> {
     bytes: &'a [u8],
     at: usize,
     depth: usize,
+    /// Refuse numbers with a fraction or an exponent, rather than round them down.
+    strict: bool,
 }
 
 pub fn parse(bytes: &[u8]) -> Option<Value> {
-    let mut r = Reader { bytes, at: 0, depth: 0 };
+    read(bytes, false)
+}
+
+/// The same, but every number must be whole, without a fraction or an exponent.
+pub fn parse_whole(bytes: &[u8]) -> Option<Value> {
+    read(bytes, true)
+}
+
+fn read(bytes: &[u8], strict: bool) -> Option<Value> {
+    let mut r = Reader { bytes, at: 0, depth: 0, strict };
     // Skip a UTF-8 byte order mark.
     if bytes.starts_with(b"\xEF\xBB\xBF") {
         r.at = 3;
@@ -94,6 +105,12 @@ pub fn parse(bytes: &[u8]) -> Option<Value> {
 }
 
 impl<'a> Reader<'a> {
+    /// Whether a fraction or an exponent follows.
+    fn digits_end(&self) -> bool {
+        let c = self.peek();
+        c == Some(b'.') || c == Some(b'e') || c == Some(b'E')
+    }
+
     fn peek(&self) -> Option<u8> {
         self.bytes.get(self.at).copied()
     }
@@ -221,6 +238,9 @@ impl<'a> Reader<'a> {
         let mut whole: i64 = 0;
         for &c in self.bytes.get(start..self.at)?.iter().take(15) {
             whole = whole.wrapping_mul(10).wrapping_add(i64::from(c.wrapping_sub(b'0')));
+        }
+        if self.strict && (self.digits_end() || self.at.saturating_sub(start) > 15) {
+            return None;
         }
         let mut fraction = false;
         if self.peek() == Some(b'.') {

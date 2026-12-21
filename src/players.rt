@@ -1,0 +1,148 @@
+//! Where players are, as their mods say: map-mod's PROTOCOL.md, "Player markers". Each friend has at
+//! most one place, the last one sent. It is only ever in memory: never on disk and never in a log.
+//!
+//! These are plain functions that know nothing of HTTP, so that another way of asking can call them
+//! too. receive.rt and main.rt do the HTTP.
+
+use std::sync::Mutex;
+
+use crate::friends;
+use crate::json;
+use crate::sha256;
+use crate::store::Store;
+
+/// A place counts for this long after it was sent, in milliseconds. The mod sends one at least every
+/// 10 seconds.
+pub const FOR: i64 = 20_000;
+/// The longest body that says where a player is.
+pub const MAX_BODY: usize = 512;
+/// The game's world border.
+const EDGE: i64 = 30_000_000;
+
+#[derive(Drop, Clone)]
+pub struct Place {
+    pub dimension: &'static str,
+    pub x: i64,
+    pub y: i64,
+    pub z: i64,
+    /// Whole degrees, 0 to 359: 0 south, 90 west, as in the game.
+    pub yaw: i64,
+    /// For everybody to see, not only signed-in people.
+    pub everybody: bool,
+}
+
+#[derive(Drop, Clone)]
+pub struct Marker {
+    pub friend: String,
+    /// The code of the server or Realm.
+    pub server: String,
+    pub place: Place,
+    /// When it came, in milliseconds since 1970.
+    pub at: i64,
+}
+
+#[derive(Drop)]
+pub struct Players {
+    markers: Mutex<Vec<Marker>>,
+    /// New at each start, so that a marker's id says nothing about whose it is.
+    salt: Vec<u8>,
+}
+
+/// Reads a body that says where a player is, or says what is wrong with it.
+pub fn read(body: &[u8]) -> Result<Place, &'static str> {
+    if body.len() > MAX_BODY {
+        return Err("It is too long.");
+    }
+    let Some(value) = json::parse_whole(body) else {
+        return Err("It isn't JSON.");
+    };
+    let dimension = match value.get("dimension").and_then(|d| d.text()) {
+        Some("minecraft:overworld") => "minecraft:overworld",
+        Some("minecraft:the_nether") => "minecraft:the_nether",
+        Some("minecraft:the_end") => "minecraft:the_end",
+        _ => return Err("The dimension is none of minecraft:overworld, minecraft:the_nether and minecraft:the_end."),
+    };
+    let whole = |key: &str, low: i64, high: i64| value.get(key).and_then(|v| v.num()).filter(|&n| n >= low && n <= high);
+    let (Some(x), Some(y), Some(z), Some(yaw)) =
+        (whole("x", -EDGE, EDGE), whole("y", -2048, 2047), whole("z", -EDGE, EDGE), whole("yaw", 0, 359))
+    else {
+        return Err("x, y, z and yaw must be whole numbers in range.");
+    };
+    let everybody = match value.get("everybody") {
+        None => false,
+        Some(json::Value::Bool(b)) => *b,
+        Some(_) => return Err("everybody must be true or false."),
+    };
+    Ok(Place { dimension, x, y, z, yaw, everybody })
+}
+
+impl Players {
+    #[unconfined]
+    pub fn new() -> Players {
+        Players { markers: Mutex::new(Vec::new()), salt: friends::random(16).unwrap_or(Vec::new()) }
+    }
+
+    /// The id that a friend's marker has on the page, which can't be traced back to them.
+    pub fn id_of(&self, friend: &str) -> String {
+        let mut text = self.salt.clone();
+        text.extend_from_slice(friend.as_bytes());
+        let hash = sha256::hash(&text);
+        sha256::hex(hash.get(..6).unwrap_or(&[]))
+    }
+
+    /// Notes where a friend is now, on a server.
+    pub fn set(&self, friend: &str, server: &str, place: Place, now: i64) {
+        let mut markers = self.markers.lock();
+        markers.retain(|m| m.friend.as_str() != friend && now.saturating_sub(m.at) < FOR);
+        markers.push(Marker { friend: String::from(friend), server: String::from(server), place, at: now });
+    }
+
+    /// Takes a friend's marker away.
+    pub fn forget(&self, friend: &str) {
+        self.markers.lock().retain(|m| m.friend.as_str() != friend);
+    }
+
+    /// The markers that count now: sent lately, by a friend whose key still works, from a server
+    /// that is on the list and on, while uploads are taken.
+    #[unconfined]
+    pub fn now(&self, dir: &Store, now: i64) -> Vec<Marker> {
+        let mut markers = self.markers.lock().clone();
+        markers.retain(|m| now.saturating_sub(m.at) < FOR);
+        if markers.is_empty() || !friends::settings(dir).open {
+            return Vec::new();
+        }
+        let friends = friends::list(dir);
+        markers.retain(|m| friends.iter().any(|f| f.active && f.id == m.friend) && friends::takes(dir, m.server.as_bytes()));
+        markers
+    }
+}
+
+/// All markers that count now, with each friend's name and server's name, as JSON: for the owner
+/// alone, on this machine.
+#[unconfined]
+pub fn for_owner(players: &Players, dir: &Store, now: i64) -> Vec<u8> {
+    let friends = friends::list(dir);
+    let servers = friends::servers(dir);
+    let mut out = Vec::new();
+    json::raw(&mut out, "[");
+    for (i, m) in players.now(dir, now).iter().enumerate() {
+        json::raw(&mut out, if i == 0 { "\n{\"name\":" } else { ",\n{\"name\":" });
+        let name = friends.iter().find(|f| f.id == m.friend).map(|f| f.name.clone()).unwrap_or(String::new());
+        json::quote(&mut out, name.as_str());
+        json::raw(&mut out, ",\"server\":");
+        let server = servers.iter().find(|s| s.code == m.server).map(|s| s.name.clone()).unwrap_or(String::new());
+        json::quote(&mut out, server.as_str());
+        json::raw(&mut out, ",\"dimension\":");
+        json::quote(&mut out, m.place.dimension);
+        for (key, n) in [(",\"x\":", m.place.x), (",\"y\":", m.place.y), (",\"z\":", m.place.z), (",\"yaw\":", m.place.yaw)] {
+            json::raw(&mut out, key);
+            json::int(&mut out, n);
+        }
+        json::raw(&mut out, if m.place.everybody { ",\"everybody\":true" } else { ",\"everybody\":false" });
+        json::raw(&mut out, ",\"age\":");
+        json::int(&mut out, now.saturating_sub(m.at));
+        json::raw(&mut out, "}");
+    }
+    json::raw(&mut out, "\n]\n");
+    out
+}

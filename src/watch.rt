@@ -5,6 +5,13 @@
 //!                  and "gone":true if the tile was taken away
 //!   event: places  data: {}          the screenshot log changed
 //!   event: biomes  data: {}          the biome index changed
+//!   event: player  data: {"id":"…","dimension":"minecraft:…","x":X,"y":Y,"z":Z,"yaw":DEGREES}
+//!                  where a player is now, with "name" for signed-in viewers; or
+//!                  {"id":"…","gone":true} once it no longer counts or may no longer be seen
+//!
+//! A viewer who isn't signed in only gets the markers meant for everybody, and no names. A player's
+//! marker goes out at most once a second, and only when it moved. A new stream gets all that it may
+//! see at once.
 //!
 //! The drawers tell the map which tiles they changed, so nothing goes looking for those. One thread,
 //! here, passes that on every second. net.rt sends the events.
@@ -20,6 +27,9 @@ use crate::json;
 use crate::map::{Map, Tile};
 use crate::model;
 use crate::net::{Net, Order};
+use crate::players::{Marker, Players};
+use crate::store::Store;
+use crate::friends;
 
 /// When the file last changed, in milliseconds since 1970, or 0 if that can't be told.
 #[unconfined]
@@ -51,13 +61,105 @@ fn event(out: &mut Vec<u8>, tile: &Tile, when: i64, gone: bool) {
     json::raw(out, if gone { ",\"gone\":true}\n\n" } else { "}\n\n" });
 }
 
+/// One marker as an event. Names are only for signed-in viewers.
+fn player(out: &mut Vec<u8>, id: &str, m: &Marker, name: Option<&str>) {
+    json::raw(out, "event: player\ndata: {\"id\":");
+    json::quote(out, id);
+    json::raw(out, ",\"dimension\":");
+    json::quote(out, m.place.dimension);
+    for (key, n) in [(",\"x\":", m.place.x), (",\"y\":", m.place.y), (",\"z\":", m.place.z), (",\"yaw\":", m.place.yaw)] {
+        json::raw(out, key);
+        json::int(out, n);
+    }
+    if let Some(name) = name {
+        json::raw(out, ",\"name\":");
+        json::quote(out, name);
+    }
+    json::raw(out, "}\n\n");
+}
+
+fn player_gone(out: &mut Vec<u8>, id: &str) {
+    json::raw(out, "event: player\ndata: {\"id\":");
+    json::quote(out, id);
+    json::raw(out, ",\"gone\":true}\n\n");
+}
+
+/// The markers that count now, of the server that is on the map.
+#[unconfined]
+fn on_the_map(players: &Players, dir: &Store) -> Vec<Marker> {
+    let shown = friends::settings(dir).shown;
+    let mut markers = players.now(dir, clock::now());
+    markers.retain(|m| m.server == shown);
+    markers
+}
+
+/// What a viewer may see of where players are now, as events: for a new stream.
+#[unconfined]
+pub fn players_now(players: &Players, dir: &Store, friend: bool) -> Vec<u8> {
+    let names = friends::list(dir);
+    let mut out = Vec::new();
+    for m in on_the_map(players, dir) {
+        if !friend && !m.place.everybody {
+            continue;
+        }
+        let name = if friend { names.iter().find(|f| f.id == m.friend).map(|f| f.name.clone()) } else { None };
+        player(&mut out, players.id_of(m.friend.as_str()).as_str(), &m, name.as_ref().map(|n| n.as_str()));
+    }
+    out
+}
+
+/// What changed of where players are since `before`, for viewers who aren't signed in and for
+/// those who are.
+#[unconfined]
+fn players_changed(players: &Players, dir: &Store, before: &[Marker], after: &[Marker]) -> (Vec<u8>, Vec<u8>) {
+    let (mut everyone, mut friends_) = (Vec::new(), Vec::new());
+    let mut names: Vec<friends::Friend> = Vec::new();
+    for m in after {
+        let old = before.iter().find(|o| o.friend == m.friend);
+        let moved = match old {
+            Some(o) => o.server != m.server || o.place.dimension != m.place.dimension || o.place.x != m.place.x || o.place.y != m.place.y || o.place.z != m.place.z || o.place.yaw != m.place.yaw,
+            None => true,
+        };
+        let was_public = old.map(|o| o.place.everybody).unwrap_or(false);
+        let id = players.id_of(m.friend.as_str());
+        if moved {
+            if names.is_empty() {
+                names = friends::list(dir);
+            }
+            let name = names.iter().find(|f| f.id == m.friend).map(|f| f.name.clone()).unwrap_or(String::new());
+            player(&mut friends_, id.as_str(), m, Some(name.as_str()));
+        }
+        if m.place.everybody && (moved || !was_public) {
+            player(&mut everyone, id.as_str(), m, None);
+        } else if !m.place.everybody && was_public {
+            player_gone(&mut everyone, id.as_str());
+        }
+    }
+    for o in before {
+        if after.iter().any(|m| m.friend == o.friend) {
+            continue;
+        }
+        let id = players.id_of(o.friend.as_str());
+        player_gone(&mut friends_, id.as_str());
+        if o.place.everybody {
+            player_gone(&mut everyone, id.as_str());
+        }
+    }
+    (everyone, friends_)
+}
+
 /// Watches for as long as the server runs.
 #[unconfined]
-pub fn run(map: Map, coords: PathBuf, areas: PathBuf, net: Arc<Net>) {
+pub fn run(map: Map, coords: PathBuf, areas: PathBuf, net: Arc<Net>, players: Arc<Players>, dir: Store) {
     let mut seen = (changed(&coords), changed(&areas));
+    let mut markers: Vec<Marker> = Vec::new();
     loop {
         clock::sleep(1000);
         let news = map.take_news();
+        // Kept up to date while nobody watches, so that a new stream starts from what is so now.
+        let now_markers = on_the_map(&players, &dir);
+        let (everyone_players, friends_players) = players_changed(&players, &dir, &markers, &now_markers);
+        markers = now_markers;
         if net.streams.load(Ordering::SeqCst) == 0 {
             continue;
         }
@@ -76,8 +178,12 @@ pub fn run(map: Map, coords: PathBuf, areas: PathBuf, net: Arc<Net>) {
             json::raw(&mut out, "event: biomes\ndata: {}\n\n");
         }
         seen = now;
-        if !out.is_empty() {
-            net.order(Order::Event(out));
+        let mut everyone = out.clone();
+        everyone.extend_from_slice(&everyone_players);
+        let mut friends_ = out;
+        friends_.extend_from_slice(&friends_players);
+        if !everyone.is_empty() || !friends_.is_empty() {
+            net.order(Order::Event(everyone, friends_));
         }
     }
 }

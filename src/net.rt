@@ -73,6 +73,8 @@ pub struct Upload {
     pub server: String,
     /// It has one of the few seats for uploads until it is answered.
     pub seat: Seat,
+    /// It says where the player is, and isn't land.
+    pub place: bool,
 }
 
 /// What a worker is asked.
@@ -91,6 +93,8 @@ pub enum Then {
     Leave,
     /// Keep it open as a live stream.
     Follow,
+    /// The same, for someone who is signed in.
+    FollowFriend,
 }
 
 /// What a worker answers.
@@ -99,8 +103,8 @@ pub enum Order {
     Send(TcpStream, Vec<u8>, Then),
     /// Read a body of this many bytes. Some of it may have come already.
     Read(TcpStream, Upload, Vec<u8>, usize),
-    /// Send this to every live stream.
-    Event(Vec<u8>),
+    /// Send the first to every live stream, but the second instead to those of signed-in people.
+    Event(Vec<u8>, Vec<u8>),
 }
 
 /// The other threads' side.
@@ -179,8 +183,9 @@ enum Phase {
     Answer(Vec<u8>, usize, Then),
     /// How much may still come before it is closed anyway.
     Leaving(usize),
-    /// What a live stream still has to be sent, how much of that is, and when it last got anything.
-    Stream(Vec<u8>, usize, i64),
+    /// What a live stream still has to be sent, how much of that is, when it last got anything, and
+    /// whether whoever follows it is signed in.
+    Stream(Vec<u8>, usize, i64, bool),
 }
 
 #[derive(Drop)]
@@ -318,8 +323,9 @@ impl Conn {
                         let until = now.saturating_add(LEAVE_TIME);
                         (Some(Conn { stream, phase: Phase::Leaving(LEAVE_BYTES), until }), Next::Wait(IN))
                     }
-                    Then::Follow => {
-                        (Some(Conn { stream, phase: Phase::Stream(Vec::new(), 0, now), until: i64::MAX }), Next::Wait(IN))
+                    Then::Follow | Then::FollowFriend => {
+                        let friend = then == Then::FollowFriend;
+                        (Some(Conn { stream, phase: Phase::Stream(Vec::new(), 0, now, friend), until: i64::MAX }), Next::Wait(IN))
                     }
                 }
             }
@@ -331,7 +337,7 @@ impl Conn {
                     _ => (None, Next::Close),
                 }
             }
-            Phase::Stream(mut out, at, last) => {
+            Phase::Stream(mut out, at, last, friend) => {
                 // A map has nothing more to say, so this only notices when it goes away.
                 let mut ignored = Vec::new();
                 if read_some(&mut stream, &mut ignored, 1024) == Got::End {
@@ -349,7 +355,7 @@ impl Conn {
                     // It fell too far behind. The page connects again by itself.
                     return (None, Next::Close);
                 }
-                (Some(Conn { stream, phase: Phase::Stream(out, at, last), until }), Next::Wait(wait))
+                (Some(Conn { stream, phase: Phase::Stream(out, at, last, friend), until }), Next::Wait(wait))
             }
         }
     }
@@ -472,11 +478,12 @@ impl Loop {
         }
     }
 
-    fn streams(&self) -> Vec<u64> {
+    /// The live streams, and whether each one's viewer is signed in.
+    fn streams(&self) -> Vec<(u64, bool)> {
         let mut out = Vec::new();
         for (&id, (conn, _)) in self.conns.iter() {
-            if let Phase::Stream(_, _, _) = conn.phase {
-                out.push(id);
+            if let Phase::Stream(_, _, _, friend) = conn.phase {
+                out.push((id, friend));
             }
         }
         out
@@ -486,7 +493,7 @@ impl Loop {
     #[unconfined]
     fn tell(&mut self, id: u64, bytes: &[u8], now: i64) {
         if let Some((conn, _)) = self.conns.get_mut(&id) {
-            if let Phase::Stream(out, _, last) = &mut conn.phase {
+            if let Phase::Stream(out, _, last, _) = &mut conn.phase {
                 out.extend_from_slice(bytes);
                 *last = now;
             }
@@ -498,16 +505,19 @@ impl Loop {
     fn follow(&mut self, order: Order, now: i64) {
         match order {
             Order::Send(stream, bytes, then) => {
-                let full = then == Then::Follow && self.streams().len() >= MAX_STREAMS;
+                let full = (then == Then::Follow || then == Then::FollowFriend) && self.streams().len() >= MAX_STREAMS;
                 let (bytes, then) = if full { (busy_answer(), Then::Close) } else { (bytes, then) };
                 self.start(stream, Phase::Answer(bytes, 0, then), ANSWER_TIME, now);
             }
             Order::Read(stream, upload, start, length) => {
                 self.start(stream, Phase::Body(upload, start, length), BODY_TIME, now);
             }
-            Order::Event(bytes) => {
-                for id in self.streams() {
-                    self.tell(id, &bytes, now);
+            Order::Event(everyone, friends) => {
+                for (id, friend) in self.streams() {
+                    let bytes = if friend { &friends } else { &everyone };
+                    if !bytes.is_empty() {
+                        self.tell(id, bytes, now);
+                    }
                 }
             }
         }
@@ -521,7 +531,7 @@ impl Loop {
         for (&id, (conn, _)) in self.conns.iter() {
             if conn.until <= now {
                 late.push(id);
-            } else if let Phase::Stream(_, _, last) = conn.phase {
+            } else if let Phase::Stream(_, _, last, _) = conn.phase {
                 if last.saturating_add(QUIET) <= now {
                     quiet.push(id);
                 }
@@ -549,7 +559,7 @@ impl Loop {
         let mut busy: usize = 0;
         for (conn, _) in self.conns.values() {
             let until = match conn.phase {
-                Phase::Stream(_, _, last) => {
+                Phase::Stream(_, _, last, _) => {
                     streams = streams.saturating_add(1);
                     last.saturating_add(QUIET)
                 }

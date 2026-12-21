@@ -592,6 +592,7 @@ fn help() -> i32 {
     log::note("jm-map servers show NAME         the one that is on the map; at first, the first one added");
     log::note("jm-map servers fresh NAME        put what was sent of it in an archive and start again, as");
     log::note("                                 when it starts over with new land");
+    log::note("jm-map players list              where players are, as the running server knows (PORT)");
     2
 }
 

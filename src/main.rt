@@ -36,7 +36,10 @@
 //!   /api/events                      server-sent events as tiles and places change (see watch.rt)
 //!   /tiles/<folders…>/<x>,<z>.png    one tile
 //!   /thumbs/<level>/<folders…>/<x>,<z>.png   a tile of 2^level × 2^level tiles, shrunk to one
-//!   /api/contribute/v1/…             where friends' mods send what they saw (see receive.rt)
+//!   /api/contribute/v1/…             where friends' mods send what they saw, and where they are
+//!                                    (see receive.rt)
+//!   /api/local/players               where players are, for `jm-map players list` alone: it needs
+//!                                    the secret that the server writes to uploads/local at start
 
 #![targets("x86_64-linux")]
 #![never_panics]
@@ -57,6 +60,7 @@ mod log;
 mod map;
 mod model;
 mod net;
+mod players;
 mod png;
 mod queue;
 mod receive;
@@ -91,6 +95,9 @@ struct Config {
     store: Store,
     thumbs: thumbs::Thumbs,
     limits: receive::Limits,
+    players: Arc<players::Players>,
+    /// What `jm-map players list` shows to be let in.
+    local: String,
 }
 
 #[derive(Drop)]
@@ -396,7 +403,22 @@ fn handle(config: &Config, stream: TcpStream, head: Vec<u8>, rest: Vec<u8>) -> O
             encoding: header(&head, b"content-encoding"),
             chunked: header(&head, b"transfer-encoding").is_some(),
         };
-        return receive::handle(&config.store, &config.limits, &request, rest, stream);
+        return receive::handle(&config.store, &config.limits, &config.players, &request, rest, stream);
+    }
+    if words.len() == 3 && method == b"GET" && target == b"/api/local/players" {
+        let asked = header(&head, b"authorization").unwrap_or(b"");
+        let mut want = b"Local ".to_vec();
+        want.extend_from_slice(config.local.as_bytes());
+        let body = if !config.local.is_empty() && sha256::same(&sha256::hash(asked), &sha256::hash(&want)) {
+            players::for_owner(&config.players, &config.store, clock::now())
+        } else {
+            Vec::new()
+        };
+        let status = if body.is_empty() { "403 Forbidden" } else { "200 OK" };
+        let mut out = format!("HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n", status, body.len()).into_bytes();
+        out.extend_from_slice(&body);
+        log::note(format!("{} /api/local/players", status).as_str());
+        return Order::Send(stream, out, Then::Close);
     }
     // The live stream keeps its connection.
     let bare = match target.split(|&c| c == b'?').next() {
@@ -406,7 +428,11 @@ fn handle(config: &Config, stream: TcpStream, head: Vec<u8>, rest: Vec<u8>) -> O
     if words.len() == 3 && method == b"GET" && bare == b"/api/events" {
         let start = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store, no-transform\r\nX-Accel-Buffering: no\r\nX-Content-Type-Options: nosniff\r\n\r\nretry: 5000\n\n";
         log::note("200 /api/events (open)");
-        return Order::Send(stream, start.as_bytes().to_vec(), Then::Follow);
+        // Nobody can sign in yet, so every viewer gets what everybody may see.
+        let friend = false;
+        let mut out = start.as_bytes().to_vec();
+        out.extend_from_slice(&watch::players_now(&config.players, &config.store, friend));
+        return Order::Send(stream, out, if friend { Then::FollowFriend } else { Then::Follow });
     }
     let (response, is_head) = if words.len() != 3 {
         (text("400 Bad Request", "bad request"), false)
@@ -505,7 +531,7 @@ fn work(server: &Server) {
         let order = match job {
             Job::Request(stream, head, rest) => handle(&server.config, stream, head, rest),
             Job::Upload(stream, upload, body) => {
-                let (order, new) = receive::arrive(&server.config.store, &upload, body, stream);
+                let (order, new) = receive::arrive(&server.config.store, &server.config.players, &upload, body, stream);
                 if new {
                     server.inbox.ring();
                 }
@@ -642,6 +668,39 @@ fn need(started: bool) {
     }
 }
 
+/// `jm-map players list`: asks the server on this machine where players are, and prints it as JSON.
+#[unconfined]
+fn list_players(store: &Store) -> i32 {
+    use std::io::{Read, Write};
+    let Ok(secret) = fs::read_to_string(store.join("local")) else {
+        log::note("The server hasn't run with this DATA_DIR.");
+        return 1;
+    };
+    let address = format!("127.0.0.1:{}", setting("PORT", "8095"));
+    let Ok(mut stream) = TcpStream::connect(address.as_str()) else {
+        log::note(format!("No server answers at {}.", address).as_str());
+        return 1;
+    };
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+    let ask = format!("GET /api/local/players HTTP/1.1\r\nHost: {}\r\nAuthorization: Local {}\r\nConnection: close\r\n\r\n", address, secret.trim());
+    let mut answer = Vec::new();
+    if stream.write_all(ask.as_bytes()).is_err() || stream.read_to_end(&mut answer).is_err() {
+        log::note("The server didn't answer.");
+        return 1;
+    }
+    let text = String::from_utf8(answer).unwrap_or(String::new());
+    match text.split_once("\r\n\r\n") {
+        Some((head, body)) if head.starts_with("HTTP/1.1 200 ") => {
+            log::tell(body.trim_end());
+            0
+        }
+        _ => {
+            log::note("The server at that port doesn't know this DATA_DIR's secret. Is PORT right?");
+            1
+        }
+    }
+}
+
 #[unconfined]
 fn main() {
     let words: Vec<String> = match env::try_args() {
@@ -663,6 +722,9 @@ fn main() {
             std::process::exit(1);
         }
     };
+    if words.len() == 2 && words.first().map(|w| w.as_str()) == Some("players") && words.get(1).map(|w| w.as_str()) == Some("list") {
+        std::process::exit(list_players(&store));
+    }
     if !words.is_empty() {
         std::process::exit(friends::command(&store, &words));
     }
@@ -685,6 +747,14 @@ fn main() {
         Some((text, _)) => String::from_utf8(text).unwrap_or(String::new()),
         None => String::new(),
     };
+    // A new secret each start, for `jm-map players list`.
+    let local = match friends::random(32) {
+        Some(bytes) => sha256::hex(&bytes),
+        None => String::new(),
+    };
+    if local.is_empty() || !store.save(&store.join("local"), local.as_bytes()) {
+        log::note("jm-map: can't write uploads/local, so `jm-map players list` won't work");
+    }
     let map = Map::new(store.root());
     map.show(friends::settings(&store).shows);
     let net = Arc::new(net);
@@ -697,6 +767,8 @@ fn main() {
             store: store.clone(),
             thumbs: thumbs::Thumbs::new(store.clone()),
             limits: receive::Limits::new(),
+            players: Arc::new(players::Players::new()),
+            local,
         },
         net: net.clone(),
         jobs: jobs.clone(),
@@ -731,7 +803,8 @@ fn main() {
     let (m, s) = (map.clone(), store.clone());
     need(Builder::new().spawn(move || biomes::keep(m, s)).is_ok());
     let (c, a, n) = (server.config.coords_file.clone(), biomes::areas_file(store.root()), net.clone());
-    need(Builder::new().spawn(move || watch::run(map, c, a, n)).is_ok());
+    let (p, s) = (server.config.players.clone(), store.clone());
+    need(Builder::new().spawn(move || watch::run(map, c, a, n, p, s)).is_ok());
     let s = server.clone();
     need(Builder::new().spawn(move || stop(&s, &signals)).is_ok());
     log::note(format!("jm-map: listening on http://{} with {} workers and {} drawers", address, workers, drawers).as_str());
