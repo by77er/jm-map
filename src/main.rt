@@ -1,12 +1,11 @@
-//! jm-map: serves a web map of what JourneyMap has saved, plus its waypoints and the screenshot
-//! coordinate log. Written in plain Rattle: no operator, index or cast here can overflow, go out
-//! of bounds or truncate, and Rattle proves it.
+//! jm-map: serves a web map of what friends' mods sent, and the screenshot coordinate log. Written in
+//! plain Rattle: no operator, index or cast here can overflow, go out of bounds or truncate, and
+//! Rattle proves it.
 //!
 //! Settings come from the environment:
-//!   JM_DATA      JourneyMap's data folder (…/minecraft/journeymap/data)
 //!   COORDS_FILE  the screenshot log, minecraft-coordinates.json
 //!   DATA_DIR     the server's own folder, for all that it writes (default ~/.local/share/jm-map);
-//!                store.rt says what is in it. It and JM_DATA must be apart
+//!                store.rt says what is in it
 //!   PORT         the port to listen on at 127.0.0.1 (default 8095)
 //!   REQUEST_THREADS, DRAW_THREADS   how many answer requests, and draw (default: by the cores)
 //!   DRAW_QUIET, DRAW_LONGEST        a region is drawn once nothing new has come for it for the
@@ -20,7 +19,7 @@
 //!   merger       puts what was uploaded with what is kept (uploads.rt)
 //!   drawers      draw the regions that are due, from a queue of their own (agenda.rt, draw.rt)
 //!   keeper       releases what is due, and notices when a command changed the settings
-//!   watcher      looks for changes of the map mod's files, for all open maps (watch.rt)
+//!   watcher      tells open maps what changed (watch.rt)
 //!   biomes       keeps the biome index (biomes.rt)
 //!
 //! With arguments it doesn't serve, but manages the friends who may upload (see friends.rt).
@@ -30,8 +29,7 @@
 //!
 //! Routes (GET and HEAD only, but for the last):
 //!   /, /style.css, /pkg/viewer.js, /pkg/viewer_bg.wasm   the viewer, built into the binary
-//!   /api/layers                      every layer of tiles: its world, dimension and view, and its tiles
-//!   /api/waypoints                   the waypoints
+//!   /api/layers                      every layer of tiles: its server, dimension and view, and its tiles
 //!   /api/coords                      rows of the screenshot log
 //!   /api/biomes                      each patch of each explored biome (see biomes.rt)
 //!   /biomes/<folders…>/<x>,<z>.json  a region's biomes, cell by cell
@@ -54,13 +52,10 @@ mod coords;
 mod draw;
 mod friends;
 mod gzip;
-mod journeymap;
-mod journeymap_cache;
 mod json;
 mod log;
 mod map;
 mod model;
-mod nbt;
 mod net;
 mod png;
 mod queue;
@@ -194,9 +189,9 @@ fn tile(config: &Config, rest: &[u8]) -> Response {
     let Some((x, z)) = at else {
         return text("404 Not Found", "no such tile");
     };
-    match fs::read(config.map.tile_file(&layer, x, z)) {
-        Ok(body) => file_response(body),
-        Err(_) => text("404 Not Found", "no such tile"),
+    match config.map.shown_tile(&layer, x, z).and_then(|file| fs::read(&file).ok()) {
+        Some(body) => file_response(body),
+        None => text("404 Not Found", "no such tile"),
     }
 }
 
@@ -277,9 +272,6 @@ fn route(config: &Config, path: &[u8]) -> Response {
     }
     if path == b"/api/layers" {
         return json_response(model::layers_json(&config.map.layers()));
-    }
-    if path == b"/api/waypoints" {
-        return json_response(model::waypoints_json(&config.map.waypoints()));
     }
     if path == b"/api/coords" {
         let spots = match fs::read(&config.coords_file) {
@@ -399,7 +391,7 @@ fn handle(config: &Config, stream: TcpStream, head: Vec<u8>, rest: Vec<u8>) -> O
             method,
             rest: path,
             authorization: header(&head, b"authorization"),
-            world: header(&head, b"x-world"),
+            server: header(&head, b"x-world"),
             length: header(&head, b"content-length"),
             encoding: header(&head, b"content-encoding"),
             chunked: header(&head, b"transfer-encoding").is_some(),
@@ -578,7 +570,7 @@ fn draw(server: &Server) {
 #[unconfined]
 fn commanded(store: &Store) -> Vec<(i64, i64, u64)> {
     let mut out = Vec::new();
-    for name in ["settings", "worlds", "friends"] {
+    for name in ["settings", "servers", "friends"] {
         out.push(match fs::metadata(store.join(name)) {
             Ok(meta) => (meta.mtime(), meta.mtime_nsec(), meta.ino()),
             Err(_) => (0, 0, 0),
@@ -663,9 +655,8 @@ fn main() {
             std::process::exit(1);
         }
     }
-    let theirs = PathBuf::from(setting("JM_DATA", "./journeymap/data"));
     let own = PathBuf::from(setting("DATA_DIR", format!("{}/.local/share/jm-map", setting("HOME", ".")).as_str()));
-    let store = match Store::open(&own, &theirs) {
+    let store = match Store::open(&own) {
         Ok(store) => store,
         Err(why) => {
             log::note(format!("jm-map: {}", why).as_str());
@@ -694,7 +685,7 @@ fn main() {
         Some((text, _)) => String::from_utf8(text).unwrap_or(String::new()),
         None => String::new(),
     };
-    let map = Map::new(theirs, store.root());
+    let map = Map::new(store.root());
     map.show(friends::settings(&store).shows);
     let net = Arc::new(net);
     let jobs = Arc::new(Queue::new(256));
@@ -709,7 +700,7 @@ fn main() {
         },
         net: net.clone(),
         jobs: jobs.clone(),
-        agenda: agenda.clone(),
+        agenda,
         painter: Painter { map: map.clone(), store: store.clone(), colors: colors::Colors::read(paint.as_str()), lock: Arc::new(RwLock::new(())) },
         inbox: Bell::new(),
         working: AtomicUsize::new(0),
@@ -737,10 +728,10 @@ fn main() {
     need(Builder::new().spawn(move || merge(&s)).is_ok());
     let s = server.clone();
     need(Builder::new().spawn(move || keep(&s)).is_ok());
-    let (m, s, n) = (map.clone(), store.clone(), net.clone());
-    need(Builder::new().spawn(move || biomes::keep(m, s, n)).is_ok());
+    let (m, s) = (map.clone(), store.clone());
+    need(Builder::new().spawn(move || biomes::keep(m, s)).is_ok());
     let (c, a, n) = (server.config.coords_file.clone(), biomes::areas_file(store.root()), net.clone());
-    need(Builder::new().spawn(move || watch::run(map, c, a, n, agenda)).is_ok());
+    need(Builder::new().spawn(move || watch::run(map, c, a, n)).is_ok());
     let s = server.clone();
     need(Builder::new().spawn(move || stop(&s, &signals)).is_ok());
     log::note(format!("jm-map: listening on http://{} with {} workers and {} drawers", address, workers, drawers).as_str());

@@ -70,7 +70,7 @@ impl Seat {
 #[derive(Drop)]
 pub struct Upload {
     pub friend: String,
-    pub world: String,
+    pub server: String,
     /// It has one of the few seats for uploads until it is answered.
     pub seat: Seat,
 }

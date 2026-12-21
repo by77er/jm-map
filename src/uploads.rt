@@ -1,5 +1,5 @@
 //! Keeps what friends send, apart from receiving it (receive.rt) and from drawing it (draw.rt).
-//! Each world has a folder of its own, land/<code>, with these in it:
+//! Each server has a folder of its own, land/<code>, with these in it:
 //!
 //!   inbox/<friend>/<received>-<n>.smc    a body as it came, checked, until it is merged. A Worker
 //!       that receives uploads elsewhere would only have to leave its bodies here. While it is
@@ -317,19 +317,19 @@ fn weight(file: &Path) -> u64 {
     }
 }
 
-/// Deletes what a friend sent of a world.
+/// Deletes what a friend sent of a server.
 #[unconfined]
 pub fn erase(dir: &Store, land: &Path, friend: &str) {
     dir.remove_all(&land.join("inbox").join(friend));
     dir.remove_all(&land.join("kept").join(friend));
 }
 
-/// How much of their space a friend has used, with all worlds together.
+/// How much of their space a friend has used, with all servers together.
 #[unconfined]
 pub fn used(dir: &Store, friend: &str) -> u64 {
     let mut sum: u64 = 0;
-    for world in friends::worlds(dir) {
-        sum = sum.saturating_add(used_in(&friends::land(dir, world.code.as_str()), friend));
+    for server in friends::servers(dir) {
+        sum = sum.saturating_add(used_in(&friends::land(dir, server.code.as_str()), friend));
     }
     sum
 }
@@ -358,8 +358,8 @@ pub enum Taken {
 
 /// Puts a checked body in the inbox. It is on the disk when this returns `Yes`.
 #[unconfined]
-pub fn take(dir: &Store, world: &str, friend: &str, body: &[u8]) -> Taken {
-    let land = friends::land(dir, world);
+pub fn take(dir: &Store, server: &str, friend: &str, body: &[u8]) -> Taken {
+    let land = friends::land(dir, server);
     let inbox = land.join("inbox");
     let mine = inbox.join(friend);
     if inside(&mine).len() >= MAX_WAITING {
@@ -433,7 +433,7 @@ struct Open {
 /// A region that got something new, and maybe those beside it.
 #[derive(Drop)]
 pub struct Change {
-    pub world: String,
+    pub server: String,
     pub dimension: &'static str,
     pub place: Place,
     pub x: i64,
@@ -500,12 +500,12 @@ fn lay_chunk(dir: &Store, open: &mut Vec<Open>, root: &Path, dimension: &'static
     }
 }
 
-/// Merges some of what waits in one friend's inbox of a world, notes what is new, and says whether
+/// Merges some of what waits in one friend's inbox of a server, notes what is new, and says whether
 /// there was anything. `lock` is held while files change, so that who reads several sees them all
 /// from before or all from after.
 #[unconfined]
-fn merge(dir: &Store, world: &str, friend: &str, crashed: bool, lock: &RwLock<()>, changes: &mut Vec<Change>) -> bool {
-    let land = friends::land(dir, world);
+fn merge(dir: &Store, server: &str, friend: &str, crashed: bool, lock: &RwLock<()>, changes: &mut Vec<Change>) -> bool {
+    let land = friends::land(dir, server);
     let root = land.join("kept").join(friend);
     let mut open: Vec<Open> = Vec::new();
     let mut done: Vec<PathBuf> = Vec::new();
@@ -572,7 +572,7 @@ fn merge(dir: &Store, world: &str, friend: &str, crashed: bool, lock: &RwLock<()
             Some(bytes) => files.push((sheet_file(&root, o.dimension, o.place, o.x, o.z), bytes)),
             None => log::note("uploads: a region has too much in it to be kept"),
         }
-        changes.push(Change { world: String::from(world), dimension: o.dimension, place: o.place, x: o.x, z: o.z, reach: o.reach });
+        changes.push(Change { server: String::from(server), dimension: o.dimension, place: o.place, x: o.x, z: o.z, reach: o.reach });
     }
     let mut saved = true;
     if !files.is_empty() {
@@ -605,9 +605,9 @@ fn merge(dir: &Store, world: &str, friend: &str, crashed: bool, lock: &RwLock<()
 #[unconfined]
 pub fn merge_some(dir: &Store, crashed: bool, lock: &RwLock<()>, changes: &mut Vec<Change>) -> bool {
     let mut any = false;
-    for world in friends::worlds(dir) {
+    for server in friends::servers(dir) {
         for friend in friends::list(dir) {
-            any = merge(dir, world.code.as_str(), friend.id.as_str(), crashed, lock, changes) || any;
+            any = merge(dir, server.code.as_str(), friend.id.as_str(), crashed, lock, changes) || any;
         }
     }
     any

@@ -1,10 +1,8 @@
-//! The thumbnail pyramid. Level 0 is the map mod's own tiles. A tile at level L covers the 2×2 tiles
-//! of level L - 1 below it, shrunk to the same 512×512, so one level-L tile spans 2^L regions.
+//! The thumbnail pyramid. Level 0 is the map's own tiles. A tile at level L covers the 2×2 tiles of
+//! level L - 1 below it, shrunk to the same 512×512, so one level-L tile spans 2^L regions.
 //!
-//! Thumbnails are made when first asked for, and kept in the data folder. Those with only the map
-//! mod's tiles in them are in `thumbs`, and one is made again when a tile below it is newer. Those
-//! with a drawn tile in them are apart, in `drawn-thumbs`, each with a note of what it was made
-//! from, so that taking drawn tiles away leaves nothing of them behind.
+//! Thumbnails are made when first asked for, and kept in the data folder's `thumbs`, each with a note
+//! of what it was made from. One whose note no longer fits is made again.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -28,11 +26,8 @@ pub struct Thumbs {
 #[derive(Drop)]
 struct Made {
     file: PathBuf,
-    when: u64,
     /// Stands for the tiles it was made from.
     mark: u64,
-    /// Whether one of them is a drawn one.
-    drawn: bool,
 }
 
 /// One step of an FNV-1a hash, a number at a time.
@@ -41,8 +36,24 @@ fn mix(mark: u64, n: u64) -> u64 {
     h ^ h.wrapping_shr(29)
 }
 
-fn tile_file(dir: &Path, x: i64, z: i64) -> PathBuf {
-    dir.join(format!("{},{}.png", x, z).as_str())
+/// Where a thumbnail is.
+fn kept(store: &Store, layer: &[String], level: u32, x: i64, z: i64) -> PathBuf {
+    let mut out = store.root().join("thumbs");
+    for folder in layer.iter() {
+        out.push(folder.as_str());
+    }
+    out.push(format!("{}", level).as_str());
+    out.join(format!("{},{}.png", x, z).as_str())
+}
+
+/// Deletes the thumbnails that show a tile, once that is taken away.
+#[unconfined]
+pub fn forget(store: &Store, layer: &[String], x: i64, z: i64) {
+    for level in 1..=6u32 {
+        let file = kept(store, layer, level, x.wrapping_shr(level), z.wrapping_shr(level));
+        store.remove(&file.with_extension("from"));
+        store.remove(&file);
+    }
 }
 
 /// Milliseconds since 1970 that the file was last changed, if it exists.
@@ -83,24 +94,19 @@ impl Thumbs {
         }
         if level == 0 {
             let file = map.tile_file(layer, x, z);
-            let Some(when) = changed(&file) else {
-                return Found::Nothing;
+            return match changed(&file) {
+                Some(when) => Found::Tile(Made { file, mark: mix(1, when) }),
+                None => Found::Nothing,
             };
-            let drawn = map.is_drawn(layer, x, z);
-            return Found::Tile(Made { file, when, mark: mix(if drawn { 1 } else { 2 }, when), drawn });
         }
         let below = level.wrapping_sub(1);
         let mut children: Vec<Option<PathBuf>> = Vec::new();
-        let mut newest: u64 = 0;
         let mut mark: u64 = 0xcbf29ce484222325;
-        let mut drawn = false;
         for (dx, dz) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
             let (cx, cz) = (x.wrapping_mul(2).wrapping_add(dx), z.wrapping_mul(2).wrapping_add(dz));
             match self.find(map, layer, tiles, below, cx, cz, make) {
                 Found::Tile(child) => {
-                    newest = std::cmp::max(newest, child.when);
                     mark = mix(mark, child.mark);
-                    drawn = drawn || child.drawn;
                     children.push(Some(child.file));
                 }
                 Found::Nothing => {
@@ -113,25 +119,15 @@ impl Thumbs {
         if children.iter().all(|c| c.is_none()) {
             return Found::Nothing;
         }
-        let mut dir = self.store.root().join(if drawn { "drawn-thumbs" } else { "thumbs" });
-        for folder in layer.iter() {
-            dir.push(folder.as_str());
-        }
-        let file = tile_file(&dir.join(format!("{}", level).as_str()), x, z);
+        let file = kept(&self.store, layer, level, x, z);
         let note = file.with_extension("from");
         let from = format!("{}", mark);
-        if let Some(when) = changed(&file) {
-            let current = if drawn {
-                match fs::read_to_string(&note) {
-                    Ok(old) => old == from,
-                    Err(_) => false,
-                }
-            } else {
-                when >= newest
-            };
-            if current {
-                return Found::Tile(Made { file, when, mark, drawn });
-            }
+        let current = match fs::read_to_string(&note) {
+            Ok(old) => old == from,
+            Err(_) => false,
+        };
+        if current && file.exists() {
+            return Found::Tile(Made { file, mark });
         }
         if !make {
             return Found::Missing;
@@ -150,16 +146,10 @@ impl Thumbs {
             return Found::Nothing;
         };
         // The note goes last, so one that is there is of a whole thumbnail.
-        if drawn && !self.store.remove(&note) {
+        if !self.store.remove(&note) || !self.store.put(&file, &bytes) || !self.store.put(&note, from.as_bytes()) {
             return Found::Nothing;
         }
-        if !self.store.put(&file, &bytes) || (drawn && !self.store.put(&note, from.as_bytes())) {
-            return Found::Nothing;
-        }
-        match changed(&file) {
-            Some(when) => Found::Tile(Made { file, when, mark, drawn }),
-            None => Found::Nothing,
-        }
+        Found::Tile(Made { file, mark })
     }
 
     #[unconfined]

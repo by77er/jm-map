@@ -2,7 +2,7 @@
 name = "viewer"
 version = "0.1.0"
 edition = "2021"
-description = "The jm-map viewer: JourneyMap tiles drawn with WebGL2, in WebAssembly."
+description = "The jm-map viewer: the map's tiles drawn with WebGL2, in WebAssembly."
 
 [lib]
 crate-type = ["cdylib"]

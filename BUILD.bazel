@@ -42,7 +42,7 @@ SOURCES = glob(["src/*.rt"])
 
 # The server, in plain Rattle (.rt files): Rattle proves that no operator, index or cast in it
 # can overflow, go out of bounds or truncate.
-# `bazel run //:jm_map` starts it; settings such as JM_DATA and PORT come from the environment.
+# `bazel run //:jm_map` starts it; settings such as DATA_DIR and PORT come from the environment.
 rattle_binary(
     name = "jm_map",
     root = "server/main.rt",

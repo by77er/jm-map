@@ -1,19 +1,18 @@
 //! The server's own data folder (DATA_DIR). Everything the server writes goes through here, and
 //! nothing here touches a path outside that folder, whatever a caller asks for:
 //!
-//!   uploads/        friends, worlds and what they sent (friends.rt, uploads.rt)
+//!   uploads/        friends, servers and what they sent (friends.rt, uploads.rt)
 //!   drawn/          tiles drawn from that (draw.rt)
-//!   drawn-thumbs/   thumbnails with such tiles in them, and thumbs/ those with only the map mod's
+//!   thumbs/         thumbnails of them (thumbs.rt)
 //!   biomes/         the biome index (biomes.rt)
 //!
-//! The map mod's folder is only ever read. The server refuses to start if one of the two folders
-//! is inside the other. No other file of the server's source may use the functions that write;
-//! dev/only_store_writes.sh checks that.
+//! No other file of the server's source may use the functions that write; dev/only_store_writes.sh
+//! checks that.
 
 use std::fs;
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -62,43 +61,13 @@ pub fn shown(path: &Path) -> String {
     }
 }
 
-/// What the system knows a folder by, however its path is written.
-#[unconfined]
-fn identity(path: &Path) -> Option<(u64, u64)> {
-    let meta = fs::metadata(path).ok()?;
-    Some((meta.dev(), meta.ino()))
-}
-
-/// Whether `inner` is `outer` or something inside it. Both are real paths.
-#[unconfined]
-fn holds(outer: &Path, inner: &Path) -> bool {
-    if inner.starts_with(outer) {
-        return true;
-    }
-    let Some(own) = identity(outer) else {
-        return false;
-    };
-    inner.ancestors().any(|a| identity(a) == Some(own))
-}
-
 impl Store {
-    /// Opens the folder, making it if need be. `theirs` is the map mod's.
+    /// Opens the folder, making it if need be.
     #[unconfined]
-    pub fn open(folder: &Path, theirs: &Path) -> Result<Store, String> {
+    pub fn open(folder: &Path) -> Result<Store, String> {
         let Some(root) = real(folder) else {
             return Err(format!("can't follow the path of the data folder, {}", shown(folder)));
         };
-        let Some(other) = real(theirs) else {
-            return Err(format!("can't follow the path of the map mod's folder, {}", shown(theirs)));
-        };
-        // Before anything is made, as making it would already be writing.
-        if holds(&other, &root) || holds(&root, &other) {
-            return Err(format!(
-                "the data folder ({}) and the map mod's folder ({}) must be apart, and one is inside the other",
-                shown(&root),
-                shown(&other)
-            ));
-        }
         if fs::create_dir_all(&root).is_err() || fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).is_err() {
             return Err(format!("can't make the data folder, {}", shown(&root)));
         }

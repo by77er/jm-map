@@ -1,4 +1,4 @@
-"""jm-map: a web map of JourneyMap's tiles and waypoints.
+"""jm-map: a live web map of a Minecraft server or Realm.
 
 One workspace builds all of it:
   //:jm_map         the server, a Rattle program (rattle_binary)

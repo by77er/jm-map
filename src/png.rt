@@ -1,8 +1,7 @@
 //! PNG reading and writing for map tiles, over Rattle's verified zlib codec
 //! (examples/zlib/variants/faster), which does the DEFLATE part.
 //!
-//! Reads 8-bit RGB and RGBA images without interlacing, which is what JourneyMap writes, and always
-//! writes 8-bit RGBA.
+//! Reads 8-bit RGB and RGBA images without interlacing, and always writes 8-bit RGBA.
 //!
 //! Pixels are read with `get` and written with `push`, so no index here can be out of bounds, and
 //! sizes are computed with checked arithmetic, so a hostile header gives `None`.

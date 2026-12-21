@@ -1,138 +1,206 @@
-//! The whole map: the map mod's own tiles, and over them the tiles that draw.rt makes where friends
-//! sent something. A drawn tile already has the mod's tile underneath in it, so one of the two is
-//! served, never both. While uploads are off or there are none, this is the mod's map and nothing
-//! else, as the mod's tiles are never changed.
+//! The map's tiles, as draw.rt draws them from what friends sent. They are in the data folder's
+//! `drawn`, in a folder for each layer: <server>/<dimension>/<view>/<x>,<z>.png. This is also where
+//! the drawers say what they changed, for the live updates and the biome index.
 
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::journeymap::Source;
-use crate::model::{BiomeRegion, Layer, Names, Reading, Wanted, Waypoint};
+use crate::model;
+use crate::model::{Layer, View};
+
+/// A layer's folders, and which of its tiles.
+pub type Tile = (Vec<String>, i64, i64);
+
+/// A region whose biomes are known, on the surface or in one slice of the caves.
+#[derive(Drop)]
+pub struct BiomeRegion {
+    /// Its dimension's folders, and for a slice the cave map's own.
+    pub path: Vec<String>,
+    pub x: i64,
+    pub z: i64,
+    /// What draw.rt keeps of them.
+    pub file: PathBuf,
+}
 
 #[derive(Drop, Clone)]
 pub struct Map {
-    pub under: Source,
-    /// The drawn tiles, in folders like the mod's.
-    pub drawn: Source,
-    /// Whether the drawn tiles are shown.
+    root: PathBuf,
+    /// Whether anything is shown at all.
     shows: Arc<AtomicBool>,
-    /// Drawn tiles that changed since the live updates last looked: folders, x and z.
-    news: Arc<Mutex<Vec<(Vec<String>, i64, i64)>>>,
+    /// Tiles that changed since the live updates last looked.
+    news: Arc<Mutex<Vec<Tile>>>,
+    /// Whether any biomes changed since the biome index last looked.
+    biomes: Arc<AtomicBool>,
+}
+
+/// What is in a folder: names, and whether each is a folder too.
+#[unconfined]
+pub fn children(dir: &Path) -> Vec<(String, bool)> {
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return out;
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let is_dir = match entry.file_type() {
+            Ok(t) => t.is_dir(),
+            Err(_) => false,
+        };
+        let path = entry.path();
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            out.push((String::from(name), is_dir));
+        }
+    }
+    out
+}
+
+#[unconfined]
+fn folders(dir: &Path) -> Vec<String> {
+    children(dir).into_iter().filter(|c| c.1).map(|c| c.0).collect()
 }
 
 impl Map {
-    pub fn new(data: PathBuf, own: &Path) -> Map {
+    /// `own` is the data folder.
+    pub fn new(own: &Path) -> Map {
         Map {
-            under: Source::new(data),
-            drawn: Source::new(own.join("drawn")),
+            root: own.join("drawn"),
             shows: Arc::new(AtomicBool::new(false)),
             news: Arc::new(Mutex::new(Vec::new())),
+            biomes: Arc::new(AtomicBool::new(false)),
         }
     }
 
-    pub fn shows(&self) -> bool {
+    fn shows(&self) -> bool {
         self.shows.load(Ordering::SeqCst)
     }
 
-    /// Shows the drawn tiles or leaves them out.
+    /// Shows what was drawn, or shows nothing.
     #[unconfined]
     pub fn show(&self, shows: bool) {
         if self.shows.swap(shows, Ordering::SeqCst) == shows {
             return;
         }
-        for layer in self.drawn.layers() {
+        for layer in self.drawn() {
             for &(x, z) in layer.tiles.iter() {
                 self.changed(&layer.path, x, z);
             }
         }
+        self.biomes_changed();
     }
 
-    /// Notes that a drawn tile is new, or gone.
+    /// Notes that a tile is new, or gone.
     pub fn changed(&self, layer: &[String], x: i64, z: i64) {
         self.news.lock().push((layer.to_vec(), x, z));
     }
 
-    pub fn take_news(&self) -> Vec<(Vec<String>, i64, i64)> {
+    pub fn take_news(&self) -> Vec<Tile> {
         std::mem::replace(&mut *self.news.lock(), Vec::new())
     }
 
-    /// Whether a layer's tile is a drawn one.
-    #[unconfined]
-    pub fn is_drawn(&self, layer: &[String], x: i64, z: i64) -> bool {
-        self.shows() && self.drawn.tile_file(layer, x, z).exists()
+    pub fn biomes_changed(&self) {
+        self.biomes.store(true, Ordering::SeqCst);
     }
 
+    /// Whether they did since this was last asked.
+    pub fn take_biomes_changed(&self) -> bool {
+        self.biomes.swap(false, Ordering::SeqCst)
+    }
+
+    /// Every layer that was drawn, shown or not.
     #[unconfined]
-    pub fn layers(&self) -> Vec<Layer> {
-        let mut out = self.under.layers();
-        if !self.shows() {
-            return out;
-        }
-        for layer in self.drawn.layers() {
-            match out.iter().position(|l| l.path == layer.path) {
-                Some(i) => {
-                    if let Some(l) = out.get_mut(i) {
-                        add(&mut l.tiles, &layer.tiles);
+    pub fn drawn(&self) -> Vec<Layer> {
+        let mut out = Vec::new();
+        for server in folders(&self.root) {
+            let of_server = self.root.join(server.as_str());
+            for dimension in folders(&of_server) {
+                let of_dimension = of_server.join(dimension.as_str());
+                for view in folders(&of_dimension) {
+                    let mut tiles = Vec::new();
+                    for (name, _) in children(&of_dimension.join(view.as_str())) {
+                        if let Some(t) = model::tile_name(name.as_str()) {
+                            tiles.push(t);
+                        }
+                    }
+                    if tiles.is_empty() {
+                        continue;
+                    }
+                    if let Some(layer) = model::layer(&[server.clone(), dimension.clone(), view], tiles) {
+                        out.push(layer);
                     }
                 }
-                None => out.push(layer),
             }
         }
         out
     }
 
     #[unconfined]
-    pub fn waypoints(&self) -> Vec<Waypoint> {
-        self.under.waypoints()
+    pub fn layers(&self) -> Vec<Layer> {
+        if self.shows() { self.drawn() } else { Vec::new() }
     }
 
     /// The regions a layer has tiles for.
     #[unconfined]
     pub fn tiles(&self, layer: &[String]) -> Vec<(i64, i64)> {
-        let mut out = self.under.tiles(layer);
-        if self.shows() {
-            add(&mut out, &self.drawn.tiles(layer));
+        if !self.shows() {
+            return Vec::new();
         }
-        out
+        children(&self.folder(layer)).iter().filter_map(|c| model::tile_name(c.0.as_str())).collect()
     }
 
-    /// Where a layer's tile is, if it exists.
+    /// Where a layer's tile is, if there is one to show.
     #[unconfined]
-    pub fn tile_file(&self, layer: &[String], x: i64, z: i64) -> PathBuf {
-        if self.is_drawn(layer, x, z) { self.drawn.tile_file(layer, x, z) } else { self.under.tile_file(layer, x, z) }
+    pub fn shown_tile(&self, layer: &[String], x: i64, z: i64) -> Option<PathBuf> {
+        let file = self.tile_file(layer, x, z);
+        if self.shows() && file.exists() { Some(file) } else { None }
     }
 
-    /// Every region whose biomes the mod has kept or friends have sent.
+    /// Where a layer's tile is, once it is drawn.
+    pub fn tile_file(&self, layer: &[String], x: i64, z: i64) -> PathBuf {
+        self.folder(layer).join(format!("{},{}.png", x, z).as_str())
+    }
+
+    /// Where draw.rt keeps a region's biomes: `layer` ends in "biomes" for the surface, and is the
+    /// cave map's own for a slice.
+    pub fn biome_file(&self, layer: &[String], x: i64, z: i64) -> PathBuf {
+        self.folder(layer).join(format!("{},{}.cells", x, z).as_str())
+    }
+
+    /// Every region on the map whose biomes are known.
     #[unconfined]
     pub fn biome_regions(&self) -> Vec<BiomeRegion> {
-        let mut out = self.under.biome_regions();
-        if !self.shows() {
-            return out;
-        }
-        for region in self.drawn.drawn_biomes() {
-            match out.iter().position(|r| r.x == region.x && r.z == region.z && r.path == region.path) {
-                Some(i) => {
-                    if let Some(r) = out.get_mut(i) {
-                        r.over = region.over;
-                    }
+        let mut out = Vec::new();
+        for layer in self.layers() {
+            // Where the files are, and whose biomes they are.
+            let mut path = layer.path.clone();
+            let mut whose = layer.path.clone();
+            match layer.view {
+                View::Biome => {
+                    whose.pop();
+                    path.pop();
+                    path.push(String::from("biomes"));
                 }
-                None => out.push(region),
+                View::Caves { .. } => {}
+                _ => continue,
+            }
+            for &(x, z) in layer.tiles.iter() {
+                let file = self.biome_file(&path, x, z);
+                if file.exists() {
+                    out.push(BiomeRegion { path: whose.clone(), x, z, file });
+                }
             }
         }
         out
     }
 
-    /// Reads what is wanted of a biome region's file. `buffer` is space to unpack in.
-    pub fn read_biomes(&self, file: &[u8], wanted: &mut Vec<Wanted>, names: &mut Names, buffer: &mut Vec<u8>) -> Reading {
-        self.under.read_biomes(file, wanted, names, buffer)
-    }
-}
-
-fn add(tiles: &mut Vec<(i64, i64)>, more: &[(i64, i64)]) {
-    for t in more.iter() {
-        if !tiles.contains(t) {
-            tiles.push(*t);
+    fn folder(&self, path: &[String]) -> PathBuf {
+        let mut out = self.root.clone();
+        for part in path.iter() {
+            out.push(part.as_str());
         }
+        out
     }
 }

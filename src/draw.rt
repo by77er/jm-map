@@ -1,13 +1,10 @@
-//! Draws what friends sent (uploads.rt) into tiles like the map mod's, in the data folder's `drawn`.
-//! A tile is the mod's own tile with the uploaded columns painted over it, in the way JourneyMap 6
-//! paints: the shading, night light, water and height colours below were measured from its tiles, so
-//! the two meet without a visible seam. The mod's tile itself is only read.
+//! Draws what friends sent (uploads.rt) into the map's tiles, in the data folder's `drawn`. How every
+//! view looks is decided here: the shading, the night's light, and the colours of water and height.
 //!
 //! Beside each tile are small files that keep a tile from being drawn for nothing. <x>,<z>.from says
 //! which files a region was drawn from; while those are the same there is nothing to do. <x>,<z>.look
 //! stands for all that the tile shows; if that is the same, as when someone sends what was known
-//! already, the tile is left alone. <x>,<z>.under remembers when JourneyMap last redrew each chunk,
-//! as it counts as newer than an older upload.
+//! already, the tile is left alone. <x>,<z>.cells has the biomes, for the biome index.
 
 use std::collections::HashMap;
 use std::fs;
@@ -27,11 +24,12 @@ use crate::model::{CELLS, CELL_SIDE};
 use crate::png;
 use crate::store::{shown, Store};
 use crate::swamp;
+use crate::thumbs;
 use crate::uploads;
 use crate::uploads::{Column, Sheet};
 
 /// Raise this to have every tile drawn again.
-const VERSION: &str = "5";
+const VERSION: &str = "6";
 const SIDE: usize = 512;
 /// The grids of heights and biomes have two more columns to the west and rows to the north, and one
 /// more on the other sides, from the regions there: a block's look depends on what is beside it.
@@ -39,7 +37,7 @@ const GRID: usize = 515;
 const NOWHERE: i64 = i64::MIN;
 const NO_TINT: u16 = u16::MAX;
 
-/// JourneyMap's colours for the height map: for every 5 blocks up from 0, for every 4 up from -64,
+/// The colours of the height map: for every 5 blocks up from 0, for every 4 up from -64,
 /// and for water every 10 up from 0 and every 4 up from -64.
 const LAND: [u32; 64] = [
     0x010c02, 0x041105, 0x071609, 0x0a1b0c, 0x0d200f, 0x102513, 0x132a16, 0x162f19, 0x19341c, 0x1b3a20, 0x1e3f23,
@@ -85,8 +83,6 @@ enum Look {
 /// beside it.
 #[derive(Drop)]
 struct Land {
-    /// Which region it is, x and z.
-    region: (i64, i64),
     sheet: Sheet,
     /// The top of each column, with any fluid; GRID × GRID.
     top: Vec<i64>,
@@ -104,7 +100,7 @@ fn top(c: &Column) -> i64 {
     i64::from(c.height).wrapping_add(i64::from(c.depth))
 }
 
-/// Whether JourneyMap counts a block as no higher than the one below it.
+/// Whether a block counts as no higher than the one below it.
 fn is_thin(state: &str) -> bool {
     let name = state.strip_prefix("minecraft:").unwrap_or(state);
     match name.split('[').next().unwrap_or(name) {
@@ -135,8 +131,7 @@ fn cell(x: usize, z: usize) -> usize {
     z.wrapping_mul(GRID).wrapping_add(x)
 }
 
-/// The greens of swamp grass (swamp.rt).
-const SWAMP: Color = [106, 112, 57];
+/// The darker of the two greens of swamp grass (swamp.rt).
 const DARK_SWAMP: Color = [76, 118, 60];
 
 fn is_swamp(biome: &str) -> bool {
@@ -249,7 +244,7 @@ fn high(grid: &[i64], at: usize, own: i64) -> i64 {
 const ONE: i64 = 1_000_000_000;
 
 /// How much higher a column is than others near it, on average: over 0 if it is higher. The same
-/// step counts for less the higher up it is, as JourneyMap has it.
+/// step counts for less the higher up it is.
 fn slope(grid: &[i64], at: usize, back: &[usize]) -> i64 {
     let own = high(grid, at, 0);
     let mut sum: i64 = 0;
@@ -295,8 +290,7 @@ fn shade(grid: &[i64], at: usize, slopes: Slopes) -> i64 {
     std::cmp::min(std::cmp::max(f, 200_000_000), 1_700_000_000)
 }
 
-/// `n` × `up` / `down`, to the nearest whole number. JourneyMap rounds after every step, and so must
-/// this to get the same colours.
+/// `n` × `up` / `down`, to the nearest whole number.
 fn part(n: i64, up: i64, down: i64) -> i64 {
     n.wrapping_mul(up).wrapping_add(down / 2).checked_div(down).unwrap_or(0)
 }
@@ -455,66 +449,6 @@ fn byte(n: i64) -> u8 {
     u8::try_from(std::cmp::max(n, 0)).unwrap_or(255)
 }
 
-/// When JourneyMap last redrew each chunk of a tile, as far as this has noticed, and what the
-/// chunk looked like. A time of 0 means it hasn't changed since this first looked.
-#[derive(Drop)]
-struct Under {
-    chunks: Vec<(u64, i64)>,
-}
-
-impl Under {
-    #[unconfined]
-    fn load(file: &Path) -> Option<Under> {
-        let bytes = fs::read(file).ok()?;
-        if bytes.len() != 16384 {
-            return None;
-        }
-        let mut chunks = Vec::with_capacity(1024);
-        for part in bytes.chunks(16) {
-            let mut n = [0u64; 2];
-            for (slot, eight) in n.iter_mut().zip(part.chunks(8)) {
-                for &b in eight {
-                    *slot = slot.wrapping_shl(8) | u64::from(b);
-                }
-            }
-            chunks.push((n[0], i64::try_from(n[1]).unwrap_or(0)));
-        }
-        Some(Under { chunks })
-    }
-
-    fn bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(16384);
-        for (hash, time) in self.chunks.iter() {
-            out.extend_from_slice(&hash.to_be_bytes());
-            out.extend_from_slice(&time.to_be_bytes());
-        }
-        out
-    }
-}
-
-/// Compares a tile of JourneyMap's with how it was before.
-fn look_under(image: &png::Image, before: Option<Under>, changed: i64) -> Under {
-    let mut hashes = vec![0xcbf29ce484222325u64; 1024];
-    for (i, &b) in image.rgba.iter().enumerate() {
-        let (x, z) = ((i / 4) % SIDE, i / 4 / SIDE);
-        if let Some(h) = hashes.get_mut(place(x, z).0) {
-            *h = (*h ^ u64::from(b)).wrapping_mul(0x100000001b3);
-        }
-    }
-    let mut chunks = Vec::with_capacity(1024);
-    for (i, hash) in hashes.into_iter().enumerate() {
-        let time = match &before {
-            Some(b) => match b.chunks.get(i) {
-                Some(&(old, time)) if old == hash => time,
-                _ => changed,
-            },
-            None => 0,
-        };
-        chunks.push((hash, time));
-    }
-    Under { chunks }
-}
-
 #[unconfined]
 fn changed(path: &Path) -> i64 {
     let since = match fs::metadata(path).and_then(|m| m.modified()) {
@@ -556,7 +490,6 @@ fn gather(files: &Files, key: &Key) -> Option<Sheet> {
 fn gather_land(files: &Files, key: &Key, colors: &Colors) -> Option<Land> {
     let sheet = gather(files, key)?;
     let mut land = Land {
-        region: (key.2, key.3),
         sheet: Sheet::new(),
         top: vec![NOWHERE; GRID * GRID],
         ground: vec![NOWHERE; GRID * GRID],
@@ -586,8 +519,8 @@ fn gather_land(files: &Files, key: &Key, colors: &Colors) -> Option<Land> {
     Some(land)
 }
 
-/// Paints one tile: the mod's tile, if there is one, and the land over it.
-fn paint(land: &Land, look: Look, colors: &Colors, sky: Option<&Sheet>, below: Option<(&png::Image, &Under)>) -> png::Image {
+/// Paints one tile.
+fn paint(land: &Land, look: Look, colors: &Colors, sky: Option<&Sheet>) -> png::Image {
     let sheet = &land.sheet;
     let paints: Vec<crate::colors::Paint> = sheet.blocks.iter().map(|b| colors.block(b.as_str())).collect();
     let mut rgba: Vec<u8> = Vec::with_capacity(SIDE * SIDE * 4);
@@ -597,32 +530,15 @@ fn paint(land: &Land, look: Look, colors: &Colors, sky: Option<&Sheet>, below: O
     };
     for z in 0..SIDE {
         for x in 0..SIDE {
-            let mut under = [0u8; 4];
-            let mut redrawn: i64 = 0;
-            if let Some((image, known)) = below {
-                let from = z.wrapping_mul(SIDE).wrapping_add(x).wrapping_mul(4);
-                if let Some(pixel) = image.rgba.get(from..) {
-                    for (slot, &b) in under.iter_mut().zip(pixel.iter()) {
-                        *slot = b;
-                    }
-                }
-                redrawn = known.chunks.get(place(x, z).0).map(|c| c.1).unwrap_or(0);
-            }
-            // JourneyMap paints a cave map black where it saw only rock, and clear where it saw
-            // nothing at all. Neither hides what a friend saw.
-            let [ur, ug, ub, ua] = under;
-            let seen = ua != 0 && !(caves && ur == 0 && ug == 0 && ub == 0);
-            let c = match column(sheet, x, z) {
-                Some(c) if !(seen && redrawn > c.time) => c,
-                _ => {
-                    // Rock beside a cave that someone saw is black, as in JourneyMap's cave maps.
-                    let visited = match sheet.chunks.get(place(x, z).0) {
-                        Some(Some(_)) => true,
-                        _ => false,
-                    };
-                    rgba.extend_from_slice(&if caves && visited && ua == 0 { [0, 0, 0, 255] } else { under });
-                    continue;
-                }
+            let Some(c) = column(sheet, x, z) else {
+                // Rock beside a cave that someone saw is black. Where nobody was it is clear.
+                let visited = match sheet.chunks.get(place(x, z).0) {
+                    Some(Some(_)) => true,
+                    _ => false,
+                };
+                let empty: [u8; 4] = if caves && visited { [0, 0, 0, 255] } else { [0, 0, 0, 0] };
+                rgba.extend_from_slice(&empty);
+                continue;
             };
             let at = cell(x.wrapping_add(2), z.wrapping_add(2));
             let mixed = match look {
@@ -652,13 +568,6 @@ fn paint(land: &Land, look: Look, colors: &Colors, sky: Option<&Sheet>, below: O
                         None => false,
                     };
                     let biome = sheet.biomes.get(usize::from(c.biome)).map(|b| b.as_str()).unwrap_or("");
-                    let mut tint = tint;
-                    if is_swamp(biome) {
-                        // JourneyMap looks up this map's greens by chunk, not by block.
-                        let (rx, rz) = land.region;
-                        let dark = swamp::is_dark(in_world(rx, x).div_euclid(16), in_world(rz, z).div_euclid(16));
-                        tint.grass = if dark { DARK_SWAMP } else { SWAMP };
-                    }
                     biome_color(c, leaves, biome, &tint)
                 }
                 _ => {
@@ -730,9 +639,8 @@ impl Mark {
     }
 }
 
-/// Stands for everything that a tile shows: two that are the same look the same. `below` is the mark
-/// of JourneyMap's tile, and what is known of when its chunks changed.
-fn mark(land: &Land, look: Look, sky: Option<&Sheet>, below: Option<(u64, &Under)>) -> u64 {
+/// Stands for everything that a tile shows: two that are the same look the same.
+fn mark(land: &Land, look: Look, sky: Option<&Sheet>) -> u64 {
     let mut m = Mark::new();
     m.text(VERSION.as_bytes());
     for name in land.sheet.biomes.iter() {
@@ -761,22 +669,17 @@ fn mark(land: &Land, look: Look, sky: Option<&Sheet>, below: Option<(u64, &Under
             m.add(u64::from(d));
         }
     }
-    if let Some((file, _)) = below {
-        m.add(file);
-    }
     for (at, chunk) in land.sheet.chunks.iter().enumerate() {
         let Some(columns) = chunk else {
             m.add(0);
             continue;
         };
-        let redrawn = below.and_then(|(_, u)| u.chunks.get(at)).map(|c| c.1).unwrap_or(0);
         for (i, c) in columns.iter().enumerate() {
             if c.time == 0 {
                 m.add(1);
                 continue;
             }
-            let mut n: u64 = if redrawn > c.time { 2 } else { 3 };
-            n = n.wrapping_shl(8) | u64::from(c.fluid);
+            let mut n: u64 = 0x200 | u64::from(c.fluid);
             if blocks {
                 n = n.wrapping_shl(8) | u64::from(c.depth);
                 n = n.wrapping_shl(16) | u64::from(c.block);
@@ -804,7 +707,7 @@ fn mark(land: &Land, look: Look, sky: Option<&Sheet>, below: Option<(u64, &Under
 pub enum Outcome {
     /// How many tiles were drawn or taken away. 0 means that they were right already.
     Done(u32),
-    /// JourneyMap was writing its tile, or the disk is full. Try again later.
+    /// Something couldn't be read or written, as when the disk is full. Try again later.
     Later,
 }
 
@@ -846,19 +749,16 @@ pub fn place_of(dimension: &str, view: &str) -> Option<Place> {
 
 impl Painter {
     /// The folders of a view.
-    fn folders(world: &[String], dimension: &str, view: &str) -> Vec<String> {
-        let mut out = world.to_vec();
-        out.push(String::from(dimension));
-        out.push(String::from(view));
-        out
+    fn folders(server: &str, dimension: &str, view: &str) -> Vec<String> {
+        vec![String::from(server), String::from(dimension), String::from(view)]
     }
 
     /// Where what is on the map is kept, and whose of it counts.
     #[unconfined]
     fn whose(&self, settings: &friends::Settings) -> (PathBuf, Vec<String>) {
         let mut friends = Vec::new();
-        // The map shows one world. Land of others is only kept.
-        if !settings.shown.is_empty() && settings.map.len() == 2 {
+        // The map shows one server. Land of others is only kept.
+        if !settings.shown.is_empty() {
             for friend in friends::list(&self.store) {
                 friends.push(friend.id);
             }
@@ -881,8 +781,8 @@ impl Painter {
                 known.insert((k.dimension, Some(k.place), k.x, k.z), true);
             }
         }
-        for layer in self.map.drawn.layers() {
-            let (Some(dimension), Some(view)) = (layer.path.get(2), layer.path.get(3)) else {
+        for layer in self.map.drawn() {
+            let (Some(dimension), Some(view)) = (layer.path.get(1), layer.path.get(2)) else {
                 continue;
             };
             let place = place_of(dimension.as_str(), view.as_str());
@@ -896,12 +796,12 @@ impl Painter {
         out
     }
 
-    /// Takes away what was drawn for another map than the one that is set now.
+    /// Takes away what was drawn of another server than the one on the map now.
     #[unconfined]
     pub fn tidy(&self) {
-        let map = friends::settings(&self.store).map;
-        for layer in self.map.drawn.layers() {
-            if layer.path.get(..2) != Some(map.as_slice()) {
+        let shown = friends::on_map(&self.store);
+        for layer in self.map.drawn() {
+            if shown.as_ref() != Some(&layer.server) {
                 for &(x, z) in layer.tiles.iter() {
                     self.remove(&layer.path, x, z);
                 }
@@ -915,7 +815,7 @@ impl Painter {
     pub fn touched(&self, change: &uploads::Change) -> Vec<Spot> {
         let settings = friends::settings(&self.store);
         let mut out: Vec<Spot> = Vec::new();
-        if change.world != settings.shown {
+        if change.server != settings.shown {
             return out;
         }
         let dimension = String::from(change.dimension);
@@ -970,15 +870,16 @@ impl Painter {
     #[unconfined]
     pub fn draw(&self, spot: &Spot) -> Outcome {
         let settings = friends::settings(&self.store);
-        if settings.map.len() != 2 {
+        let Some(server) = friends::on_map(&self.store) else {
             return Outcome::Done(0);
-        }
+        };
+        let server = server.as_str();
         let (dimension, x, z) = (spot.0.as_str(), spot.2, spot.3);
         let views = views(dimension, spot.1);
         let Some((first, _)) = views.first() else {
             return Outcome::Done(0);
         };
-        let first = self.map.drawn.tile_file(&Painter::folders(&settings.map, dimension, first.as_str()), x, z);
+        let first = self.map.tile_file(&Painter::folders(server, dimension, first.as_str()), x, z);
         let from = first.with_extension("from");
 
         // What it is made from: this region, those around it, and for caves the ground above.
@@ -1022,7 +923,7 @@ impl Painter {
         let files = self.files(&settings, &keys);
         if !own.iter().any(|k| files.contains_key(k)) {
             drop(reading);
-            return self.clear(&settings.map, dimension, &views, x, z);
+            return self.clear(server, dimension, &views, x, z);
         }
         let mut sources = String::from(VERSION);
         for key in keys.iter() {
@@ -1033,10 +934,6 @@ impl Painter {
                     sources.push_str(format!("{}@{} ", crate::sha256::short(file), when).as_str());
                 }
             }
-        }
-        for (view, _) in views.iter() {
-            let below = self.map.under.tile_file(&Painter::folders(&settings.map, dimension, view.as_str()), x, z);
-            sources.push_str(format!(";{}", changed(&below)).as_str());
         }
         if let Ok(old) = fs::read_to_string(&from) {
             if old == sources && first.exists() {
@@ -1052,7 +949,7 @@ impl Painter {
                         all.lay_all(&sheet);
                     }
                 }
-                Some(Land { region: (x, z), sheet: all, top: Vec::new(), ground: Vec::new(), biomes: Vec::new(), tints: Vec::new(), dry: Vec::new() })
+                Some(Land { sheet: all, top: Vec::new(), ground: Vec::new(), biomes: Vec::new(), tints: Vec::new(), dry: Vec::new() })
             }
         };
         let sky = if caves { gather(&files, &sky) } else { None };
@@ -1063,7 +960,7 @@ impl Painter {
 
         let mut drawn: u32 = 0;
         for (view, look) in views.iter() {
-            let folders = Painter::folders(&settings.map, dimension, view.as_str());
+            let folders = Painter::folders(server, dimension, view.as_str());
             match self.tile(&land, *look, sky.as_ref(), &folders, x, z) {
                 Outcome::Done(n) => drawn = drawn.saturating_add(n),
                 Outcome::Later => return Outcome::Later,
@@ -1075,13 +972,18 @@ impl Painter {
                 Look::Caves => view.as_str(),
                 _ => continue,
             };
-            let file = self.map.drawn.biome_file(&Painter::folders(&settings.map, dimension, kept), x, z);
+            let file = self.map.biome_file(&Painter::folders(server, dimension, kept), x, z);
             if !self.store.keep(&file, &biome_cells(&land.sheet)) {
                 return Outcome::Later;
             }
+            self.map.biomes_changed();
         }
         if !self.store.keep(&from, sources.as_bytes()) {
             return Outcome::Later;
+        }
+        // If another server went on the map meanwhile, this doesn't belong there.
+        if friends::on_map(&self.store).as_deref() != Some(server) {
+            self.tidy();
         }
         Outcome::Done(drawn)
     }
@@ -1089,67 +991,15 @@ impl Painter {
     /// Draws one tile, unless it is right already.
     #[unconfined]
     fn tile(&self, land: &Land, look: Look, sky: Option<&Sheet>, folders: &[String], x: i64, z: i64) -> Outcome {
-        let below = self.map.under.tile_file(folders, x, z);
-        let file = self.map.drawn.tile_file(folders, x, z);
-        let (memory, note) = (file.with_extension("under"), file.with_extension("look"));
-        // JourneyMap's tile, by its bytes, and what the note says of the one drawn before.
-        let when = changed(&below);
-        let mut bytes: Vec<u8> = Vec::new();
-        if when != 0 {
-            match fs::read(&below) {
-                Ok(b) => bytes = b,
-                Err(_) => return Outcome::Later,
-            }
-        }
-        let mut own = Mark::new();
-        own.text(&bytes);
-        let own = own.0;
-        let own_text = format!("{}", own);
-        let old = fs::read_to_string(&note).unwrap_or(String::new());
-        let (old_own, old_mark) = old.split_once(' ').unwrap_or(("", ""));
-
-        let mut picture: Option<png::Image> = None;
-        let mut under: Option<Under> = None;
-        if when != 0 {
-            under = Under::load(&memory);
-            if under.is_none() || old_own != own_text.as_str() {
-                // JourneyMap may be writing it at this moment. Then a later try finds it whole.
-                let Some(image) = png::decode(&bytes) else {
-                    return Outcome::Later;
-                };
-                if image.width == SIDE && image.height == SIDE {
-                    let new = look_under(&image, under, when);
-                    if !self.store.keep(&memory, &new.bytes()) {
-                        return Outcome::Later;
-                    }
-                    under = Some(new);
-                    picture = Some(image);
-                } else {
-                    under = None;
-                }
-            }
-        }
-        let mark = format!("{}", mark(land, look, sky, under.as_ref().map(|u| (own, u))));
-        let new = format!("{} {}", own_text, mark);
-        if old_mark == mark.as_str() && file.exists() {
-            if old_own != own_text.as_str() && !self.store.keep(&note, new.as_bytes()) {
-                return Outcome::Later;
-            }
+        let file = self.map.tile_file(folders, x, z);
+        let note = file.with_extension("look");
+        let mark = format!("{}", mark(land, look, sky));
+        if file.exists() && fs::read_to_string(&note).unwrap_or(String::new()) == mark {
             return Outcome::Done(0);
         }
-        if under.is_some() && picture.is_none() {
-            picture = png::decode(&bytes);
-            if picture.is_none() {
-                return Outcome::Later;
-            }
-        }
-        let both = match (&picture, &under) {
-            (Some(p), Some(u)) => Some((p, u)),
-            _ => None,
-        };
-        let image = paint(land, look, &self.colors, sky, both);
+        let image = paint(land, look, &self.colors, sky);
         let saved = match png::encode(&image) {
-            Some(bytes) => self.store.keep(&file, &bytes) && self.store.keep(&note, new.as_bytes()),
+            Some(bytes) => self.store.keep(&file, &bytes) && self.store.keep(&note, mark.as_bytes()),
             None => false,
         };
         if !saved {
@@ -1160,12 +1010,12 @@ impl Painter {
         Outcome::Done(1)
     }
 
-    /// Takes a region's drawn tiles away, so the mod's own show again.
+    /// Takes a region's tiles away.
     #[unconfined]
-    fn clear(&self, world: &[String], dimension: &str, views: &[(String, Look)], x: i64, z: i64) -> Outcome {
+    fn clear(&self, server: &str, dimension: &str, views: &[(String, Look)], x: i64, z: i64) -> Outcome {
         let mut gone: u32 = 0;
         for (view, _) in views.iter() {
-            if self.remove(&Painter::folders(world, dimension, view.as_str()), x, z) {
+            if self.remove(&Painter::folders(server, dimension, view.as_str()), x, z) {
                 gone = gone.saturating_add(1);
             }
         }
@@ -1174,23 +1024,24 @@ impl Painter {
 
     #[unconfined]
     fn remove(&self, folders: &[String], x: i64, z: i64) -> bool {
-        let tile = self.map.drawn.tile_file(folders, x, z);
+        let tile = self.map.tile_file(folders, x, z);
         if !tile.exists() {
             return false;
         }
         self.store.remove(&tile.with_extension("from"));
         self.store.remove(&tile.with_extension("look"));
-        self.store.remove(&tile.with_extension("under"));
-        self.store.remove(&self.map.drawn.biome_file(folders, x, z));
+        self.store.remove(&self.map.biome_file(folders, x, z));
         let gone = self.store.remove(&tile);
         if folders.last().map(|v| v.as_str()) == Some("biome") {
-            if let Some(above) = folders.get(..3) {
+            if let Some(above) = folders.get(..2) {
                 let mut path = above.to_vec();
                 path.push(String::from("biomes"));
-                self.store.remove(&self.map.drawn.biome_file(&path, x, z));
+                self.store.remove(&self.map.biome_file(&path, x, z));
             }
         }
+        thumbs::forget(&self.store, folders, x, z);
         self.map.changed(folders, x, z);
+        self.map.biomes_changed();
         gone
     }
 }

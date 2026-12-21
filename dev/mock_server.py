@@ -1,7 +1,7 @@
 """A stand-in for the Rattle server, for testing the viewer and the tunnel end to end.
 
-Serves the same routes as src/main.rs from fake JourneyMap data that it generates: a few
-checkerboard tiles, two waypoints, and the real screenshot log if COORDS_FILE points at it.
+Serves the same routes as src/main.rt from made-up data: a few checkerboard tiles, and the real
+screenshot log if COORDS_FILE points at it.
 
     python3 dev/mock_server.py            # http://127.0.0.1:8095
 """
@@ -19,7 +19,7 @@ PKG = Path(os.environ.get("PKG_ROOT", WEB / "pkg"))
 COORDS = Path(os.environ.get("COORDS_FILE", "/mnt/c/Users/bit/Claude/minecraft-coordinates.json"))
 PORT = int(os.environ.get("PORT", "8095"))
 DIMENSIONS = {"Overworld": "minecraft:overworld", "Nether": "minecraft:the_nether", "End": "minecraft:the_end"}
-LAYER = ["mp", "Test Realm", "overworld", "day"]
+LAYER = ["Test Realm", "overworld", "day"]
 # Regions around the logged screenshot spots, so their pins land on tiles.
 TILES = [(x, z) for x in range(-16, -2) for z in range(-6, 0)]
 
@@ -56,7 +56,7 @@ def coords():
 
 class Handler(BaseHTTPRequestHandler):
     def send(self, status, kind, body):
-        # The same ETag scheme as src/main.rs: FNV-1a 64 of the body, weak and strong forms alike.
+        # The same ETag scheme as src/main.rt: FNV-1a 64 of the body, weak and strong forms alike.
         tag = None
         if status == 200:
             h = 0xcbf29ce484222325
@@ -96,14 +96,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200, kind, file.read_bytes())
         if path == "/api/layers":
             return self.send(200, "application/json", json.dumps([{
-                "path": LAYER, "world": {"id": "mp/Test Realm", "name": "Test Realm"},
-                "dimension": {"id": "minecraft:overworld", "path": LAYER[:3]}, "view": {"kind": "day"}, "tiles": TILES}]).encode())
-        if path == "/api/waypoints":
-            points = [{"world": "mp/Test Realm", "name": "Allay cage", "x": -3489, "y": 82, "z": -1028,
-                       "color": 0x33CCFF, "dims": ["minecraft:overworld"]},
-                      {"world": "mp/Test Realm", "name": "Desert", "x": -7994, "y": 64, "z": -2703,
-                       "color": 0xFFAA00, "dims": ["minecraft:overworld"]}]
-            return self.send(200, "application/json", json.dumps(points).encode())
+                "path": LAYER, "server": "Test Realm",
+                "dimension": {"id": "minecraft:overworld", "path": LAYER[:2]}, "view": {"kind": "day"}, "tiles": TILES}]).encode())
         if path == "/api/coords":
             return self.send(200, "application/json", json.dumps(coords()).encode())
         if path.startswith("/tiles/"):

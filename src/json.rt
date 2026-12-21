@@ -1,4 +1,4 @@
-//! A small JSON reader for JourneyMap's older waypoint files, and helpers for writing JSON.
+//! A small JSON reader, for the screenshot log, and helpers for writing JSON.
 //! Numbers are read as whole blocks (`i64`), since coordinates and colours are all this needs.
 //!
 //! Plain Rattle: no operator here can overflow or index out of bounds. Positions move with
@@ -236,7 +236,7 @@ impl<'a> Reader<'a> {
             }
         }
         if self.peek() == Some(b'e') || self.peek() == Some(b'E') {
-            // Exponents don't occur in JourneyMap's files; skip them.
+            // Coordinates have no exponents; skip them.
             self.bump();
             if self.peek() == Some(b'+') || self.peek() == Some(b'-') {
                 self.bump();

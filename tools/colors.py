@@ -4,14 +4,13 @@
 Usage: tools/colors.py <map-mod>/shared/colors.json > src/colors.txt
 
 The colours are plain averages of the game's textures, rounded down, which map-mod exports.
-JourneyMap starts from the same ones, so uploaded land meets its tiles without a seam. Where a block's
-look isn't the average of its textures, such as a chest's, tools/measured.txt has the colour that it had
-in JourneyMap's pictures of a test world: a block or one of its states, and the colour."""
+Where a block's look isn't the average of its textures, such as a chest's, tools/measured.txt has its
+colour, measured on a test world: a block or one of its states, and the colour."""
 import json
 import os
 import sys
 
-# It multiplies these leaves by their fixed tint twice.
+# These leaves are multiplied by their fixed tint twice, which looks right beside the others.
 TWICE = {"birch_leaves": "80a755", "spruce_leaves": "619961"}
 
 

@@ -1,56 +1,42 @@
 //! The biome index: which biome each explored spot has, and where each patch of a biome is. A thread
-//! of its own looks at the map mod's files, every ten seconds while someone has the map open and
-//! once a minute otherwise, reads the ones that changed, and writes to the data folder:
+//! of its own keeps it. Whenever the drawers have changed any biomes, it reads those again and writes
+//! to the data folder:
 //!
-//!   biomes/<world…>/<dimension>/<x>,<z>.json   {"names":["",…],"runs":[id,count,…]}: the surface
+//!   biomes/<server>/<dimension>/<x>,<z>.json   {"names":["",…],"runs":[id,count,…]}: the surface
 //!       biome of each 4×4-block cell of the region, row by row, as runs of an index into names;
 //!       index 0 is unexplored
-//!   biomes/<world…>/<dimension>/<slice>/<x>,<z>.json   the same for the caves, at each slice's cave
-//!       floors, and only where the cave map shows something. The Nether has none, as its biomes are
-//!       the same all the way up.
+//!   biomes/<server>/<dimension>/<slice>/<x>,<z>.json   the same for the caves, at each slice's cave
+//!       floors, and only where someone has been. The Nether has none, as its biomes are the same
+//!       all the way up.
 //!   biomes/areas.json   [{"path":[folders…],"areas":[["minecraft:plains",x,z,cells],…]},…]:
 //!       each connected patch, with the block of it nearest its centroid, and its size in cells
 
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::UNIX_EPOCH;
 
 use crate::clock;
 use crate::log;
-use crate::map::Map;
-use crate::net::Net;
+use crate::map;
+use crate::map::{BiomeRegion, Map};
 use crate::store::{shown, Store};
 use crate::draw;
 use crate::json;
 use crate::model;
-use crate::png;
-use crate::model::{BiomeRegion, Names, Reading, Wanted, CELLS, CELL_SIDE as SIDE};
+use crate::model::{Names, CELLS, CELL_SIDE as SIDE};
 
-/// No chunk comes near this unpacked; real ones are some 100 KiB.
-const MAX_CHUNK: usize = 2 * 1024 * 1024;
 /// Patches smaller than this many cells (16 blocks each) are left out of the areas.
 const MIN_AREA: i64 = 16;
-/// How often a file with unreadable chunks is tried again before waiting for it to change. The
-/// game may be writing it at that moment.
-const TRIES: u32 = 3;
+/// How many seconds there are at least between two rounds.
+const PAUSE: u32 = 5;
 
 #[derive(Drop)]
 struct Region {
     x: i64,
     z: i64,
-    /// When the file read had last changed, or 0 if there is none.
+    /// When the file read had last changed.
     when: u64,
-    /// The same for the mod's picture of a slice.
-    pictured: u64,
-    /// The same for what friends sent.
-    over: u64,
-    tries: u32,
-    /// What the map mod's file holds.
-    under: Vec<u8>,
-    /// That with what friends sent over it.
     cells: Vec<u8>,
     /// Which cells belong to a finished patch.
     finished: Vec<bool>,
@@ -287,219 +273,143 @@ fn changed(path: &Path) -> Option<u64> {
     u64::try_from(since.as_millis()).ok()
 }
 
-/// Which cells of a cave map show something. It is black where there is only rock, and clear where
-/// nobody has been.
-fn shown_cells(picture: &[u8]) -> Option<Vec<bool>> {
-    let image = png::decode(picture)?;
-    if image.width != SIDE.wrapping_mul(4) || image.height != image.width {
-        return None;
+/// Where a region's own file is.
+fn region_file(store: &Store, path: &[String], x: i64, z: i64) -> PathBuf {
+    let mut out = store.root().join("biomes");
+    for part in path.iter() {
+        out.push(part.as_str());
     }
-    let mut out = vec![false; CELLS];
-    for (i, pixel) in image.rgba.chunks_exact(4).enumerate() {
-        if let [r, g, b, a] = *pixel {
-            if a != 0 && (r != 0 || g != 0 || b != 0) {
-                let x = i.checked_rem(image.width)? / 4;
-                let z = i.checked_div(image.width)? / 4;
-                *out.get_mut(z.wrapping_mul(SIDE).wrapping_add(x))? = true;
-            }
+    out.join(format!("{},{}.json", x, z).as_str())
+}
+
+impl Dimension {
+    /// Which patches are finished has to be worked out again.
+    fn reopen(&mut self) {
+        self.finished.clear();
+        for r in self.regions.iter_mut() {
+            r.finished = vec![false; CELLS];
         }
     }
-    Some(out)
-}
 
-/// What to do for a region of which a file changed.
-#[derive(Drop)]
-struct Job<'a> {
-    region: &'a BiomeRegion,
-    /// Its place in the dimensions.
-    at: usize,
-    when: u64,
-    pictured: u64,
-    over: u64,
-    tries: u32,
-    /// Whether the map mod's file is to be read, and not only what friends sent.
-    read: bool,
-    wanted: Wanted,
-}
-
-impl<'a> Job<'a> {
+    /// Reads a region if it changed, and says whether it did.
     #[unconfined]
-    fn new(region: &'a BiomeRegion, at: usize, d: &Dimension) -> Option<Job<'a>> {
-        // Taken before the files are read, so a change during the reading shows up next time.
-        let when = region.file.as_ref().and_then(|f| changed(f)).unwrap_or(0);
-        let pictured = region.caves.as_ref().and_then(|c| changed(&c.1)).unwrap_or(0);
-        let over = region.over.as_ref().and_then(|f| changed(f)).unwrap_or(0);
-        let known = d.regions.iter().find(|r| r.x == region.x && r.z == region.z);
-        let mut tries: u32 = 0;
-        let mut read = when != 0;
-        if let Some(r) = known {
-            let same = r.when == when && r.pictured == pictured;
-            if same {
-                read = when != 0 && r.tries != 0 && r.tries < TRIES;
-                tries = r.tries;
-            }
-            if !read && same && r.over == over {
-                return None;
-            }
-        } else if when == 0 && over == 0 {
-            return None;
-        }
-        let cells = match known {
-            Some(r) => r.under.clone(),
-            None => vec![0u8; CELLS],
+    fn read(&mut self, region: &BiomeRegion, store: &Store, names: &mut Names) -> bool {
+        // Taken before the file is read, so a change during the reading shows up next time.
+        let Some(when) = changed(&region.file) else {
+            return false;
         };
-        let wanted = Wanted { slice: region.caves.as_ref().map(|c| c.0), shown: Vec::new(), cells };
-        Some(Job { region, at, when, pictured, over, tries, read, wanted })
-    }
-
-    /// Puts together what was read and what friends sent, and saves it.
-    #[unconfined]
-    fn finish(self, d: &mut Dimension, store: &Store, names: &mut Names) {
-        let Job { region, at: _, when, pictured, over, tries, read: _, wanted } = self;
         let (x, z) = (region.x, region.z);
-        let under = wanted.cells;
-        let mut cells = under.clone();
-        if let (true, Some(file)) = (over != 0, &region.over) {
-            if let Ok(bytes) = fs::read(file) {
-                draw::read_biome_cells(&bytes, &mut cells, names);
-            }
+        let known = self.regions.iter().position(|r| r.x == x && r.z == z);
+        let before = known.and_then(|i| self.regions.get(i));
+        if before.map(|r| r.when) == Some(when) {
+            return false;
         }
-        let mut out = store.root().join("biomes");
-        for part in region.path.iter() {
-            out.push(part.as_str());
+        let mut cells = vec![0u8; CELLS];
+        if let Ok(bytes) = fs::read(&region.file) {
+            draw::read_biome_cells(&bytes, &mut cells, names);
         }
-        save(store, &out.join(format!("{},{}.json", x, z).as_str()), &region_json(&cells, names));
-        let known = d.regions.iter().position(|r| r.x == x && r.z == z);
+        save(store, &region_file(store, &self.path, x, z), &region_json(&cells, names));
         // A biome never changes, but which one is on the surface can, say where someone digs down
         // to a cave. Then no patch can be taken as finished.
-        let moved = match known.and_then(|i| d.regions.get(i)) {
+        let moved = match before {
             Some(r) => r.cells.iter().zip(cells.iter()).any(|(&a, &b)| a != 0 && a != b),
             None => false,
         };
         if moved {
-            d.finished.clear();
-            for r in d.regions.iter_mut() {
-                r.finished = vec![false; CELLS];
-            }
+            self.reopen();
         }
-        match known.and_then(|i| d.regions.get_mut(i)) {
+        match known.and_then(|i| self.regions.get_mut(i)) {
             Some(r) => {
                 r.when = when;
-                r.pictured = pictured;
-                r.over = over;
-                r.tries = tries;
-                r.under = under;
                 r.cells = cells;
             }
-            None => d.regions.push(Region { x, z, when, pictured, over, tries, under, cells, finished: vec![false; CELLS] }),
+            None => self.regions.push(Region { x, z, when, cells, finished: vec![false; CELLS] }),
         }
+        true
+    }
+
+    /// Drops the regions that aren't on the map any more, and says whether there were any.
+    #[unconfined]
+    fn drop_gone(&mut self, there: &HashMap<PathBuf, bool>, store: &Store) -> bool {
+        let count = self.regions.len();
+        let mut kept = Vec::new();
+        for r in std::mem::replace(&mut self.regions, Vec::new()) {
+            let file = region_file(store, &self.path, r.x, r.z);
+            if there.contains_key(&file) {
+                kept.push(r);
+            } else {
+                store.remove(&file);
+            }
+        }
+        self.regions = kept;
+        let any = self.regions.len() != count;
+        if any {
+            self.reopen();
+        }
+        any
     }
 }
 
-/// Reads one of the map mod's files once, for all that the jobs want of it.
+/// Deletes the files of regions that went off the map while the server wasn't running.
 #[unconfined]
-fn read(file: &Path, jobs: &mut Vec<Job>, map: &Map, names: &mut Names, buffer: &mut Vec<u8>) {
-    let mut wanted: Vec<Wanted> = Vec::new();
-    let mut whose: Vec<usize> = Vec::new();
-    for (i, job) in jobs.iter_mut().enumerate() {
-        if !job.read {
-            continue;
-        }
-        if let Some((_, picture)) = &job.region.caves {
-            match fs::read(picture).ok().and_then(|bytes| shown_cells(&bytes)) {
-                Some(shown) => job.wanted.shown = shown,
-                // The game may be writing it at this moment.
-                None => {
-                    job.tries = job.tries.saturating_add(1);
-                    continue;
-                }
+fn sweep(store: &Store, dir: &Path, depth: u32, there: &HashMap<PathBuf, bool>) {
+    for (name, is_dir) in map::children(dir) {
+        let path = dir.join(name.as_str());
+        if is_dir {
+            if depth < 4 {
+                sweep(store, &path, depth.saturating_add(1), there);
             }
-        }
-        whose.push(i);
-        wanted.push(std::mem::replace(&mut job.wanted, Wanted { slice: None, shown: Vec::new(), cells: Vec::new() }));
-    }
-    if wanted.is_empty() {
-        return;
-    }
-    let reading = match fs::read(file) {
-        Ok(bytes) => map.read_biomes(&bytes, &mut wanted, names, buffer),
-        Err(_) => Reading::Partly,
-    };
-    let mut last = false;
-    for (i, w) in whose.into_iter().zip(wanted.into_iter()) {
-        if let Some(job) = jobs.get_mut(i) {
-            job.wanted = w;
-            job.tries = match reading {
-                Reading::Whole => 0,
-                _ => job.tries.saturating_add(1),
-            };
-            last = last || job.tries == TRIES;
-        }
-    }
-    if last {
-        match reading {
-            Reading::Unknown(format) => log::note(format!("biomes: {} is in a format this doesn't know ({}), so its new areas get no biomes", shown(file), format).as_str()),
-            _ => log::note(format!("biomes: some chunks of {} can't be read", shown(file)).as_str()),
+        } else if depth > 0 && !there.contains_key(&path) {
+            store.remove(&path);
         }
     }
 }
 
 /// Keeps the index current for as long as the server runs.
 #[unconfined]
-pub fn keep(map: Map, store: Store, net: Arc<Net>) {
-    let cache = store.root();
+pub fn keep(map: Map, store: Store) {
     let mut names = Names::new();
     let mut dimensions: Vec<Dimension> = Vec::new();
-    let mut buffer = vec![0u8; MAX_CHUNK];
+    let mut first = true;
     loop {
-        let mut fresh = false;
-        let mut regions = map.biome_regions();
-        // Regions that only friends had seen, once what they sent is taken away.
-        for d in dimensions.iter() {
-            for r in d.regions.iter() {
-                if r.over != 0 && !regions.iter().any(|g| g.x == r.x && g.z == r.z && g.path == d.path) {
-                    regions.push(BiomeRegion { path: d.path.clone(), x: r.x, z: r.z, file: None, caves: None, over: None });
-                }
-            }
+        // Asked before looking, so that what changes meanwhile gets another round.
+        map.take_biomes_changed();
+        let regions = map.biome_regions();
+        let mut there: HashMap<PathBuf, bool> = HashMap::new();
+        for r in regions.iter() {
+            there.insert(region_file(&store, &r.path, r.x, r.z), true);
         }
-        // The surface and the slices of one file come one after another.
-        let mut next: usize = 0;
-        while let Some(first) = regions.get(next) {
-            let mut jobs: Vec<Job> = Vec::new();
-            while let Some(region) = regions.get(next).filter(|r| r.file == first.file) {
-                next = next.saturating_add(1);
-                let at = match dimensions.iter().position(|d| d.path == region.path) {
-                    Some(i) => i,
-                    None => {
-                        dimensions.push(Dimension { path: region.path.clone(), regions: Vec::new(), finished: Vec::new() });
-                        dimensions.len().saturating_sub(1)
-                    }
-                };
-                if let Some(job) = dimensions.get(at).and_then(|d| Job::new(region, at, d)) {
-                    jobs.push(job);
+        // The first time also writes the areas if there are none.
+        let mut fresh = first;
+        if first {
+            sweep(&store, &store.root().join("biomes"), 0, &there);
+            first = false;
+        }
+        for d in dimensions.iter_mut() {
+            fresh = d.drop_gone(&there, &store) || fresh;
+        }
+        dimensions.retain(|d| !d.regions.is_empty());
+        for region in regions.iter() {
+            let at = match dimensions.iter().position(|d| d.path == region.path) {
+                Some(i) => i,
+                None => {
+                    dimensions.push(Dimension { path: region.path.clone(), regions: Vec::new(), finished: Vec::new() });
+                    dimensions.len().saturating_sub(1)
                 }
-            }
-            if let Some(file) = &first.file {
-                read(file, &mut jobs, &map, &mut names, &mut buffer);
-            }
-            for job in jobs {
-                if let Some(d) = dimensions.get_mut(job.at) {
-                    job.finish(d, &store, &mut names);
-                    fresh = true;
-                }
+            };
+            if let Some(d) = dimensions.get_mut(at) {
+                fresh = d.read(region, &store, &mut names) || fresh;
             }
         }
         if fresh {
-            save(&store, &areas_file(cache), &areas_json(&mut dimensions, &names));
+            save(&store, &areas_file(store.root()), &areas_json(&mut dimensions, &names));
         }
-        // The map being switched between with and without uploads counts as well.
-        let shows = map.shows();
-        for waited in 0..60u32 {
+        let mut waited: u32 = 0;
+        let mut news = false;
+        while !news || waited < PAUSE {
             clock::sleep(1000);
-            let watched = net.streams.load(Ordering::SeqCst) > 0;
-            if map.shows() != shows || (watched && waited >= 9) {
-                break;
-            }
+            waited = waited.saturating_add(1);
+            news = map.take_biomes_changed() || news;
         }
     }
 }

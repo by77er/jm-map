@@ -125,7 +125,7 @@ fn written(answer: &Answer) -> Vec<u8> {
 
 #[unconfined]
 fn send(stream: TcpStream, answer: &Answer, then: Then) -> Order {
-    // Never the key, the world or the friend.
+    // Never the key, the server or the friend.
     log::note(format!("{} (upload)", answer.status).as_str());
     Order::Send(stream, written(answer), then)
 }
@@ -137,7 +137,7 @@ pub struct Request<'a> {
     /// What follows /api/contribute/ in its path.
     pub rest: &'a [u8],
     pub authorization: Option<&'a [u8]>,
-    pub world: Option<&'a [u8]>,
+    pub server: Option<&'a [u8]>,
     pub length: Option<&'a [u8]>,
     pub encoding: Option<&'a [u8]>,
     pub chunked: bool,
@@ -146,7 +146,7 @@ pub struct Request<'a> {
 #[derive(Drop)]
 enum Next {
     Answer(Answer),
-    /// Read this many bytes of chunks, from this friend and of this world.
+    /// Read this many bytes of chunks, from this friend and of this server.
     Body(String, String, usize),
 }
 
@@ -160,8 +160,8 @@ pub fn handle(dir: &Store, limits: &Limits, request: &Request, start: Vec<u8>, s
         };
     match decide(dir, limits, request) {
         Next::Answer(answer) => send(stream, &answer, if has_body { Then::Leave } else { Then::Close }),
-        Next::Body(friend, world, length) => match Seat::take(&limits.arriving, MAX_ARRIVING) {
-            Some(seat) => Order::Read(stream, Upload { friend, world, seat }, start, length),
+        Next::Body(friend, server, length) => match Seat::take(&limits.arriving, MAX_ARRIVING) {
+            Some(seat) => Order::Read(stream, Upload { friend, server, seat }, start, length),
             None => {
                 let answer = refuse("429 Too Many Requests", "slow_down", "The server is busy with other uploads.", 2);
                 send(stream, &answer, Then::Leave)
@@ -213,13 +213,13 @@ fn decide(dir: &Store, limits: &Limits, request: &Request) -> Next {
     if let Some(wait) = limits.ask(friend.id.as_str(), now) {
         return Next::Answer(refuse("429 Too Many Requests", "slow_down", "Too many requests. Please wait.", wait));
     }
-    // `hello` may leave the world out, and look for it in the answer.
-    let known = match request.world {
-        Some(world) => friends::takes(dir, world),
+    // `hello` may leave the server out, and look for it in the answer.
+    let known = match request.server {
+        Some(server) => friends::takes(dir, server),
         None => path == b"hello",
     };
     if !known {
-        return Next::Answer(refuse("403 Forbidden", "wrong_world", "This server doesn't take land from this world.", 0));
+        return Next::Answer(refuse("403 Forbidden", "wrong_world", "This map doesn't take land of this server.", 0));
     }
     if path == b"hello" {
         if request.method != b"GET" {
@@ -229,21 +229,18 @@ fn decide(dir: &Store, limits: &Limits, request: &Request) -> Next {
         json::raw(&mut body, "{\"protocol\":1,\"name\":");
         json::quote(&mut body, friend.name.as_str());
         json::raw(&mut body, ",\"map\":");
-        let map = match settings.map.get(1) {
-            Some(folder) => folder.replace("~", " "),
-            None => String::new(),
-        };
+        let map = friends::on_map(dir).unwrap_or(String::new());
         json::quote(&mut body, map.as_str());
         json::raw(&mut body, ",\"worlds\":[");
         let mut first = true;
-        for world in friends::worlds(dir) {
-            if world.state != friends::State::On {
+        for server in friends::servers(dir) {
+            if server.state != friends::State::On {
                 continue;
             }
             json::raw(&mut body, if first { "{\"code\":" } else { ",{\"code\":" });
-            json::quote(&mut body, world.code.as_str());
+            json::quote(&mut body, server.code.as_str());
             json::raw(&mut body, ",\"name\":");
-            json::quote(&mut body, world.name.as_str());
+            json::quote(&mut body, server.name.as_str());
             json::raw(&mut body, "}");
             first = false;
         }
@@ -273,11 +270,11 @@ fn decide(dir: &Store, limits: &Limits, request: &Request) -> Next {
     if request.encoding != Some(b"gzip") {
         return Next::Answer(refuse("400 Bad Request", "bad_body", "The body must be gzip.", 0));
     }
-    let world = match request.world.map(|w| std::str::from_utf8(w)) {
+    let server = match request.server.map(|w| std::str::from_utf8(w)) {
         Some(Ok(w)) => String::from(w),
         _ => String::new(),
     };
-    Next::Body(friend.id, world, length)
+    Next::Body(friend.id, server, length)
 }
 
 /// Takes an upload whose body has come, or hasn't in time, and says whether something waits to be
@@ -285,7 +282,7 @@ fn decide(dir: &Store, limits: &Limits, request: &Request) -> Next {
 #[unconfined]
 pub fn arrive(dir: &Store, upload: &Upload, body: Option<Vec<u8>>, stream: TcpStream) -> (Order, bool) {
     let (answer, whole) = match body {
-        Some(body) => (store(dir, upload.friend.as_str(), upload.world.as_str(), &body), true),
+        Some(body) => (store(dir, upload.friend.as_str(), upload.server.as_str(), &body), true),
         None => (refuse("503 Service Unavailable", "incomplete", "The body didn't come whole. Please send it again.", 0), false),
     };
     let new = whole && answer.status == "200 OK";
@@ -299,7 +296,7 @@ fn welcome(dir: &Store, friend: &str) -> bool {
 }
 
 #[unconfined]
-fn store(dir: &Store, friend: &str, world: &str, body: &[u8]) -> Answer {
+fn store(dir: &Store, friend: &str, server: &str, body: &[u8]) -> Answer {
     let count = match uploads::read_body(body) {
         Ok(batch) => batch.chunks.len(),
         Err(Refusal::Bad(why)) => return refuse("400 Bad Request", "bad_body", why, 0),
@@ -309,11 +306,11 @@ fn store(dir: &Store, friend: &str, world: &str, body: &[u8]) -> Answer {
     if !welcome(dir, friend) {
         return refuse("401 Unauthorized", "bad_key", "This key doesn't work.", 0);
     }
-    // So may the world.
-    if !friends::takes(dir, world.as_bytes()) {
-        return refuse("403 Forbidden", "wrong_world", "This server doesn't take land from this world.", 0);
+    // So may the server.
+    if !friends::takes(dir, server.as_bytes()) {
+        return refuse("403 Forbidden", "wrong_world", "This map doesn't take land of this server.", 0);
     }
-    match uploads::take(dir, world, friend, body) {
+    match uploads::take(dir, server, friend, body) {
         Taken::Yes => {
             let mut out = Vec::new();
             json::raw(&mut out, "{\"accepted\":");

@@ -1,11 +1,7 @@
-//! What the map is made of, whichever mod drew it: worlds, dimensions, layers of tiles, waypoints
-//! and biomes. The rest of the server knows only these; journeymap.rt turns JourneyMap's folders and
-//! files into them, and journeymap_cache.rt its chunk cache.
+//! What the map is made of: servers, dimensions, layers of tiles, and biomes.
 //!
 //! A tile is a 512×512 PNG of one region, one block a pixel. Dimensions go by the game's own ids,
 //! such as "minecraft:the_nether".
-
-use std::path::PathBuf;
 
 use crate::json;
 
@@ -18,20 +14,11 @@ pub enum View {
     Biome,
     /// The caves between two heights, both included.
     Caves { from: i64, to: i64 },
-    /// Anything else, by the name its source gives it.
-    Other(String),
-}
-
-#[derive(Drop)]
-pub struct World {
-    pub id: String,
-    /// Its name for people.
-    pub name: String,
 }
 
 #[derive(Drop)]
 pub struct Dimension {
-    /// The game's id, or the source's own name if it isn't one of the game's three.
+    /// The game's id.
     pub id: String,
     /// The folders that stand for it in this server's URLs.
     pub path: Vec<String>,
@@ -41,65 +28,17 @@ pub struct Dimension {
 pub struct Layer {
     /// The folders that stand for it in this server's URLs.
     pub path: Vec<String>,
-    pub world: World,
+    /// The name of the server or Realm.
+    pub server: String,
     pub dimension: Dimension,
     pub view: View,
     /// The regions that have a tile.
     pub tiles: Vec<(i64, i64)>,
 }
 
-#[derive(Drop)]
-pub struct Waypoint {
-    /// The id of its world.
-    pub world: String,
-    pub name: String,
-    pub x: i64,
-    pub y: i64,
-    pub z: i64,
-    /// The ids of the dimensions it shows in, at least one.
-    pub dims: Vec<String>,
-    /// 0xRRGGBB
-    pub color: i64,
-}
-
-/// A region whose biomes can be read, on the surface or in one slice of the caves.
-#[derive(Drop)]
-pub struct BiomeRegion {
-    /// Its dimension's folders, and for a slice the cave map's own.
-    pub path: Vec<String>,
-    pub x: i64,
-    pub z: i64,
-    /// The map mod's file, if it has one.
-    pub file: Option<PathBuf>,
-    /// The slice, and the mod's picture of it. Only what that shows is read.
-    pub caves: Option<(i64, PathBuf)>,
-    /// What friends sent of it (draw.rt), which goes over that.
-    pub over: Option<PathBuf>,
-}
-
 /// Biome cells along a region's side, 4×4 blocks each, and in a region.
 pub const CELL_SIDE: usize = 128;
 pub const CELLS: usize = 16384;
-
-/// What to read of a region's biomes, and what was found.
-#[derive(Drop)]
-pub struct Wanted {
-    /// The slice of the caves, or the surface.
-    pub slice: Option<i64>,
-    /// Which cells of a slice may be read.
-    pub shown: Vec<bool>,
-    pub cells: Vec<u8>,
-}
-
-/// How reading a region's biomes went. Cells that couldn't be read stay as they were.
-#[derive(Drop)]
-pub enum Reading {
-    Whole,
-    /// Some of it can't be read; the source may be writing it at that moment.
-    Partly,
-    /// It is in a format this server doesn't know, which this names.
-    Unknown(String),
-}
 
 /// The biomes met so far, by the game's ids; a biome's number is its place here. 0 is unexplored.
 #[derive(Drop)]
@@ -175,6 +114,35 @@ pub fn tile_name(name: &str) -> Option<(i64, i64)> {
     Some((x, z))
 }
 
+/// What the folder of a view stands for. The caves are numbered by 16-block slice of height: slice 3
+/// is Y 48 to 63.
+fn view_of(folder: &str) -> Option<View> {
+    Some(match folder {
+        "day" => View::Day,
+        "night" => View::Night,
+        "topo" => View::Topo,
+        "biome" => View::Biome,
+        other => {
+            let from = json::small_int(other.as_bytes())?.wrapping_mul(16);
+            View::Caves { from, to: from.wrapping_add(15) }
+        }
+    })
+}
+
+/// The layer in the folders <server>/<dimension>/<view>.
+pub fn layer(path: &[String], tiles: Vec<(i64, i64)>) -> Option<Layer> {
+    let [server, dimension, view] = path else {
+        return None;
+    };
+    Some(Layer {
+        path: path.to_vec(),
+        server: server.clone(),
+        dimension: Dimension { id: dimension_id(dimension.as_str()), path: vec![server.clone(), dimension.clone()] },
+        view: view_of(view.as_str())?,
+        tiles,
+    })
+}
+
 pub fn strings_json(out: &mut Vec<u8>, items: &[String]) {
     out.push(b'[');
     for (i, s) in items.iter().enumerate() {
@@ -190,11 +158,9 @@ pub fn strings_json(out: &mut Vec<u8>, items: &[String]) {
 pub fn layer_fields(out: &mut Vec<u8>, layer: &Layer) {
     json::raw(out, "\"path\":");
     strings_json(out, &layer.path);
-    json::raw(out, ",\"world\":{\"id\":");
-    json::quote(out, layer.world.id.as_str());
-    json::raw(out, ",\"name\":");
-    json::quote(out, layer.world.name.as_str());
-    json::raw(out, "},\"dimension\":{\"id\":");
+    json::raw(out, ",\"server\":");
+    json::quote(out, layer.server.as_str());
+    json::raw(out, ",\"dimension\":{\"id\":");
     json::quote(out, layer.dimension.id.as_str());
     json::raw(out, ",\"path\":");
     strings_json(out, &layer.dimension.path);
@@ -209,10 +175,6 @@ pub fn layer_fields(out: &mut Vec<u8>, layer: &Layer) {
             json::int(out, *from);
             json::raw(out, ",\"to\":");
             json::int(out, *to);
-        }
-        View::Other(name) => {
-            json::raw(out, "\"other\",\"name\":");
-            json::quote(out, name.as_str());
         }
     }
     out.push(b'}');
@@ -239,33 +201,6 @@ pub fn layers_json(layers: &[Layer]) -> Vec<u8> {
             out.push(b']');
         }
         json::raw(&mut out, "]}");
-    }
-    out.push(b']');
-    out
-}
-
-pub fn waypoints_json(points: &[Waypoint]) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.push(b'[');
-    for (i, w) in points.iter().enumerate() {
-        if i > 0 {
-            out.push(b',');
-        }
-        json::raw(&mut out, "{\"world\":");
-        json::quote(&mut out, w.world.as_str());
-        json::raw(&mut out, ",\"name\":");
-        json::quote(&mut out, w.name.as_str());
-        json::raw(&mut out, ",\"x\":");
-        json::int(&mut out, w.x);
-        json::raw(&mut out, ",\"y\":");
-        json::int(&mut out, w.y);
-        json::raw(&mut out, ",\"z\":");
-        json::int(&mut out, w.z);
-        json::raw(&mut out, ",\"color\":");
-        json::int(&mut out, w.color);
-        json::raw(&mut out, ",\"dims\":");
-        strings_json(&mut out, &w.dims);
-        out.push(b'}');
     }
     out.push(b']');
     out

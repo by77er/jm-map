@@ -1,6 +1,6 @@
-//! The jm-map viewer. The map mod's tiles, and the server's thumbnails of them, are drawn with
-//! WebGL2. Pins, labels and the region and chunk grid go on a 2D canvas laid over it, and the
-//! panels around the map are plain HTML that this code fills in.
+//! The jm-map viewer. The map's tiles, and the server's thumbnails of them, are drawn with WebGL2.
+//! Pins, labels and the region and chunk grid go on a 2D canvas laid over it, and the panels around
+//! the map are plain HTML that this code fills in.
 //!
 //! Blocks map to the screen as  screen = (block - center) * scale + size / 2,  where `scale` is
 //! device pixels per block. At each zoom the viewer picks the thumbnail level whose tiles are
@@ -9,7 +9,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::f64::consts::{FRAC_PI_2, TAU};
+use std::f64::consts::TAU;
 use std::rc::Rc;
 
 use serde::Deserialize;
@@ -46,6 +46,8 @@ const LIGHT_MS: f64 = 140.0;
 // How many cells to look at in one frame while working out a patch's shape.
 const STEPS: usize = 120_000;
 const MAX_SHAPES: usize = 32;
+// How many regions a map may have for its first view to fit the land in them, not the whole of them.
+const FEW: usize = 9;
 // How far (CSS pixels) a press may move and still count as a click.
 const CLICK_SLOP: f64 = 6.0;
 // The colour of screenshot spots, as in style.css.
@@ -68,15 +70,9 @@ struct LayerJson {
 #[derive(Deserialize)]
 struct LayerHead {
     path: Vec<String>,
-    world: WorldJson,
+    server: String,
     dimension: DimensionJson,
     view: ViewJson,
-}
-
-#[derive(Deserialize)]
-struct WorldJson {
-    id: String,
-    name: String,
 }
 
 #[derive(Deserialize)]
@@ -93,7 +89,6 @@ enum ViewJson {
     Topo,
     Biome,
     Caves { from: i64, to: i64 },
-    Other { name: String },
 }
 
 // The patches of each biome on a dimension's surface or in one slice of its caves, from the server's
@@ -126,6 +121,17 @@ impl Cells {
             cells.extend(std::iter::repeat(run[0] as u8).take(run[1].min(room)));
         }
         Cells { ids: json.names, cells }
+    }
+
+    // The part of the region that has been explored, in blocks: west, north, east and south.
+    fn explored(&self) -> Option<(i64, i64, i64, i64)> {
+        let mut out: Option<(i64, i64, i64, i64)> = None;
+        for (i, _) in self.cells.iter().enumerate().filter(|c| *c.1 != 0) {
+            let (x, z) = ((i % CELLS) as i64 * 4, (i / CELLS) as i64 * 4);
+            let (a, b, c, d) = out.unwrap_or((x, z, x, z));
+            out = Some((a.min(x), b.min(z), c.max(x + 4), d.max(z + 4)));
+        }
+        out
     }
 }
 
@@ -265,7 +271,7 @@ struct Pointed {
     held: Cell<bool>,
 }
 
-// A tile that was saved again, from the server's /api/events stream.
+// A tile that was drawn again, or taken away, from the server's /api/events stream.
 #[derive(Deserialize)]
 struct TileEvent {
     #[serde(flatten)]
@@ -273,17 +279,8 @@ struct TileEvent {
     x: i64,
     z: i64,
     v: u64,
-}
-
-#[derive(Deserialize, Clone)]
-struct Waypoint {
-    world: String,
-    name: String,
-    x: i64,
-    y: i64,
-    z: i64,
-    color: u32,
-    dims: Vec<String>,
+    #[serde(default)]
+    gone: bool,
 }
 
 #[derive(Deserialize, Clone)]
@@ -331,7 +328,6 @@ enum View {
     Biome,
     // The slice's lowest and highest Y.
     Slice(i64, i64),
-    Other,
 }
 
 impl View {
@@ -342,7 +338,6 @@ impl View {
             ViewJson::Topo => View::Topo,
             ViewJson::Biome => View::Biome,
             ViewJson::Caves { from, to } => View::Slice(from, to),
-            ViewJson::Other { .. } => View::Other,
         }
     }
 
@@ -353,7 +348,6 @@ impl View {
             View::Topo => "Topo",
             View::Biome => "Biomes",
             View::Slice(..) => "Caves",
-            View::Other => "Other",
         }
     }
 }
@@ -370,7 +364,6 @@ fn view_text(json: &ViewJson) -> String {
         ViewJson::Topo => "Topography".into(),
         ViewJson::Biome => "Biomes".into(),
         ViewJson::Caves { from, to } => format!("Caves · {}", slice_text((*from, *to))),
-        ViewJson::Other { name } => pretty(name),
     }
 }
 
@@ -421,9 +414,8 @@ struct Layer {
     // The folders of the layer's dimension, and the same as a URL.
     dim_folders: Vec<String>,
     dim_path: String,
-    // The world's id, which waypoints name, and its name for people.
-    world: String,
-    world_name: String,
+    // The name of the server or Realm.
+    server: String,
     dim: Dim,
     view: View,
     // levels[L] holds the tiles that exist at level L.
@@ -447,8 +439,7 @@ impl Layer {
             label: format!("{} · {}", pretty(&head.dimension.id), view_text(&head.view)),
             dim: dimension_of(&head.dimension.id),
             view: View::of(&head.view),
-            world: head.world.id,
-            world_name: head.world.name,
+            server: head.server,
             levels,
             dim_path: url_of(&head.dimension.path),
             dim_folders: head.dimension.path,
@@ -470,7 +461,6 @@ impl Layer {
             View::Topo => format!("{}/topo", dim),
             View::Biome => format!("{}/biomes", dim),
             View::Slice(from, _) => format!("{}/caves/{}", dim, from),
-            View::Other => format!("{}/other", dim),
         }
     }
 
@@ -493,6 +483,19 @@ impl Layer {
             set.insert((x.div_euclid(side), z.div_euclid(side)));
         }
     }
+
+    // Takes a tile away, and those thumbnails over it that have nothing left in them.
+    fn remove_tile(&mut self, x: i64, z: i64) {
+        self.levels[0].remove(&(x, z));
+        for level in 1..self.levels.len() {
+            let (px, pz) = (x.div_euclid(1 << level), z.div_euclid(1 << level));
+            let below = &self.levels[level - 1];
+            if (0..4).any(|i| below.contains(&(px * 2 + i % 2, pz * 2 + i / 2))) {
+                return;
+            }
+            self.levels[level].remove(&(px, pz));
+        }
+    }
 }
 
 enum TexState {
@@ -510,13 +513,12 @@ type Key = (usize, u32, i64, i64);
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
-    Waypoint,
     Shot,
     // The middle of a biome patch, pinned while its popup is open.
     Biome,
 }
 
-// Something to pin on the map: a waypoint or a screenshot spot.
+// Something to pin on the map: a screenshot spot, or a patch of a biome.
 #[derive(Clone)]
 struct Place {
     kind: Kind,
@@ -563,7 +565,6 @@ struct App {
     u_alpha: WebGlUniformLocation,
     u_rock: WebGlUniformLocation,
     layers: Vec<Layer>,
-    waypoints: Vec<Waypoint>,
     spots: Vec<Spot>,
     current: usize,
     fading_from: Option<(usize, f64)>,
@@ -592,7 +593,8 @@ struct App {
     // Where a smooth zoom is heading: log2 of the scale, about a screen point.
     zoom_goal: Option<(f64, f64, f64)>,
     fit_pending: bool,
-    show_waypoints: bool,
+    // Whether the page is about to load again, as the map just got its first land or lost its last.
+    reloading: bool,
     show_spots: bool,
     show_grid: bool,
     places: Vec<Place>,
@@ -625,7 +627,7 @@ struct App {
     listed_at: Option<(i64, i64)>,
     last_hash: String,
     loading_shown: bool,
-    // What each dimension of each world last showed, and the lowest Y of its last cave slice, so
+    // What each dimension of each server last showed, and the lowest Y of its last cave slice, so
     // that coming back finds it as it was.
     last_view: HashMap<(String, Dim), View>,
     last_slice: HashMap<(String, Dim), i64>,
@@ -835,32 +837,31 @@ fn parse_hash(hash: &str) -> Option<(f64, f64, f64, Option<String>)> {
 }
 
 // The layer an address opens: the one it names, or else the Overworld's surface by day. Prefers
-// the given world; without a surface it's what the first dimension there is opens with.
-fn opening_layer(layers: &[Layer], world: Option<&str>, view: Option<&str>) -> usize {
+// the given server; without a surface it's what the first dimension there is opens with.
+fn opening_layer(layers: &[Layer], server: Option<&str>, view: Option<&str>) -> usize {
     let find = |fits: &dyn Fn(&Layer) -> bool| {
-        layers.iter().position(|l| Some(l.world.as_str()) == world && fits(l)).or_else(|| layers.iter().position(|l| fits(l)))
+        layers.iter().position(|l| Some(l.server.as_str()) == server && fits(l)).or_else(|| layers.iter().position(|l| fits(l)))
     };
     view.and_then(|v| find(&|l| l.link_name() == v))
         .or_else(|| find(&|l| l.dim == Dim::Overworld && l.view == View::Day))
         .or_else(|| {
-            let world = world.or(layers.first().map(|l| l.world.as_str()))?;
-            [Dim::Overworld, Dim::Nether, Dim::End].into_iter().find_map(|dim| first_view(layers, world, dim))
+            let server = server.or(layers.first().map(|l| l.server.as_str()))?;
+            [Dim::Overworld, Dim::Nether, Dim::End].into_iter().find_map(|dim| first_view(layers, server, dim))
         })
         .unwrap_or(0)
 }
 
 // The layer a dimension opens with: the surface, or in the Nether, which has none, the caves. The
 // slice is the one with most explored, the highest of equals; a biome map only if there's no other.
-fn first_view(layers: &[Layer], world: &str, dim: Dim) -> Option<usize> {
+fn first_view(layers: &[Layer], server: &str, dim: Dim) -> Option<usize> {
     let rank = |l: &Layer| match l.view {
         View::Slice(from, _) => (if dim == Dim::Nether { 6 } else { 3 }, l.levels[0].len(), from),
         View::Day => (5, 0, 0),
         View::Night => (4, 0, 0),
         View::Topo => (2, 0, 0),
-        View::Other => (1, 0, 0),
         View::Biome => (0, 0, 0),
     };
-    (0..layers.len()).filter(|&i| layers[i].world == world && layers[i].dim == dim).max_by_key(|&i| rank(&layers[i]))
+    (0..layers.len()).filter(|&i| layers[i].server == server && layers[i].dim == dim).max_by_key(|&i| rank(&layers[i]))
 }
 
 fn round_rect(ctx: &CanvasRenderingContext2d, x: f64, y: f64, w: f64, h: f64, r: f64) {
@@ -883,40 +884,6 @@ fn shadow(ctx: &CanvasRenderingContext2d, on: bool, d: f64) {
         ctx.set_shadow_blur(0.0);
         ctx.set_shadow_offset_y(0.0);
     }
-}
-
-// The height of a waypoint pin's head above the spot it marks.
-fn pin_height(d: f64, big: bool) -> f64 {
-    18.0 * d * if big { 1.2 } else { 1.0 }
-}
-
-// A teardrop pin whose tip is on (sx, sy).
-fn draw_pin(ctx: &CanvasRenderingContext2d, sx: f64, sy: f64, color: &str, edge: &str, d: f64, big: bool) {
-    let k = if big { 1.2 } else { 1.0 };
-    let r = 7.0 * d * k;
-    let h = pin_height(d, big);
-    let cy = sy - h;
-    ctx.set_fill_style_str("rgba(0,0,0,0.35)");
-    ctx.begin_path();
-    let _ = ctx.ellipse(sx, sy, 4.0 * d * k, 1.8 * d * k, 0.0, 0.0, TAU);
-    ctx.fill();
-    // The sides run from the tip to where they touch the head.
-    let a = (r / h).acos();
-    ctx.begin_path();
-    ctx.move_to(sx, sy);
-    let _ = ctx.arc(sx, cy, r, FRAC_PI_2 + a, FRAC_PI_2 - a + TAU);
-    ctx.close_path();
-    shadow(ctx, true, d);
-    ctx.set_fill_style_str(color);
-    ctx.fill();
-    shadow(ctx, false, d);
-    ctx.set_line_width(2.0 * d);
-    ctx.set_stroke_style_str(edge);
-    ctx.stroke();
-    ctx.begin_path();
-    let _ = ctx.arc(sx, cy, r * 0.38, 0.0, TAU);
-    ctx.set_fill_style_str("#fff");
-    ctx.fill();
 }
 
 // A round yellow badge with a camera on it, centred on (sx, sy).
@@ -1004,24 +971,41 @@ impl App {
         (bx - self.left_inset() / 2.0 / 2f64.powf(log_scale), bz)
     }
 
+    // The regions whose explored part is worth knowing exactly, while the map is small: where each
+    // one's biomes are.
+    fn few(&self) -> Vec<(String, i64, i64)> {
+        let Some(layer) = self.layers.get(self.current).filter(|l| l.levels[0].len() <= FEW) else { return Vec::new() };
+        let Some(b) = self.biomes_of(layer) else { return Vec::new() };
+        let path = url_of(&self.biomes[b].path);
+        layer.levels[0].iter().map(|&(x, z)| (path.clone(), x, z)).collect()
+    }
+
     // The centre and log2 scale that show all of the current layer.
     fn fit_view(&self) -> Option<(f64, f64, f64)> {
         let tiles = &self.layers.get(self.current)?.levels[0];
         if tiles.is_empty() {
             return None;
         }
+        // In blocks. A small map has much less land than its regions have room for.
+        let few = self.few();
         let (mut x0, mut z0, mut x1, mut z1) = (i64::MAX, i64::MAX, i64::MIN, i64::MIN);
         for &(x, z) in tiles {
-            x0 = x0.min(x);
-            z0 = z0.min(z);
-            x1 = x1.max(x);
-            z1 = z1.max(z);
+            let part = few.iter().find(|k| (k.1, k.2) == (x, z)).and_then(|k| match self.cells.get(k) {
+                Some(Region::Known(known)) => known.explored(),
+                _ => None,
+            });
+            let (west, north, east, south) = part.unwrap_or((0, 0, 512, 512));
+            x0 = x0.min(x * 512 + west);
+            z0 = z0.min(z * 512 + north);
+            x1 = x1.max(x * 512 + east);
+            z1 = z1.max(z * 512 + south);
         }
-        let (bw, bh) = ((x1 - x0 + 1) as f64 * TILE, (z1 - z0 + 1) as f64 * TILE);
+        let (bw, bh) = ((x1 - x0) as f64, (z1 - z0) as f64);
         let (w, h) = self.size();
         let room = (w - self.left_inset() - 80.0 * dpr()).max(100.0);
-        let scale = (room / bw).min((h - 80.0 * dpr()) / bh).clamp(MIN_SCALE, MAX_SCALE).log2();
-        let (cx, cz) = self.centre_for((x0 as f64 * TILE) + bw / 2.0, (z0 as f64 * TILE) + bh / 2.0, scale);
+        let closest = 3.0 * dpr();
+        let scale = (room / bw).min((h - 80.0 * dpr()) / bh).clamp(MIN_SCALE, closest).log2();
+        let (cx, cz) = self.centre_for(x0 as f64 + bw / 2.0, z0 as f64 + bh / 2.0, scale);
         Some((cx, cz, scale))
     }
 
@@ -1031,11 +1015,18 @@ impl App {
         if l < 0.0 { 0 } else { (l as u32).min(MAX_LEVEL) }
     }
 
-    // A tile was saved again: fetch it and the thumbnails over it afresh. What's on screen
+    // A tile was drawn again: fetch it and the thumbnails over it afresh. What's on screen
     // stays until the new picture has loaded, so nothing flickers.
     fn tile_changed(&mut self, me: &Rc<RefCell<App>>, event: TileEvent) {
-        let index = match self.layers.iter().position(|l| l.path == event.layer.path) {
+        let known = self.layers.iter().position(|l| l.path == event.layer.path);
+        if self.layers.is_empty() && !event.gone {
+            // The first land there is. More of it is on its way, so give that a moment.
+            self.start_over();
+            return;
+        }
+        let index = match known {
             Some(i) => i,
+            None if event.gone => return,
             None => {
                 // A layer that didn't exist when the page loaded, such as the first trip to the Nether.
                 self.layers.push(Layer::new(LayerJson { head: event.layer, tiles: Vec::new() }));
@@ -1043,14 +1034,46 @@ impl App {
                 self.layers.len() - 1
             }
         };
-        self.layers[index].add_tile(event.x, event.z);
+        if event.gone {
+            self.layers[index].remove_tile(event.x, event.z);
+            if index == self.current && self.layers[index].levels[0].is_empty() {
+                self.start_over();
+            }
+        } else {
+            self.layers[index].add_tile(event.x, event.z);
+        }
         for level in 0..=MAX_LEVEL {
             let side = 1i64 << level;
             let key = (index, level, event.x.div_euclid(side), event.z.div_euclid(side));
             self.versions.insert(key, event.v);
-            self.reload(me, key);
+            if self.layers[index].levels[level as usize].contains(&(key.2, key.3)) {
+                self.reload(me, key);
+            } else if let Some(Tex { state: TexState::Ready(old), .. }) = self.textures.remove(&key) {
+                self.gl.delete_texture(Some(&old));
+            }
         }
         self.dirty = true;
+    }
+
+    // Loads the page again in a few seconds.
+    fn start_over(&mut self) {
+        if !std::mem::replace(&mut self.reloading, true) {
+            let again = Closure::once_into_js(|| {
+                let _ = window().location().reload();
+            });
+            let _ = window().set_timeout_with_callback_and_timeout_and_arguments_0(again.unchecked_ref(), 3000);
+        }
+    }
+
+    // Whether any explored land of the current layer is on screen.
+    fn land_in_view(&self) -> bool {
+        let Some(layer) = self.layers.get(self.current) else { return false };
+        let level = self.level();
+        let span = TILE * (1u64 << level) as f64;
+        let (w, h) = self.size();
+        let (a, b) = (self.to_block(0.0, 0.0), self.to_block(w, h));
+        let at = |n: f64| (n / span).floor() as i64;
+        (at(a.1)..=at(b.1)).any(|z| (at(a.0)..=at(b.0)).any(|x| layer.levels[level as usize].contains(&(x, z))))
     }
 
     fn reload(&mut self, me: &Rc<RefCell<App>>, key: Key) {
@@ -1329,15 +1352,6 @@ impl App {
         }
     }
 
-    // Where a place's pin is drawn, and where it is clicked.
-    fn anchor(&self, p: &Place, big: bool) -> (f64, f64, f64, f64) {
-        let (sx, sy) = self.to_screen(p.at.0, p.at.1);
-        match p.kind {
-            Kind::Waypoint => (sx, sy, sx, sy - pin_height(dpr(), big)),
-            Kind::Shot | Kind::Biome => (sx, sy, sx, sy),
-        }
-    }
-
     fn draw_overlay(&mut self) {
         let (w, h) = self.size();
         self.ctx.clear_rect(0.0, 0.0, w, h);
@@ -1350,61 +1364,41 @@ impl App {
         let d = dpr();
         let ctx = self.ctx.clone();
 
-        // Screenshot spots go under waypoints, and the pin under the pointer on top of all.
+        // The pin under the pointer goes on top.
         let mut order: Vec<usize> = (0..self.places.len()).collect();
         order.sort_by_key(|&i| {
             let p = &self.places[i];
             let lift = Some(i) == self.hovered || Some(i) == self.selected;
-            (lift, p.kind == Kind::Waypoint, p.at.1.floor() as i64)
+            (lift, p.at.1.floor() as i64)
         });
         for &i in &order {
             let p = &self.places[i];
             let big = Some(i) == self.hovered || Some(i) == self.selected;
-            let (sx, sy, hx, hy) = self.anchor(p, big);
+            let (sx, sy) = self.to_screen(p.at.0, p.at.1);
             if sx < -60.0 || sy < -60.0 || sx > w + 60.0 || sy > h + 60.0 {
                 continue;
             }
             let edge = if p.over { OVER_EDGE } else { EDGE };
             match p.kind {
-                Kind::Waypoint => draw_pin(&ctx, sx, sy, &p.color, edge, d, big),
                 Kind::Shot => draw_shot(&ctx, sx, sy, SHOT_COLOR, edge, d, big),
                 Kind::Biome => draw_shot(&ctx, sx, sy, BIOME_COLOR, edge, d, big),
             }
-            self.markers.push(Marker { sx: hx, sy: hy, place: i });
+            self.markers.push(Marker { sx, sy, place: i });
         }
 
-        // Labels: the hovered and selected pins always, other waypoints while there's room.
-        ctx.set_font(&format!("600 {}px ui-sans-serif, system-ui, sans-serif", (12.0 * d).round()));
-        ctx.set_text_baseline("middle");
-        let mut taken: Vec<(f64, f64, f64, f64)> = Vec::new();
-        let mut labelled: Vec<usize> = Vec::new();
-        if let Some(i) = self.hovered.filter(|&i| Some(i) != self.selected) {
-            labelled.push(i);
-        }
-        if self.scale >= 1.0 / 16.0 {
-            for m in self.markers.iter().rev() {
-                if self.places[m.place].kind == Kind::Waypoint && !labelled.contains(&m.place) && Some(m.place) != self.selected {
-                    labelled.push(m.place);
-                }
-            }
-        }
-        for i in labelled {
-            let Some(m) = self.markers.iter().find(|m| m.place == i) else { continue };
-            let p = &self.places[i];
+        // The name of the one under the pointer. A selected one has its popup.
+        let named = self.hovered.filter(|&i| Some(i) != self.selected);
+        if let Some(m) = named.and_then(|i| self.markers.iter().find(|m| m.place == i)) {
+            let p = &self.places[m.place];
             let name = if p.over { format!("{} · {}", p.name, p.dim.name()) } else { p.name.clone() };
+            ctx.set_font(&format!("600 {}px ui-sans-serif, system-ui, sans-serif", (12.0 * d).round()));
+            ctx.set_text_baseline("middle");
             let tw = ctx.measure_text(&name).map(|t| t.width()).unwrap_or(0.0);
             let (pad, lh) = (7.0 * d, 20.0 * d);
             let x = m.sx + 13.0 * d;
-            let y = m.sy - lh / 2.0;
-            let rect = (x, y, x + tw + pad * 2.0, y + lh);
-            let forced = Some(i) == self.hovered;
-            if !forced && taken.iter().any(|r| rect.0 < r.2 && rect.2 > r.0 && rect.1 < r.3 && rect.3 > r.1) {
-                continue;
-            }
-            taken.push(rect);
             shadow(&ctx, true, d);
             ctx.set_fill_style_str("rgba(16,18,25,0.86)");
-            round_rect(&ctx, rect.0, rect.1, rect.2 - rect.0, lh, lh / 2.0);
+            round_rect(&ctx, x, m.sy - lh / 2.0, tw + pad * 2.0, lh, lh / 2.0);
             ctx.fill();
             shadow(&ctx, false, d);
             ctx.set_fill_style_str("#f3f5fa");
@@ -1417,37 +1411,13 @@ impl App {
         self.places.clear();
         self.hovered = None;
         self.select(None);
-        let here = self.layers.get(self.current).map(|l| (l.world.clone(), l.dim));
+        let here = self.layers.get(self.current).map(|l| l.dim);
         let other = self.over_layer().map(|(i, _)| self.layers[i].dim);
-        if let Some((world, home)) = here {
+        if let Some(home) = here {
             for dim in [Some(home), other].into_iter().flatten() {
                 let over = dim != home;
                 let blocks = 1.0 / self.portal_factor(dim);
                 let at = |x: i64, z: i64| ((x as f64 + 0.5) * blocks, (z as f64 + 0.5) * blocks);
-                if self.show_waypoints {
-                    for wp in &self.waypoints {
-                        if wp.world != world || !wp.dims.iter().any(|d| dimension_of(d) == dim) {
-                            continue;
-                        }
-                        // One in both dimensions is on the map already.
-                        if over && wp.dims.iter().any(|d| dimension_of(d) == home) {
-                            continue;
-                        }
-                        self.places.push(Place {
-                            kind: Kind::Waypoint,
-                            dim,
-                            at: at(wp.x, wp.z),
-                            over,
-                            name: if wp.name.trim().is_empty() { "Waypoint".into() } else { wp.name.clone() },
-                            x: wp.x,
-                            y: wp.y,
-                            z: wp.z,
-                            color: format!("#{:06x}", wp.color & 0xFFFFFF),
-                            detail: String::new(),
-                            sub: String::new(),
-                        });
-                    }
-                }
                 if self.show_spots {
                     for s in &self.spots {
                         if dimension_of(&s.dim) != dim {
@@ -1596,7 +1566,8 @@ impl App {
             let _ = list.append_child(&item);
         }
         if list.child_element_count() == 0 {
-            let _ = list.append_child(&el("li", "place-empty", "No matches"));
+            let text = if none { "No biomes known yet" } else { "Not found on the explored land yet" };
+            let _ = list.append_child(&el("li", "place-empty", text));
         }
         if matches > limit {
             let item = el("li", "", "");
@@ -1607,7 +1578,6 @@ impl App {
             let _ = list.append_child(&item);
         }
         element::<Element>("biomes-count").set_text_content(Some(&kinds.len().to_string()));
-        element::<HtmlElement>("biomes").set_hidden(none);
     }
 
     // Lists the next patches of a search, and moves the focus to the first of them.
@@ -1777,11 +1747,11 @@ impl App {
         let Some(i) = self.selected else { return };
         let info: HtmlElement = element("info");
         let d = dpr();
-        let (_, _, hx, hy) = self.anchor(&self.places[i], true);
-        let lift = if self.places[i].kind == Kind::Waypoint { 9.0 } else { 10.0 };
+        let at = self.places[i].at;
+        let (sx, sy) = self.to_screen(at.0, at.1);
         let style = info.style();
-        let _ = style.set_property("left", &format!("{}px", hx / d));
-        let _ = style.set_property("top", &format!("{}px", hy / d - lift));
+        let _ = style.set_property("left", &format!("{}px", sx / d));
+        let _ = style.set_property("top", &format!("{}px", sy / d - 10.0));
     }
 
     fn hit(&self, sx: f64, sy: f64) -> Option<usize> {
@@ -1809,7 +1779,7 @@ impl App {
         self.pointer = Some((sx, sy));
         let (bx, bz) = self.to_block(sx, sy);
         let (x, z) = (bx.floor() as i64, bz.floor() as i64);
-        element::<HtmlElement>("cursor-biome").set_inner_text(&self.biome_at(me, x, z).unwrap_or_default());
+        element::<HtmlElement>("cursor-biome").set_inner_text(&self.biome_at(me, x, z));
         element::<HtmlElement>("cursor").set_inner_text(&format!("X {}   Z {}", grouped(x), grouped(z)));
         let other = self.over_layer().map(|(i, factor)| {
             let across = |b: f64| grouped((b * factor).floor() as i64);
@@ -1825,21 +1795,26 @@ impl App {
         ));
     }
 
-    // The biome at a block. The first time a region is asked about, this fetches its biomes, and
-    // the readout follows when they arrive.
-    fn biome_at(&mut self, me: &Rc<RefCell<App>>, x: i64, z: i64) -> Option<String> {
-        let layer = self.layers.get(self.current)?;
+    // The biome at a block, or why there is none to name. The first time a region is asked about, this
+    // fetches its biomes, and the readout follows when they arrive.
+    fn biome_at(&mut self, me: &Rc<RefCell<App>>, x: i64, z: i64) -> String {
+        const UNKNOWN: &str = "Not explored yet";
         let (rx, rz) = (x.div_euclid(512), z.div_euclid(512));
-        // Asking for a region that isn't there would only get an error. The Nether and the End have
-        // tiles but may have no biomes.
-        if !layer.levels[0].contains(&(rx, rz)) {
-            return None;
-        }
-        let key = (url_of(&self.biomes[self.biomes_of(layer)?].path), rx, rz);
+        let here = self.layers.get(self.current).filter(|l| l.levels[0].contains(&(rx, rz)));
+        let Some(layer) = here else { return UNKNOWN.into() };
+        // The server lists a region's biomes some seconds after its tiles.
+        const LATER: &str = "Biome not known yet";
+        let Some(biomes) = self.biomes_of(layer) else { return LATER.into() };
+        let key = (url_of(&self.biomes[biomes].path), rx, rz);
         self.ask_region(me, &key);
-        let Some(Region::Known(known)) = self.cells.get(&key) else { return None };
+        let known = match self.cells.get(&key) {
+            Some(Region::Known(known)) => known,
+            Some(Region::Loading) => return String::new(),
+            _ => return LATER.into(),
+        };
         let at = z.rem_euclid(512) as usize / 4 * CELLS + x.rem_euclid(512) as usize / 4;
-        known.ids.get(*known.cells.get(at)? as usize).map(|id| biome_name(id))
+        let cell = known.cells.get(at).copied().unwrap_or(0);
+        known.ids.get(cell as usize).filter(|id| !id.is_empty()).map(|id| biome_name(id)).unwrap_or(UNKNOWN.into())
     }
 
     // Fetches a region's biomes, unless they have been asked for.
@@ -1850,12 +1825,7 @@ impl App {
         self.cells.insert(key.clone(), Region::Loading);
         let (me, key) = (me.clone(), key.clone());
         wasm_bindgen_futures::spawn_local(async move {
-            let name = js_sys::encode_uri_component(&format!("{},{}", key.1, key.2));
-            let text = fetch_text(&format!("/biomes/{}/{}.json", key.0, name)).await;
-            let region = match text.and_then(|t| serde_json::from_str(&t).ok()) {
-                Some(json) => Region::Known(Cells::new(json)),
-                None => Region::Missing,
-            };
+            let region = fetch_region(&key).await.map(Region::Known).unwrap_or(Region::Missing);
             let mut a = me.borrow_mut();
             a.cells.insert(key, region);
             if let Some((sx, sy)) = a.pointer {
@@ -2037,7 +2007,7 @@ impl App {
 
     fn update_titles(&self) {
         let Some(layer) = self.layers.get(self.current) else { return };
-        element::<HtmlElement>("world").set_inner_text(&layer.world_name);
+        element::<HtmlElement>("server").set_inner_text(&layer.server);
         let label = match self.over_layer() {
             // The depth has its own line further down, and there is no room for both.
             Some((i, _)) => {
@@ -2047,14 +2017,14 @@ impl App {
             None => layer.label.clone(),
         };
         element::<HtmlElement>("dim-label").set_inner_text(&label);
-        doc().set_title(&format!("{} · Realm map", layer.world_name));
+        doc().set_title(&format!("{} · Realm map", layer.server));
     }
 
     // Shows another map type of this dimension, if it has that: by day or night, or the cave slice
     // nearest a Y, by default the last one seen here.
     fn choose(&mut self, style: &str, night: bool, slice: Option<i64>) {
         let Some(here) = self.layers.get(self.current) else { return };
-        let place = (here.world.clone(), here.dim);
+        let place = (here.server.clone(), here.dim);
         let first = first_view(&self.layers, &place.0, place.1).and_then(|i| self.slice_of(i));
         let slice = slice.or(self.last_slice.get(&place).copied()).or(first).unwrap_or(48);
         let off = |l: &Layer| match l.view {
@@ -2064,7 +2034,7 @@ impl App {
             _ => 0,
         };
         let best = (0..self.layers.len())
-            .filter(|&i| self.layers[i].world == place.0 && self.layers[i].dim == place.1 && self.layers[i].view.style() == style)
+            .filter(|&i| self.layers[i].server == place.0 && self.layers[i].dim == place.1 && self.layers[i].view.style() == style)
             .min_by_key(|&i| off(&self.layers[i]));
         if let Some(best) = best {
             self.set_layer(best);
@@ -2081,7 +2051,7 @@ impl App {
     // Notes what the current dimension shows, for coming back to it.
     fn remember_view(&mut self) {
         let Some(here) = self.layers.get(self.current) else { return };
-        let (place, view) = ((here.world.clone(), here.dim), here.view);
+        let (place, view) = ((here.server.clone(), here.dim), here.view);
         match view {
             View::Slice(from, _) => {
                 self.last_slice.insert(place.clone(), from);
@@ -2093,14 +2063,14 @@ impl App {
     }
 
     // The layer that shows a dimension as it was last seen in this visit, or as it first opens.
-    fn layer_of(&self, world: &str, dim: Dim) -> Option<usize> {
-        let last = self.last_view.get(&(world.to_string(), dim)).copied();
-        last.and_then(|v| self.layers.iter().position(|l| l.world == world && l.dim == dim && l.view == v))
-            .or_else(|| first_view(&self.layers, world, dim))
+    fn layer_of(&self, server: &str, dim: Dim) -> Option<usize> {
+        let last = self.last_view.get(&(server.to_string(), dim)).copied();
+        last.and_then(|v| self.layers.iter().position(|l| l.server == server && l.dim == dim && l.view == v))
+            .or_else(|| first_view(&self.layers, server, dim))
     }
 
-    fn enter(&mut self, world: &str, dim: Dim) {
-        if let Some(i) = self.layer_of(world, dim) {
+    fn enter(&mut self, server: &str, dim: Dim) {
+        if let Some(i) = self.layer_of(server, dim) {
             self.set_layer(i);
         }
     }
@@ -2114,7 +2084,7 @@ impl App {
             Dim::Nether => Dim::Overworld,
             Dim::End => return None,
         };
-        Some((self.layer_of(&here.world, dim)?, self.portal_factor(dim)))
+        Some((self.layer_of(&here.server, dim)?, self.portal_factor(dim)))
     }
 
     // The same, while it is laid over the map.
@@ -2127,7 +2097,7 @@ impl App {
         // Settle what the other dimension shows, so more tiles arriving can't change it.
         if let Some((i, _)) = self.over_layer() {
             let l = &self.layers[i];
-            self.last_view.insert((l.world.clone(), l.dim), l.view);
+            self.last_view.insert((l.server.clone(), l.dim), l.view);
         }
         self.update_controls();
         self.update_titles();
@@ -2144,7 +2114,7 @@ impl App {
                 View::Night => View::Day,
                 _ => return false,
             };
-            self.layers.iter().any(|o| o.world == l.world && o.dim == l.dim && o.view == twin)
+            self.layers.iter().any(|o| o.server == l.server && o.dim == l.dim && o.view == twin)
         };
         [Some(self.current), self.over_layer().map(|(i, _)| i)].into_iter().flatten().find(|&i| i < self.layers.len() && other(i))
     }
@@ -2155,7 +2125,7 @@ impl App {
         if i == self.current {
             self.choose("Surface", on, None);
         } else {
-            let place = (self.layers[i].world.clone(), self.layers[i].dim);
+            let place = (self.layers[i].server.clone(), self.layers[i].dim);
             self.last_view.insert(place, if on { View::Night } else { View::Day });
             self.update_controls();
             self.dirty = true;
@@ -2187,7 +2157,7 @@ impl App {
     // of an Overworld one, so each view covers the same land, unless that would be too close to
     // make anything out; coordinates stay the game's own.
     fn switch_dim(&mut self, dim: Dim) {
-        let Some((world, from)) = self.layers.get(self.current).map(|l| (l.world.clone(), l.dim)) else { return };
+        let Some((server, from)) = self.layers.get(self.current).map(|l| (l.server.clone(), l.dim)) else { return };
         if dim == from {
             return;
         }
@@ -2197,7 +2167,7 @@ impl App {
         let arrived = self.landing(dim);
         // Before entering, which lists the biomes nearest the middle.
         [self.cx, self.cz, self.scale] = arrived;
-        self.enter(&world, dim);
+        self.enter(&server, dim);
         self.switched = Some((from, left, arrived));
         self.dirty = true;
     }
@@ -2220,16 +2190,16 @@ impl App {
         }
     }
 
-    // Shows the controls for what the current world and dimension have: dimension buttons, map
+    // Shows the controls for what the current server and dimension have: dimension buttons, map
     // type buttons, the overlay and night switches, and the sliders that go with what is shown.
     // The switches stay put in every view; one with nothing to change is dimmed.
     fn update_controls(&self) {
         let Some(here) = self.layers.get(self.current) else { return };
-        let same_world: Vec<&Layer> = self.layers.iter().filter(|l| l.world == here.world).collect();
-        let here_too: Vec<&Layer> = same_world.iter().copied().filter(|l| l.dim == here.dim).collect();
+        let same_server: Vec<&Layer> = self.layers.iter().filter(|l| l.server == here.server).collect();
+        let here_too: Vec<&Layer> = same_server.iter().copied().filter(|l| l.dim == here.dim).collect();
 
         let mut dims: Vec<Dim> = Vec::new();
-        for l in &same_world {
+        for l in &same_server {
             if !dims.contains(&l.dim) {
                 dims.push(l.dim);
             }
@@ -2257,11 +2227,11 @@ impl App {
                 styles.push(l.view.style());
             }
         }
-        let order = ["Surface", "Topo", "Biomes", "Caves", "Other"];
+        let order = ["Surface", "Topo", "Biomes", "Caves"];
         styles.sort_by_key(|s| order.iter().position(|o| o == s));
         segmented("styles", styles.iter().map(|s| (s.to_string(), *s == here.view.style())).collect());
 
-        let has_night = same_world.iter().any(|l| l.view == View::Night);
+        let has_night = same_server.iter().any(|l| l.view == View::Night);
         element::<HtmlElement>("night-row").set_hidden(!has_night);
         element::<HtmlElement>("switches").set_hidden(!has_other && !has_night);
         let can = self.surface().is_some();
@@ -2282,17 +2252,17 @@ impl App {
             open_slide("depth-slide", false);
         }
 
-        let worlds: HtmlSelectElement = element("world-select");
-        worlds.set_value(&here.world);
+        let servers: HtmlSelectElement = element("server-select");
+        servers.set_value(&here.server);
     }
 
-    // The cave slices of the current world and dimension, from the deepest up.
+    // The cave slices of the current server and dimension, from the deepest up.
     fn slices(&self) -> Vec<(i64, i64)> {
         let Some(here) = self.layers.get(self.current) else { return Vec::new() };
         let mut out: Vec<(i64, i64)> = self
             .layers
             .iter()
-            .filter(|l| l.world == here.world && l.dim == here.dim)
+            .filter(|l| l.server == here.server && l.dim == here.dim)
             .filter_map(|l| match l.view {
                 View::Slice(from, to) => Some((from, to)),
                 _ => None,
@@ -2317,7 +2287,7 @@ impl App {
         }
         // Views of the same land fade into each other. Another dimension is another place, so
         // nothing of the old one stays.
-        let same = |a: &Layer, b: &Layer| a.world == b.world && a.dim == b.dim;
+        let same = |a: &Layer, b: &Layer| a.server == b.server && a.dim == b.dim;
         let fades = self.layers.get(self.current).is_some_and(|l| same(l, &self.layers[i]));
         self.fading_from = fades.then(|| (self.current, now()));
         self.current = i;
@@ -2344,6 +2314,10 @@ impl App {
             self.overlay.set_height(ch);
             self.dirty = true;
         }
+        // A place that nobody has been to, such as in an old link, isn't where to start.
+        if self.frame == 0 && pw > 1 && !self.land_in_view() {
+            self.fit_pending = true;
+        }
         if self.fit_pending && pw > 1 {
             self.fit_pending = false;
             if let Some((x, z, s)) = self.fit_view() {
@@ -2351,6 +2325,7 @@ impl App {
                 self.cz = z;
                 self.scale = 2f64.powf(s);
             }
+            self.dirty = true;
         }
         if let Some(f) = &self.fly {
             let t = ((now() - f.start) / FLY_MS).min(1.0);
@@ -2406,6 +2381,8 @@ impl App {
             }
             self.draw_over(me);
         }
+        let lost = !self.layers.is_empty() && self.fly.is_none() && !self.over && !self.land_in_view();
+        element::<HtmlElement>("nowhere").set_hidden(!lost);
         self.draw_overlay();
         self.place_popup();
         self.update_scale_bar();
@@ -2419,6 +2396,10 @@ impl App {
     }
 
     fn save_hash(&mut self) {
+        // Of an empty map there is no place to keep.
+        if self.layers.is_empty() {
+            return;
+        }
         // Only the place, as a reload always starts on the Overworld's surface. From the Nether
         // that is the matching place there.
         let factor = self.portal_factor(Dim::Overworld);
@@ -2510,30 +2491,31 @@ pub async fn start() -> Result<(), JsValue> {
     gl.blend_func_separate(GL::SRC_ALPHA, GL::ONE_MINUS_SRC_ALPHA, GL::ONE, GL::ONE_MINUS_SRC_ALPHA);
     gl.uniform1i(gl.get_uniform_location(&prog, "tile").as_ref(), 0);
 
-    let (layers, waypoints, spots, biomes) = fetch_all().await;
+    let (layers, spots, biomes) = fetch_all().await;
     let mut layers: Vec<Layer> = layers.into_iter().map(Layer::new).collect();
-    layers.sort_by(|a, b| (&a.world_name, a.dim as u8, &a.label).cmp(&(&b.world_name, b.dim as u8, &b.label)));
+    layers.sort_by(|a, b| (&a.server, a.dim as u8, &a.label).cmp(&(&b.server, b.dim as u8, &b.label)));
 
     let hash = parse_hash(&window().location().hash().unwrap_or_default());
     let current = opening_layer(&layers, None, hash.as_ref().and_then(|h| h.3.as_deref()));
 
-    // The world menu, shown only when there is more than one world.
-    let select: HtmlSelectElement = element("world-select");
-    let mut worlds: Vec<(String, String)> = Vec::new();
+    // The server menu, shown only when there is more than one.
+    let select: HtmlSelectElement = element("server-select");
+    let mut servers: Vec<String> = Vec::new();
     for l in &layers {
-        if !worlds.iter().any(|(w, _)| w == &l.world) {
-            worlds.push((l.world.clone(), l.world_name.clone()));
+        if !servers.contains(&l.server) {
+            servers.push(l.server.clone());
         }
     }
-    for (world, name) in &worlds {
-        let option = HtmlOptionElement::new_with_text_and_value(name, world)?;
+    for server in &servers {
+        let option = HtmlOptionElement::new_with_text_and_value(server, server)?;
         select.append_child(&option)?;
     }
-    element::<HtmlElement>("world-pick").set_hidden(worlds.len() < 2);
+    element::<HtmlElement>("server-pick").set_hidden(servers.len() < 2);
     let empty: HtmlElement = element("empty");
     empty.set_hidden(!layers.is_empty());
+    element::<HtmlElement>("views").set_hidden(layers.is_empty());
     if layers.is_empty() {
-        element::<HtmlElement>("dim-label").set_inner_text("No map data yet");
+        element::<HtmlElement>("dim-label").set_inner_text("Nothing explored yet");
     }
 
     let app = Rc::new(RefCell::new(App {
@@ -2546,7 +2528,6 @@ pub async fn start() -> Result<(), JsValue> {
         u_alpha: gl.get_uniform_location(&prog, "alpha").ok_or("no alpha")?,
         u_rock: gl.get_uniform_location(&prog, "rock").ok_or("no rock")?,
         layers,
-        waypoints,
         spots,
         current,
         fading_from: None,
@@ -2567,7 +2548,7 @@ pub async fn start() -> Result<(), JsValue> {
         fly: None,
         zoom_goal: None,
         fit_pending: hash.is_none(),
-        show_waypoints: true,
+        reloading: false,
         show_spots: true,
         show_grid: true,
         places: Vec::new(),
@@ -2596,6 +2577,12 @@ pub async fn start() -> Result<(), JsValue> {
         switched: None,
         loading_shown: false,
     }));
+    let few = app.borrow().few();
+    for key in few {
+        if let Some(region) = fetch_region(&key).await {
+            app.borrow_mut().cells.insert(key, Region::Known(region));
+        }
+    }
     {
         let mut a = app.borrow_mut();
         a.remember_view();
@@ -2764,9 +2751,9 @@ pub async fn start() -> Result<(), JsValue> {
             a.zoom_by(-1.0, w / 2.0, h / 2.0);
         });
     }
-    {
+    for id in ["fit", "back"] {
         let app = app.clone();
-        on_click("fit", move |_| {
+        on_click(id, move |_| {
             let mut a = app.borrow_mut();
             if let Some((x, z, s)) = a.fit_view() {
                 a.fly_to(x, z, s);
@@ -2824,13 +2811,13 @@ pub async fn start() -> Result<(), JsValue> {
         let target: &web_sys::EventTarget = select.as_ref();
         listen(target, "change", true, move |_: web_sys::Event| {
             let mut a = app.borrow_mut();
-            let world = s.value();
+            let server = s.value();
             // The same dimension there, or else the first it has.
             let here = a.layers.get(a.current).map(|l| l.dim);
             let dims = here.into_iter().chain([Dim::Overworld, Dim::Nether, Dim::End]);
-            let dim = dims.into_iter().find(|&d| a.layers.iter().any(|l| l.world == world && l.dim == d));
+            let dim = dims.into_iter().find(|&d| a.layers.iter().any(|l| l.server == server && l.dim == d));
             if let Some(dim) = dim {
-                a.enter(&world, dim);
+                a.enter(&server, dim);
             }
             let _ = s.blur();
         });
@@ -2923,14 +2910,14 @@ pub async fn start() -> Result<(), JsValue> {
             // Written again once there, without any view it named.
             a.last_hash.clear();
             if let Some((x, z, s, view)) = parse_hash(&hash) {
-                let world = a.layers.get(a.current).map(|l| l.world.clone());
-                let layer = opening_layer(&a.layers, world.as_deref(), view.as_deref());
+                let server = a.layers.get(a.current).map(|l| l.server.clone());
+                let layer = opening_layer(&a.layers, server.as_deref(), view.as_deref());
                 a.set_layer(layer);
                 a.fly_to(x, z, s);
             }
         });
     }
-    for (id, which) in [("show-waypoints", 0), ("show-shots", 1), ("show-grid", 2)] {
+    for id in ["show-shots", "show-grid"] {
         let app = app.clone();
         let input: HtmlInputElement = element(id);
         let i2 = input.clone();
@@ -2938,13 +2925,11 @@ pub async fn start() -> Result<(), JsValue> {
         listen(target, "change", true, move |_: web_sys::Event| {
             let mut a = app.borrow_mut();
             let on = i2.checked();
-            match which {
-                0 => a.show_waypoints = on,
-                1 => a.show_spots = on,
-                _ => a.show_grid = on,
-            }
-            if which < 2 {
+            if id == "show-shots" {
+                a.show_spots = on;
                 a.refresh_places();
+            } else {
+                a.show_grid = on;
             }
             a.dirty = true;
         });
@@ -3058,12 +3043,8 @@ fn listen_live(app: &Rc<RefCell<App>>) {
         Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |_: web_sys::MessageEvent| {
             let app = app.clone();
             wasm_bindgen_futures::spawn_local(async move {
-                let waypoints = fetch_text("/api/waypoints").await.and_then(|t| serde_json::from_str(&t).ok());
                 let spots = fetch_text("/api/coords").await.and_then(|t| serde_json::from_str(&t).ok());
                 let mut a = app.borrow_mut();
-                if let Some(w) = waypoints {
-                    a.waypoints = w;
-                }
                 if let Some(s) = spots {
                     a.spots = s;
                 }
@@ -3090,6 +3071,9 @@ fn listen_live(app: &Rc<RefCell<App>>) {
                 a.shapes.clear();
                 a.listed_at = None;
                 a.render_biomes();
+                for key in a.few() {
+                    a.ask_region(&app, &key);
+                }
             });
         })
     };
@@ -3099,10 +3083,16 @@ fn listen_live(app: &Rc<RefCell<App>>) {
     std::mem::forget(source);
 }
 
-async fn fetch_all() -> (Vec<LayerJson>, Vec<Waypoint>, Vec<Spot>, Vec<BiomesJson>) {
+// A region's biomes, given the URL folders they are in.
+async fn fetch_region(key: &(String, i64, i64)) -> Option<Cells> {
+    let name = js_sys::encode_uri_component(&format!("{},{}", key.1, key.2));
+    let text = fetch_text(&format!("/biomes/{}/{}.json", key.0, name)).await?;
+    Some(Cells::new(serde_json::from_str(&text).ok()?))
+}
+
+async fn fetch_all() -> (Vec<LayerJson>, Vec<Spot>, Vec<BiomesJson>) {
     let layers = fetch_text("/api/layers").await.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-    let waypoints = fetch_text("/api/waypoints").await.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
     let spots = fetch_text("/api/coords").await.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
     let biomes = fetch_text("/api/biomes").await.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-    (layers, waypoints, spots, biomes)
+    (layers, spots, biomes)
 }
