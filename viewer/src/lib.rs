@@ -28,8 +28,13 @@ const MAX_LEVEL: u32 = 6;
 const CELLS: usize = 128;
 const MIN_SCALE: f64 = 1.0 / 128.0;
 const MAX_SCALE: f64 = 32.0;
-const MAX_TEXTURES: usize = 384;
+// About 270 MB of pictures. The ones on screen always stay, however many they are.
+const MAX_TEXTURES: usize = 192;
 const MAX_LOADING: usize = 12;
+// How many levels up the quick, coarse picture is that stands in while tiles load.
+const THUMB_UP: u32 = 2;
+// How long the map has to hold still before the address and the biome list follow it.
+const SETTLE_MS: f64 = 150.0;
 const FADE_MS: f64 = 300.0;
 const FLY_MS: f64 = 650.0;
 // How many patches a biome search lists at a time.
@@ -552,9 +557,6 @@ struct App {
     // Whether the dimension on the other side of the portals is drawn over this one, and how solid.
     over: bool,
     over_alpha: f64,
-    // How many of the fading layer's blocks one block of the current layer stands for: 8 when
-    // crossing into the Nether, 1/8 when crossing out, otherwise 1.
-    fading_ratio: f64,
     cx: f64,
     cz: f64,
     scale: f64,
@@ -563,6 +565,8 @@ struct App {
     versions: HashMap<Key, u64>,
     frame: u64,
     dirty: bool,
+    // When the map was last drawn, until it has held still for a moment.
+    drawn_at: Option<f64>,
     // Pointers that are down, as (id, x, y) in device pixels.
     pointers: Vec<(i32, f64, f64)>,
     // How far the current press has moved, in device pixels.
@@ -1040,11 +1044,21 @@ impl App {
         image.set_src(&url);
     }
 
-    fn request(&mut self, me: &Rc<RefCell<App>>, key: Key) {
-        let loading = self.textures.values().filter(|t| matches!(t.state, TexState::Loading)).count();
-        if loading >= MAX_LOADING {
-            return;
+    // How many more tiles may be asked for now. Tiles still on their way for a layer that was left
+    // only count against a wider limit, so they can't hold up the ones on screen.
+    fn room(&self) -> usize {
+        let over = self.over_layer().map(|(i, _)| i);
+        let (mut shown, mut all) = (0, 0);
+        for (key, t) in &self.textures {
+            if matches!(t.state, TexState::Loading) {
+                all += 1;
+                shown += (key.0 == self.current || Some(key.0) == over) as usize;
+            }
         }
+        MAX_LOADING.saturating_sub(shown).min((MAX_LOADING * 2).saturating_sub(all))
+    }
+
+    fn request(&mut self, me: &Rc<RefCell<App>>, key: Key) {
         let (layer, level, x, z) = key;
         let url = self.layers[layer].url(level, x, z, self.versions.get(&key).copied());
         self.textures.insert(key, Tex { state: TexState::Loading, used: self.frame });
@@ -1117,7 +1131,16 @@ impl App {
         gl.draw_arrays(GL::TRIANGLE_STRIP, 0, 4);
     }
 
-    fn draw_layer(&mut self, me: &Rc<RefCell<App>>, li: usize, alpha: f64) {
+    // The coarse tile that can stand in for this one, if there is one that was never asked for.
+    fn thumb(&self, (li, level, tx, tz): Key) -> Option<Key> {
+        let up = (level + THUMB_UP).min(MAX_LEVEL);
+        let n = 1i64 << (up - level);
+        let key = (li, up, tx.div_euclid(n), tz.div_euclid(n));
+        (!self.textures.contains_key(&key) && self.layers[li].levels[up as usize].contains(&(key.2, key.3))).then_some(key)
+    }
+
+    // Draws a layer from what has loaded, and asks for the tiles it lacks if `ask` is set.
+    fn draw_layer(&mut self, me: &Rc<RefCell<App>>, li: usize, alpha: f64, ask: bool) {
         let level = self.level();
         let span = TILE * (1u64 << level) as f64;
         let (w, h) = self.size();
@@ -1126,6 +1149,7 @@ impl App {
         let (tx0, tz0) = ((bx0 / span).floor() as i64, (bz0 / span).floor() as i64);
         let (tx1, tz1) = ((bx1 / span).floor() as i64, (bz1 / span).floor() as i64);
         let mut wanted: Vec<Key> = Vec::new();
+        let mut thumbs: Vec<Key> = Vec::new();
         for tz in tz0..=tz1 {
             for tx in tx0..=tx1 {
                 if !self.layers[li].levels[level as usize].contains(&(tx, tz)) {
@@ -1153,11 +1177,9 @@ impl App {
                     continue;
                 }
                 // Stand in with the part of a coarser tile that covers this one.
-                for up in 1..=3u32 {
+                let mut covered = false;
+                for up in 1..=MAX_LEVEL - level {
                     let parent = level + up;
-                    if parent > MAX_LEVEL {
-                        break;
-                    }
                     let n = 1i64 << up;
                     let (px, pz) = (tx.div_euclid(n), tz.div_euclid(n));
                     if let Some(Tex { state: TexState::Ready(tex), used }) = self.textures.get_mut(&(li, parent, px, pz)) {
@@ -1166,19 +1188,55 @@ impl App {
                         let part = 1.0 / n as f32;
                         let (ox, oz) = (tx.rem_euclid(n) as f32 * part, tz.rem_euclid(n) as f32 * part);
                         self.quad(sx0, sy0, sx1, sy1, [ox, oz, ox + part, oz + part], &tex, alpha);
+                        covered = true;
                         break;
                     }
                 }
+                if let Some(thumb) = self.thumb(key).filter(|t| !covered && !thumbs.contains(t)) {
+                    thumbs.push(thumb);
+                }
             }
         }
-        // Load the tiles nearest the middle first.
+        if !ask || wanted.is_empty() && thumbs.is_empty() {
+            return;
+        }
+        // Load the coarse pictures of what is still blank first, then the tiles nearest the middle.
         let (mx, mz) = (self.cx / span, self.cz / span);
         wanted.sort_by(|a, b| {
             let da = (a.2 as f64 + 0.5 - mx).powi(2) + (a.3 as f64 + 0.5 - mz).powi(2);
             let db = (b.2 as f64 + 0.5 - mx).powi(2) + (b.3 as f64 + 0.5 - mz).powi(2);
             da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
         });
-        for key in wanted {
+        let room = self.room();
+        wanted.retain(|k| !thumbs.contains(k));
+        for key in thumbs.into_iter().chain(wanted).take(room) {
+            self.request(me, key);
+        }
+    }
+
+    // Loads the coarse pictures of where a switch to the other dimension would land, so that it
+    // has something to show at once.
+    fn load_ahead(&mut self, me: &Rc<RefCell<App>>) {
+        let Some((li, _)) = self.other_layer() else { return };
+        if self.textures.values().any(|t| matches!(t.state, TexState::Loading)) {
+            return;
+        }
+        let view = [self.cx, self.cz, self.scale];
+        [self.cx, self.cz, self.scale] = self.landing(self.layers[li].dim);
+        let level = self.level();
+        let span = TILE * (1u64 << level) as f64;
+        let (w, h) = self.size();
+        let (a, b) = (self.to_block(0.0, 0.0), self.to_block(w, h));
+        [self.cx, self.cz, self.scale] = view;
+        let mut thumbs: Vec<Key> = Vec::new();
+        for tz in (a.1 / span).floor() as i64..=(b.1 / span).floor() as i64 {
+            for tx in (a.0 / span).floor() as i64..=(b.0 / span).floor() as i64 {
+                if let Some(thumb) = self.thumb((li, level, tx, tz)).filter(|t| !thumbs.contains(t)) {
+                    thumbs.push(thumb);
+                }
+            }
+        }
+        for key in thumbs.into_iter().take(MAX_LOADING) {
             self.request(me, key);
         }
     }
@@ -1974,7 +2032,7 @@ impl App {
         (self.cx, self.cz, self.scale) = (view.0 * factor, view.1 * factor, view.2 / factor);
         let caves = matches!(self.layers[i].view, View::Slice(..));
         self.gl.uniform1f(Some(&self.u_rock), if caves { 1.0 } else { 0.0 });
-        self.draw_layer(me, i, self.over_alpha);
+        self.draw_layer(me, i, self.over_alpha, true);
         self.gl.uniform1f(Some(&self.u_rock), 0.0);
         (self.cx, self.cz, self.scale) = view;
     }
@@ -1998,23 +2056,31 @@ impl App {
         }
         self.fly = None;
         self.zoom_goal = None;
-        let factor = self.portal_factor(dim);
         let left = [self.cx, self.cz, self.scale];
-        // The middle of the uncovered part is what has to stay put, should the zoom hit its limit.
-        let middle = self.cx + self.left_inset() / 2.0 / self.scale;
+        let arrived = self.landing(dim);
+        // Before entering, which lists the biomes nearest the middle.
+        [self.cx, self.cz, self.scale] = arrived;
         self.enter(&world, dim);
-        match self.switched {
-            Some((back, view, arrived)) if back == dim && arrived == left => [self.cx, self.cz, self.scale] = view,
-            _ if factor != 1.0 => {
-                let closest = if factor < 1.0 { self.scale.max(8.0 * dpr()) } else { MAX_SCALE };
-                self.scale = (self.scale / factor).min(closest).clamp(MIN_SCALE, MAX_SCALE);
-                (self.cx, self.cz) = self.centre_for(middle * factor, self.cz * factor, self.scale.log2());
-            }
-            _ => {}
-        }
-        self.switched = Some((from, left, [self.cx, self.cz, self.scale]));
-        self.fading_ratio = 1.0 / factor;
+        self.switched = Some((from, left, arrived));
         self.dirty = true;
+    }
+
+    // The centre and scale that a switch to `dim` arrives at.
+    fn landing(&self, dim: Dim) -> [f64; 3] {
+        let here = [self.cx, self.cz, self.scale];
+        let factor = self.portal_factor(dim);
+        match self.switched {
+            Some((back, view, arrived)) if back == dim && arrived == here => view,
+            _ if factor != 1.0 => {
+                // The middle of the uncovered part is what has to stay put, should the zoom hit its limit.
+                let middle = self.cx + self.left_inset() / 2.0 / self.scale;
+                let closest = if factor < 1.0 { self.scale.max(8.0 * dpr()) } else { MAX_SCALE };
+                let scale = (self.scale / factor).min(closest).clamp(MIN_SCALE, MAX_SCALE);
+                let (cx, cz) = self.centre_for(middle * factor, self.cz * factor, scale.log2());
+                [cx, cz, scale]
+            }
+            _ => here,
+        }
     }
 
     // Shows the controls for what the current world and dimension have: dimension buttons, map
@@ -2104,8 +2170,11 @@ impl App {
         if i >= self.layers.len() || i == self.current {
             return;
         }
-        self.fading_from = Some((self.current, now()));
-        self.fading_ratio = 1.0;
+        // Views of the same land fade into each other. Another dimension is another place, so
+        // nothing of the old one stays.
+        let same = |a: &Layer, b: &Layer| a.world == b.world && a.dim == b.dim;
+        let fades = self.layers.get(self.current).is_some_and(|l| same(l, &self.layers[i]));
+        self.fading_from = fades.then(|| (self.current, now()));
         self.current = i;
         self.remember_view();
         self.update_controls();
@@ -2165,6 +2234,11 @@ impl App {
         };
         // A fade that just ended needs one more frame, without the old layer.
         if !self.dirty && self.fading_from.is_none() {
+            if self.drawn_at.is_some_and(|at| now() - at >= SETTLE_MS) {
+                self.drawn_at = None;
+                self.save_hash();
+                self.load_ahead(me);
+            }
             return;
         }
         self.dirty = false;
@@ -2177,16 +2251,12 @@ impl App {
             match self.fading_from {
                 Some((from, start)) if fading => {
                     let t = ((now() - start) / FADE_MS).clamp(0.0, 1.0);
-                    // The old layer keeps its place on screen, whatever its blocks are worth.
-                    let (view, ratio) = ((self.cx, self.cz, self.scale), self.fading_ratio);
-                    (self.cx, self.cz, self.scale) = (view.0 * ratio, view.1 * ratio, view.2 / ratio);
-                    self.draw_layer(me, from, 1.0);
-                    (self.cx, self.cz, self.scale) = view;
-                    self.draw_layer(me, self.current, ease(t));
+                    self.draw_layer(me, from, 1.0, false);
+                    self.draw_layer(me, self.current, ease(t), true);
                 }
                 _ => {
                     self.fading_from = None;
-                    self.draw_layer(me, self.current, 1.0);
+                    self.draw_layer(me, self.current, 1.0, true);
                 }
             }
             self.draw_over(me);
@@ -2200,13 +2270,10 @@ impl App {
             element::<Element>("progress").set_class_name(if loading { "on" } else { "" });
         }
         self.evict();
-        self.save_hash();
+        self.drawn_at = Some(now());
     }
 
     fn save_hash(&mut self) {
-        if self.fly.is_some() || self.zoom_goal.is_some() {
-            return;
-        }
         // Only the place, as a reload always starts on the Overworld's surface. From the Nether
         // that is the matching place there.
         let factor = self.portal_factor(Dim::Overworld);
@@ -2337,7 +2404,6 @@ pub async fn start() -> Result<(), JsValue> {
         spots,
         current,
         fading_from: None,
-        fading_ratio: 1.0,
         over: false,
         over_alpha: 0.5,
         cx: hash.as_ref().map(|h| h.0).unwrap_or(0.0),
@@ -2347,6 +2413,7 @@ pub async fn start() -> Result<(), JsValue> {
         versions: HashMap::new(),
         frame: 0,
         dirty: true,
+        drawn_at: None,
         pointers: Vec::new(),
         moved: 0.0,
         pinch: None,
@@ -2661,6 +2728,10 @@ pub async fn start() -> Result<(), JsValue> {
             if id == "dims" {
                 if let Some(dim) = [Dim::Overworld, Dim::Nether, Dim::End].into_iter().find(|d| d.name() == value) {
                     a.switch_dim(dim);
+                    // The readout still gives the old dimension's block and biome.
+                    if let Some((sx, sy)) = a.pointer {
+                        a.show_cursor(&app, sx, sy);
+                    }
                 }
             } else {
                 let night = a.layers.get(a.current).map(|l| l.view == View::Night).unwrap_or(false);
