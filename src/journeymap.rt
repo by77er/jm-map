@@ -37,14 +37,14 @@ pub fn name_of(path: &Path) -> Option<String> {
 }
 
 #[derive(Drop)]
-struct Child {
-    path: PathBuf,
-    name: String,
-    is_dir: bool,
+pub struct Child {
+    pub path: PathBuf,
+    pub name: String,
+    pub is_dir: bool,
 }
 
 #[unconfined]
-fn children(dir: &Path) -> Vec<Child> {
+pub fn children(dir: &Path) -> Vec<Child> {
     let mut out = Vec::new();
     let Ok(entries) = fs::read_dir(dir) else {
         return out;

@@ -13,6 +13,8 @@
 //!   /api/layers                      every tile folder and the tiles in it
 //!   /api/waypoints                   JourneyMap's waypoints
 //!   /api/coords                      rows of the screenshot log
+//!   /api/biomes                      each patch of each explored biome (see biomes.rt)
+//!   /biomes/<folders…>/<x>,<z>.json  a region's biomes, cell by cell
 //!   /api/events                      server-sent events as tiles and places change (see live.rt)
 //!   /tiles/<folders…>/<x>,<z>.png    one tile
 //!   /thumbs/<level>/<folders…>/<x>,<z>.png   a tile of 2^level × 2^level tiles, shrunk to one
@@ -21,6 +23,7 @@
 
 /// Generated at build time by tools/embed.sh: the page and the viewer, as byte arrays.
 mod assets;
+mod biomes;
 mod coords;
 mod journeymap;
 mod json;
@@ -183,6 +186,29 @@ fn thumb(config: &Config, rest: &[u8]) -> Response {
     }
 }
 
+/// /biomes/<folders…>/<x>,<z>.json, which the biome index keeps in the cache folder
+#[unconfined]
+fn region(config: &Config, rest: &[u8]) -> Response {
+    let mut path = config.cache_dir.join("biomes");
+    let parts: Vec<&[u8]> = rest.split(|&c| c == b'/').collect();
+    if parts.len() < 2 || parts.len() > 8 {
+        return text("404 Not Found", "no such region");
+    }
+    for part in parts.iter() {
+        let Some(name) = segment(part) else {
+            return text("400 Bad Request", "bad path");
+        };
+        path.push(name.as_str());
+    }
+    if !rest.ends_with(b".json") {
+        return text("404 Not Found", "no such region");
+    }
+    match fs::read(&path) {
+        Ok(body) => json_response(body),
+        Err(_) => text("404 Not Found", "no such region"),
+    }
+}
+
 #[unconfined]
 fn route(config: &Config, path: &[u8]) -> Response {
     // Drop the query string and any fragment.
@@ -208,6 +234,15 @@ fn route(config: &Config, path: &[u8]) -> Response {
             Err(_) => Vec::new(),
         };
         return json_response(coords::to_json(&spots));
+    }
+    if path == b"/api/biomes" {
+        return json_response(match fs::read(biomes::areas_file(&config.cache_dir)) {
+            Ok(body) => body,
+            Err(_) => b"[]".to_vec(),
+        });
+    }
+    if let Some(rest) = after(path, b"/biomes/") {
+        return region(config, rest);
     }
     if let Some(rest) = after(path, b"/tiles/") {
         return tile(config, rest);
@@ -357,7 +392,8 @@ fn handle(config: &Config, mut stream: TcpStream) {
         eprintln!("200 /api/events (open)");
         let root = config.jm_data.clone();
         let coords = config.coords_file.clone();
-        std::thread::spawn_detached(move || live::serve(stream, root, coords));
+        let areas = biomes::areas_file(&config.cache_dir);
+        std::thread::spawn_detached(move || live::serve(stream, root, coords, areas));
         return;
     }
     let (response, is_head) = if words.len() != 3 {
@@ -417,6 +453,8 @@ fn main() {
         std::process::exit(1);
     };
     eprintln!("jm-map: listening on http://{}", address);
+    let (root, cache) = (config.jm_data.clone(), config.cache_dir.clone());
+    std::thread::spawn_detached(move || biomes::keep(root, cache));
     for stream in listener.incoming() {
         if let Ok(stream) = stream {
             handle(&config, stream);

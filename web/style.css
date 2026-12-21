@@ -87,22 +87,22 @@ h1 { margin: 0; font-size: 16px; font-weight: 650; letter-spacing: 0.01em; white
 .select select:focus-visible { border-color: var(--accent-2); }
 .select option, .select optgroup { background: var(--panel-solid); }
 
-#places { display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
+.fold { display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
 .places-head {
   display: flex; align-items: center; gap: 8px; width: 100%; padding: 11px 12px;
   background: none; border: 0; cursor: pointer; font-weight: 600; text-align: left;
 }
 .count { font-size: 11.5px; font-weight: 600; color: var(--muted); background: rgba(255, 255, 255, 0.07); padding: 1px 7px; border-radius: 99px; }
 .chev { margin-left: auto; width: 7px; height: 7px; border-right: 2px solid var(--muted); border-bottom: 2px solid var(--muted); transform: rotate(45deg); transition: transform 0.2s; }
-#places.collapsed .chev { transform: rotate(-45deg); }
+.fold.collapsed .chev { transform: rotate(-45deg); }
 .places-body { display: flex; flex-direction: column; min-height: 0; padding: 0 8px 8px; }
-#places.collapsed .places-body { display: none; }
-#search {
+.fold.collapsed .places-body { display: none; }
+#search, #biome-search {
   margin: 0 4px 6px; padding: 7px 10px; border-radius: 9px; outline: none;
   background: rgba(255, 255, 255, 0.05); border: 1px solid var(--line);
 }
-#search:focus { border-color: var(--accent-2); }
-#place-list { list-style: none; margin: 0; padding: 0; overflow-y: auto; min-height: 0; scrollbar-width: thin; }
+#search, #biome-search:focus { border-color: var(--accent-2); }
+#place-list, #biome-list { list-style: none; margin: 0; padding: 0; overflow-y: auto; min-height: 0; scrollbar-width: thin; }
 .place {
   display: flex; align-items: center; gap: 10px; width: 100%; padding: 7px 8px;
   background: none; border: 0; border-radius: 9px; cursor: pointer; text-align: left;
@@ -231,3 +231,9 @@ h1 { margin: 0; font-size: 16px; font-weight: 650; letter-spacing: 0.01em; white
 }
 #see-in:hover { background: rgba(255, 255, 255, 0.13); }
 #see-in:focus-visible { outline: 2px solid var(--accent-2); outline-offset: 1px; }
+.fold.collapsed { flex: none; }
+.list-note { padding: 0 6px 4px; font-size: 12px; }
+#cursor-biome { font-weight: 600; }
+#cursor-biome:empty { display: none; }
+/* Points up, then turned towards the patch. */
+.arrow { flex: none; width: 14px; height: 14px; background: var(--accent-2); clip-path: polygon(50% 0, 100% 100%, 50% 74%, 0 100%); }

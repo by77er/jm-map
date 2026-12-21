@@ -24,6 +24,8 @@ use web_sys::{
 
 const TILE: f64 = 512.0;
 const MAX_LEVEL: u32 = 6;
+// Biome cells along a region's side; each is 4×4 blocks, as in the game.
+const CELLS: usize = 128;
 const MIN_SCALE: f64 = 1.0 / 128.0;
 const MAX_SCALE: f64 = 32.0;
 const MAX_TEXTURES: usize = 384;
@@ -34,11 +36,45 @@ const FLY_MS: f64 = 650.0;
 const CLICK_SLOP: f64 = 6.0;
 // The colour of screenshot spots, as in style.css.
 const SHOT_COLOR: &str = "#ffcf4a";
+// The colour of a pinned biome patch.
+const BIOME_COLOR: &str = "#6fcf74";
 
 #[derive(Deserialize)]
 struct LayerJson {
     path: Vec<String>,
     tiles: Vec<(i64, i64)>,
+}
+
+// The patches of each biome in one dimension, from the server's /api/biomes: the biome's id, a
+// block in its middle, and its size in 4×4-block cells.
+#[derive(Deserialize)]
+struct BiomesJson {
+    path: Vec<String>,
+    areas: Vec<(String, i64, i64, i64)>,
+}
+
+// A region's biomes, from /biomes/<folders…>/<x>,<z>.json: runs of (index into names, count).
+#[derive(Deserialize)]
+struct RegionJson {
+    names: Vec<String>,
+    runs: Vec<usize>,
+}
+
+// A region's biomes unpacked: names for people, and an index into them for each cell.
+struct Cells {
+    names: Vec<String>,
+    cells: Vec<u8>,
+}
+
+impl Cells {
+    fn new(json: RegionJson) -> Cells {
+        let mut cells = Vec::with_capacity(CELLS * CELLS);
+        for run in json.runs.chunks_exact(2) {
+            let room = CELLS * CELLS - cells.len();
+            cells.extend(std::iter::repeat(run[0] as u8).take(run[1].min(room)));
+        }
+        Cells { names: json.names.iter().map(|n| biome_name(n)).collect(), cells }
+    }
 }
 
 // A tile that JourneyMap saved again, from the server's /api/events stream.
@@ -179,10 +215,17 @@ fn pretty(segment: &str) -> String {
     }
 }
 
+// "minecraft:old_growth_birch_forest" gives "Old Growth Birch Forest".
+fn biome_name(id: &str) -> String {
+    pretty(id.rsplit(':').next().unwrap_or(id))
+}
+
 struct Layer {
     path: Vec<String>,
     // What the layer shows, such as "Overworld · Day".
     label: String,
+    // The URL folders of the layer's dimension, without the map type.
+    dim_path: String,
     // The world's folder pair ("mp/Realm"), which waypoints name, and its name for people.
     world: String,
     world_name: String,
@@ -226,6 +269,7 @@ impl Layer {
             dim,
             view,
             levels,
+            dim_path: url_path.rsplit_once('/').map(|(d, _)| d.to_string()).unwrap_or_default(),
             url_path,
             path: json.path,
         }
@@ -269,6 +313,8 @@ type Key = (usize, u32, i64, i64);
 enum Kind {
     Waypoint,
     Shot,
+    // The middle of a biome patch, pinned while its popup is open.
+    Biome,
 }
 
 // Something to pin on the map: a waypoint or a screenshot spot.
@@ -340,6 +386,14 @@ struct App {
     hovered: Option<usize>,
     selected: Option<usize>,
     search: String,
+    biomes: Vec<BiomesJson>,
+    // Regions whose biomes have been asked for, by dimension; None while loading or if unknown.
+    cells: HashMap<(String, i64, i64), Option<Cells>>,
+    // Where the pointer last was, in device pixels.
+    pointer: Option<(f64, f64)>,
+    biome_search: String,
+    // The centre the biome list was last sorted for.
+    listed_at: Option<(i64, i64)>,
     last_hash: String,
     loading_shown: bool,
     // The cave slice last looked at, so leaving the caves and coming back keeps the depth.
@@ -428,6 +482,12 @@ fn grouped(n: i64) -> String {
         out.push(c);
     }
     if n < 0 { format!("-{}", out) } else { out }
+}
+
+// The nearest of the eight compass points to a bearing in degrees, clockwise from north.
+fn compass(degrees: f64) -> &'static str {
+    const POINTS: [&str; 8] = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
+    POINTS[(degrees / 45.0).round().rem_euclid(8.0) as usize % 8]
 }
 
 async fn fetch_text(url: &str) -> Option<String> {
@@ -570,24 +630,28 @@ fn draw_pin(ctx: &CanvasRenderingContext2d, sx: f64, sy: f64, color: &str, d: f6
 }
 
 // A round yellow badge with a camera on it, centred on (sx, sy).
-fn draw_shot(ctx: &CanvasRenderingContext2d, sx: f64, sy: f64, d: f64, big: bool) {
+fn draw_shot(ctx: &CanvasRenderingContext2d, sx: f64, sy: f64, color: &str, d: f64, big: bool) {
     let r = 8.0 * d * if big { 1.2 } else { 1.0 };
     ctx.begin_path();
     let _ = ctx.arc(sx, sy, r, 0.0, TAU);
     shadow(ctx, true, d);
-    ctx.set_fill_style_str(SHOT_COLOR);
+    ctx.set_fill_style_str(color);
     ctx.fill();
     shadow(ctx, false, d);
     ctx.set_line_width(2.0 * d);
     ctx.set_stroke_style_str("rgba(255,255,255,0.95)");
     ctx.stroke();
+    // Only a screenshot's spot has a camera on it.
+    if color != SHOT_COLOR {
+        return;
+    }
     ctx.set_fill_style_str("#3b2c05");
     round_rect(ctx, sx - r * 0.55, sy - r * 0.32, r * 1.1, r * 0.72, r * 0.14);
     ctx.fill();
     ctx.fill_rect(sx - r * 0.22, sy - r * 0.48, r * 0.44, r * 0.2);
     ctx.begin_path();
     let _ = ctx.arc(sx, sy + r * 0.04, r * 0.2, 0.0, TAU);
-    ctx.set_fill_style_str(SHOT_COLOR);
+    ctx.set_fill_style_str(color);
     ctx.fill();
 }
 
@@ -926,7 +990,7 @@ impl App {
         let (sx, sy) = self.to_screen(p.x as f64 + 0.5, p.z as f64 + 0.5);
         match p.kind {
             Kind::Waypoint => (sx, sy, sx, sy - pin_height(dpr(), big)),
-            Kind::Shot => (sx, sy, sx, sy),
+            Kind::Shot | Kind::Biome => (sx, sy, sx, sy),
         }
     }
 
@@ -956,7 +1020,8 @@ impl App {
             }
             match p.kind {
                 Kind::Waypoint => draw_pin(&ctx, sx, sy, &p.color, d, big),
-                Kind::Shot => draw_shot(&ctx, sx, sy, d, big),
+                Kind::Shot => draw_shot(&ctx, sx, sy, SHOT_COLOR, d, big),
+                Kind::Biome => draw_shot(&ctx, sx, sy, BIOME_COLOR, d, big),
             }
             self.markers.push(Marker { sx: hx, sy: hy, place: i });
         }
@@ -1058,15 +1123,106 @@ impl App {
             }
         }
         self.render_list();
+        self.listed_at = None;
+        self.render_biomes();
         self.dirty = true;
+    }
+
+    // The middle of the uncovered part of the map, in blocks.
+    fn middle(&self) -> (i64, i64) {
+        ((self.cx + self.left_inset() / 2.0 / self.scale).floor() as i64, self.cz.floor() as i64)
+    }
+
+    // This dimension's biome patches.
+    fn areas(&self) -> &[(String, i64, i64, i64)] {
+        let Some(here) = self.layers.get(self.current) else { return &[] };
+        let path = &here.path[..here.path.len().saturating_sub(1)];
+        self.biomes.iter().find(|b| b.path == path).map(|b| b.areas.as_slice()).unwrap_or(&[])
+    }
+
+    // Lists the biomes found, nearest the middle of the map first: the nearest patch of each, or
+    // every patch of those that match a search. Does nothing if the map hasn't moved.
+    fn render_biomes(&mut self) {
+        let at = self.middle();
+        if self.listed_at == Some(at) {
+            return;
+        }
+        self.listed_at = Some(at);
+        let far = |x: i64, z: i64| (((x - at.0) as f64).powi(2) + ((z - at.1) as f64).powi(2)).sqrt();
+        let q = self.biome_search.trim().to_lowercase();
+        let areas = self.areas();
+        let mut order: Vec<usize> = (0..areas.len()).collect();
+        order.sort_by(|&a, &b| far(areas[a].1, areas[a].2).total_cmp(&far(areas[b].1, areas[b].2)));
+        let kinds: HashSet<&str> = areas.iter().map(|a| a.0.as_str()).collect();
+        let list: Element = element("biome-list");
+        list.set_inner_html("");
+        let mut seen: HashSet<&str> = HashSet::new();
+        for i in order {
+            let (id, x, z, _) = &areas[i];
+            let name = biome_name(id);
+            let first = seen.insert(id);
+            if (q.is_empty() && !first) || (!q.is_empty() && !name.to_lowercase().contains(&q)) {
+                continue;
+            }
+            let item = el("li", "", "");
+            let button = el("button", "place", "");
+            let _ = button.set_attribute("type", "button");
+            let _ = button.set_attribute("data-area", &i.to_string());
+            let blocks = far(*x, *z);
+            let arrow = el("span", "arrow", "");
+            let turn = ((x - at.0) as f64).atan2((at.1 - z) as f64).to_degrees();
+            let _ = arrow.set_attribute("style", &format!("transform:rotate({:.0}deg)", turn));
+            let _ = arrow.set_attribute("aria-hidden", "true");
+            let text = el("span", "place-text", "");
+            let _ = text.append_child(&el("span", "place-name", &name));
+            let how_far = if blocks < 8.0 {
+                format!("Here · {}, {}", x, z)
+            } else {
+                format!("{} blocks {} · {}, {}", grouped(blocks.round() as i64), compass(turn), x, z)
+            };
+            let _ = text.append_child(&el("span", "place-xyz", &how_far));
+            let _ = button.append_child(&arrow);
+            let _ = button.append_child(&text);
+            let _ = item.append_child(&button);
+            let _ = list.append_child(&item);
+        }
+        if list.child_element_count() == 0 {
+            let _ = list.append_child(&el("li", "place-empty", "No matches"));
+        }
+        element::<Element>("biomes-count").set_text_content(Some(&kinds.len().to_string()));
+        element::<HtmlElement>("biomes").set_hidden(areas.is_empty());
+    }
+
+    // Flies to a biome patch and pins it.
+    fn show_area(&mut self, i: usize) {
+        let Some((id, x, z, cells)) = self.areas().get(i).cloned() else { return };
+        self.select(None);
+        self.places.push(Place {
+            kind: Kind::Biome,
+            name: biome_name(&id),
+            x,
+            y: 0,
+            z,
+            color: BIOME_COLOR.into(),
+            detail: String::new(),
+            sub: format!("Middle of a patch of {} blocks", grouped(cells * 16)),
+        });
+        let goal = self.scale.log2().max(-1.0);
+        let (cx, cz) = self.centre_for(x as f64 + 0.5, z as f64 + 0.5, goal);
+        self.fly_to(cx, cz, goal);
+        self.select(Some(self.places.len() - 1));
     }
 
     fn render_list(&self) {
         let list: Element = element("place-list");
         list.set_inner_html("");
         let q = self.search.trim().to_lowercase();
+        let count = self.places.iter().filter(|p| p.kind != Kind::Biome).count();
         let mut shown = 0;
         for (i, p) in self.places.iter().enumerate() {
+            if p.kind == Kind::Biome {
+                continue;
+            }
             let haystack = format!("{} {} {}", p.name, p.detail, p.sub).to_lowercase();
             if !q.is_empty() && !haystack.contains(&q) {
                 continue;
@@ -1087,15 +1243,23 @@ impl App {
             shown += 1;
         }
         if shown == 0 {
-            let text = if self.places.is_empty() { "Nothing pinned here yet" } else { "No matches" };
+            let text = if count == 0 { "Nothing pinned here yet" } else { "No matches" };
             let _ = list.append_child(&el("li", "place-empty", text));
         }
-        element::<Element>("places-count").set_text_content(Some(&self.places.len().to_string()));
+        element::<Element>("places-count").set_text_content(Some(&count.to_string()));
     }
 
     // Opens the popup for a place, or closes it.
     fn select(&mut self, i: Option<usize>) {
         let changed = self.selected != i;
+        // A pinned biome comes last, and goes when anything else is selected.
+        if let Some(last) = self.places.len().checked_sub(1) {
+            if self.places[last].kind == Kind::Biome && i != Some(last) {
+                self.places.pop();
+                self.markers.retain(|m| m.place != last);
+                self.hovered = self.hovered.filter(|&h| h != last);
+            }
+        }
         self.selected = i.filter(|&i| i < self.places.len());
         self.dirty = true;
         let info: HtmlElement = element("info");
@@ -1121,6 +1285,10 @@ impl App {
         let _ = info.append_child(&head);
         let xyz = el("div", "pop-xyz", "");
         for (axis, v) in [("X", p.x), ("Y", p.y), ("Z", p.z)] {
+            // A biome patch has no height of its own.
+            if p.kind == Kind::Biome && axis == "Y" {
+                continue;
+            }
             let part = el("span", "", "");
             let _ = part.append_child(&el("b", "", axis));
             let _ = part.append_child(&doc().create_text_node(&v.to_string()));
@@ -1142,7 +1310,8 @@ impl App {
             let _ = info.append_child(&el("div", "pop-sub", &there));
         }
         let actions = el("div", "pop-actions", "");
-        for (label, text) in [("Copy coordinates", format!("{} {} {}", p.x, p.y, p.z))] {
+        let xyz = if p.kind == Kind::Biome { format!("{} {}", p.x, p.z) } else { format!("{} {} {}", p.x, p.y, p.z) };
+        for (label, text) in [("Copy coordinates", xyz)] {
             let b = el("button", "", label);
             let _ = b.set_attribute("type", "button");
             let _ = b.set_attribute("data-copy", &text);
@@ -1195,9 +1364,11 @@ impl App {
         }
     }
 
-    fn show_cursor(&self, sx: f64, sy: f64) {
+    fn show_cursor(&mut self, me: &Rc<RefCell<App>>, sx: f64, sy: f64) {
+        self.pointer = Some((sx, sy));
         let (bx, bz) = self.to_block(sx, sy);
         let (x, z) = (bx.floor() as i64, bz.floor() as i64);
+        element::<HtmlElement>("cursor-biome").set_inner_text(&self.biome_at(me, x, z).unwrap_or_default());
         element::<HtmlElement>("cursor").set_inner_text(&format!("X {}   Z {}", grouped(x), grouped(z)));
         element::<HtmlElement>("cursor-sub").set_inner_text(&format!(
             "Chunk {}, {}  ·  Region {}, {}",
@@ -1206,6 +1377,35 @@ impl App {
             x.div_euclid(512),
             z.div_euclid(512)
         ));
+    }
+
+    // The biome at a block. The first time a region is asked about, this fetches its biomes, and
+    // the readout follows when they arrive.
+    fn biome_at(&mut self, me: &Rc<RefCell<App>>, x: i64, z: i64) -> Option<String> {
+        let layer = self.layers.get(self.current)?;
+        let (rx, rz) = (x.div_euclid(512), z.div_euclid(512));
+        if !layer.levels[0].contains(&(rx, rz)) {
+            return None;
+        }
+        let key = (layer.dim_path.clone(), rx, rz);
+        if let Some(known) = self.cells.get(&key) {
+            let known = known.as_ref()?;
+            let at = z.rem_euclid(512) as usize / 4 * CELLS + x.rem_euclid(512) as usize / 4;
+            return known.names.get(*known.cells.get(at)? as usize).cloned();
+        }
+        self.cells.insert(key.clone(), None);
+        let me = me.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            let name = js_sys::encode_uri_component(&format!("{},{}", rx, rz));
+            let text = fetch_text(&format!("/biomes/{}/{}.json", key.0, name)).await;
+            let Some(cells) = text.and_then(|t| serde_json::from_str(&t).ok()).map(Cells::new) else { return };
+            let mut a = me.borrow_mut();
+            a.cells.insert(key, Some(cells));
+            if let Some((sx, sy)) = a.pointer {
+                a.show_cursor(&me, sx, sy);
+            }
+        });
+        None
     }
 
     fn update_scale_bar(&self) {
@@ -1497,6 +1697,7 @@ impl App {
         if hash != self.last_hash {
             let _ = window().history().and_then(|h| h.replace_state_with_url(&JsValue::NULL, "", Some(&hash)));
             self.last_hash = hash;
+            self.render_biomes();
         }
     }
 }
@@ -1512,6 +1713,19 @@ fn listen<E: wasm_bindgen::convert::FromWasmAbi + 'static>(target: &web_sys::Eve
 fn on_click(id: &str, f: impl FnMut(web_sys::MouseEvent) + 'static) {
     let target: web_sys::EventTarget = element::<Element>(id).into();
     listen(&target, "click", true, f);
+}
+
+// On a phone an open list covers the map, so fold it away to show what was picked.
+fn fold_on_phones(id: &str) {
+    if window().inner_width().ok().and_then(|w| w.as_f64()).unwrap_or(1000.0) > 640.0 {
+        return;
+    }
+    let list: Element = element(id);
+    let classes = list.class_name();
+    if !classes.split_whitespace().any(|c| c == "collapsed") {
+        list.set_class_name(&format!("{} collapsed", classes));
+    }
+    let _ = element::<Element>(&format!("{}-toggle", id)).set_attribute("aria-expanded", "false");
 }
 
 // The element under an event that carries `attribute`, if any.
@@ -1558,7 +1772,7 @@ pub async fn start() -> Result<(), JsValue> {
     gl.blend_func(GL::SRC_ALPHA, GL::ONE_MINUS_SRC_ALPHA);
     gl.uniform1i(gl.get_uniform_location(&prog, "tile").as_ref(), 0);
 
-    let (layers, waypoints, spots) = fetch_all().await;
+    let (layers, waypoints, spots, biomes) = fetch_all().await;
     let mut layers: Vec<Layer> = layers.into_iter().map(Layer::new).collect();
     layers.sort_by(|a, b| (&a.world_name, a.dim as u8, &a.label).cmp(&(&b.world_name, b.dim as u8, &b.label)));
 
@@ -1629,6 +1843,11 @@ pub async fn start() -> Result<(), JsValue> {
         hovered: None,
         selected: None,
         search: String::new(),
+        biomes,
+        cells: HashMap::new(),
+        pointer: None,
+        biome_search: String::new(),
+        listed_at: None,
         last_hash: String::new(),
         last_slice: None,
         loading_shown: false,
@@ -1669,6 +1888,8 @@ pub async fn start() -> Result<(), JsValue> {
             let id = e.pointer_id();
             a.pointers.retain(|p| p.0 != id);
             a.pointers.push((id, e.offset_x() as f64 * d, e.offset_y() as f64 * d));
+            // A tap has no hovering before it, so this is when a phone's readout moves.
+            a.show_cursor(&app, e.offset_x() as f64 * d, e.offset_y() as f64 * d);
             a.pinch = None;
             a.fly = None;
             a.zoom_goal = None;
@@ -1708,7 +1929,7 @@ pub async fn start() -> Result<(), JsValue> {
             } else {
                 a.hover(sx, sy);
             }
-            a.show_cursor(sx, sy);
+            a.show_cursor(&app, sx, sy);
         });
     }
     for kind in ["pointerup", "pointercancel"] {
@@ -1818,15 +2039,7 @@ pub async fn start() -> Result<(), JsValue> {
             let Some(i) = button.get_attribute("data-i").and_then(|v| v.parse::<usize>().ok()) else { return };
             let mut a = app.borrow_mut();
             let Some(p) = a.places.get(i).cloned() else { return };
-            // On a phone the list covers the map, so fold it away to show the place.
-            if window().inner_width().ok().and_then(|w| w.as_f64()).unwrap_or(1000.0) <= 640.0 {
-                let places: Element = element("places");
-                let classes = places.class_name();
-                if !classes.split_whitespace().any(|c| c == "collapsed") {
-                    places.set_class_name(&format!("{} collapsed", classes));
-                }
-                let _ = element::<Element>("places-toggle").set_attribute("aria-expanded", "false");
-            }
+            fold_on_phones("places");
             let goal = a.scale.log2().max(0.0);
             let (x, z) = a.centre_for(p.x as f64 + 0.5, p.z as f64 + 0.5, goal);
             a.fly_to(x, z, goal);
@@ -1964,6 +2177,28 @@ pub async fn start() -> Result<(), JsValue> {
         });
     }
 
+    {
+        let app = app.clone();
+        on_click("biome-list", move |e| {
+            let Some(button) = target_with(&e, "data-area") else { return };
+            let Some(i) = button.get_attribute("data-area").and_then(|v| v.parse::<usize>().ok()) else { return };
+            fold_on_phones("biomes");
+            app.borrow_mut().show_area(i);
+        });
+    }
+    {
+        let app = app.clone();
+        let input: HtmlInputElement = element("biome-search");
+        let i2 = input.clone();
+        let target: &web_sys::EventTarget = input.as_ref();
+        listen(target, "input", true, move |_: web_sys::Event| {
+            let mut a = app.borrow_mut();
+            a.biome_search = i2.value();
+            a.listed_at = None;
+            a.render_biomes();
+        });
+    }
+
     listen_live(&app);
     start_loop(app);
     Ok(())
@@ -2024,13 +2259,31 @@ fn listen_live(app: &Rc<RefCell<App>>) {
     };
     let _ = source.add_event_listener_with_callback("places", on_places.as_ref().unchecked_ref());
     on_places.forget();
+    let on_biomes = {
+        let app = app.clone();
+        Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |_: web_sys::MessageEvent| {
+            let app = app.clone();
+            wasm_bindgen_futures::spawn_local(async move {
+                let Some(biomes) = fetch_text("/api/biomes").await.and_then(|t| serde_json::from_str(&t).ok()) else { return };
+                let mut a = app.borrow_mut();
+                a.biomes = biomes;
+                // Regions are fetched again when next pointed at.
+                a.cells.clear();
+                a.listed_at = None;
+                a.render_biomes();
+            });
+        })
+    };
+    let _ = source.add_event_listener_with_callback("biomes", on_biomes.as_ref().unchecked_ref());
+    on_biomes.forget();
     // The page keeps the stream for as long as it's open.
     std::mem::forget(source);
 }
 
-async fn fetch_all() -> (Vec<LayerJson>, Vec<Waypoint>, Vec<Spot>) {
+async fn fetch_all() -> (Vec<LayerJson>, Vec<Waypoint>, Vec<Spot>, Vec<BiomesJson>) {
     let layers = fetch_text("/api/layers").await.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
     let waypoints = fetch_text("/api/waypoints").await.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
     let spots = fetch_text("/api/coords").await.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-    (layers, waypoints, spots)
+    let biomes = fetch_text("/api/biomes").await.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    (layers, waypoints, spots, biomes)
 }

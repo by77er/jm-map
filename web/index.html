@@ -43,7 +43,7 @@
       </div>
     </section>
 
-    <section class="panel" id="places">
+    <section class="panel fold" id="places">
       <button type="button" id="places-toggle" class="places-head" aria-expanded="true">
         <span>Places</span>
         <span id="places-count" class="count">0</span>
@@ -52,6 +52,19 @@
       <div class="places-body">
         <input id="search" type="search" placeholder="Search places" autocomplete="off" spellcheck="false">
         <ul id="place-list"></ul>
+      </div>
+    </section>
+
+    <section class="panel fold collapsed" id="biomes" hidden>
+      <button type="button" id="biomes-toggle" class="places-head" aria-expanded="false">
+        <span>Biomes</span>
+        <span id="biomes-count" class="count">0</span>
+        <span class="chev" aria-hidden="true"></span>
+      </button>
+      <div class="places-body">
+        <input id="biome-search" type="search" placeholder="Search biomes" autocomplete="off" spellcheck="false">
+        <div class="list-note muted">Nearest to the middle of the map</div>
+        <ul id="biome-list"></ul>
       </div>
     </section>
   </div>
@@ -64,6 +77,7 @@
 
   <section class="panel" id="readout">
     <div id="cursor">X —  Z —</div>
+    <div id="cursor-biome"></div>
     <div id="cursor-sub" class="muted">Move over the map</div>
     <div id="scale"><span id="scale-bar"></span><span id="scale-text"></span></div>
   </section>
@@ -82,17 +96,20 @@
   </div>
 </main>
 <script type="module">
-  // Collapsing the places list is pure presentation, so it lives here; the map itself is Rust.
-  const places = document.getElementById('places');
-  const toggle = document.getElementById('places-toggle');
-  if (matchMedia('(max-width: 640px)').matches) {
-    places.classList.add('collapsed');
-    toggle.setAttribute('aria-expanded', 'false');
+  // Folding the lists is pure presentation, so it lives here; the map itself is Rust. One list is
+  // open at a time, so it gets the whole column.
+  const folds = [...document.querySelectorAll('.fold')];
+  const fold = (panel, closed) => {
+    panel.classList.toggle('collapsed', closed);
+    panel.querySelector('.places-head').setAttribute('aria-expanded', String(!closed));
+  };
+  if (matchMedia('(max-width: 640px)').matches) folds.forEach((p) => fold(p, true));
+  for (const panel of folds) {
+    panel.querySelector('.places-head').addEventListener('click', () => {
+      const closed = !panel.classList.contains('collapsed');
+      folds.forEach((p) => fold(p, p === panel ? closed : true));
+    });
   }
-  toggle.addEventListener('click', () => {
-    const collapsed = places.classList.toggle('collapsed');
-    toggle.setAttribute('aria-expanded', String(!collapsed));
-  });
 
   import init from '/pkg/viewer.js';
   init().catch((e) => {

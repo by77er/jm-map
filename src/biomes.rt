@@ -1,0 +1,612 @@
+//! The biome index: which biome each explored spot has, and where each patch of a biome is.
+//!
+//! JourneyMap keeps the chunks it has mapped in <world>/<dimension>/chunk_cache/c.<x>.<z>.jmc, one
+//! file a region, and those hold the game's own biome names. Its biome tiles can't tell some
+//! biomes apart, as desert and savanna have the same colour. A thread of its own looks at the
+//! files every ten seconds, reads the ones that changed, and writes to the cache folder:
+//!
+//!   biomes/<world…>/<dimension>/<x>,<z>.json   {"names":["",…],"runs":[id,count,…]}: the surface
+//!       biome of each 4×4-block cell of the region, row by row, as runs of an index into names;
+//!       index 0 is unexplored
+//!   biomes/areas.json   [{"path":[folders…],"areas":[["minecraft:plains",x,z,cells],…]},…]:
+//!       each connected patch, with the block of it nearest its centroid, and its size in cells
+//!
+//! The .jmc format, from JourneyMap 6.0.12 (all numbers big-endian): "JMCA", 12 bytes of version
+//! and position, 1024 offsets and 1024 lengths (4 bytes each, by chunk, row by row), then a zlib
+//! stream a chunk. A chunk that isn't in the known format is left out, never guessed at.
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, UNIX_EPOCH};
+
+use crate::journeymap;
+use crate::json;
+
+/// Cells along a region's side, and in a region.
+const SIDE: usize = 128;
+const CELLS: usize = 16384;
+/// Blocks in a 16-block section.
+const BLOCKS: usize = 4096;
+/// No chunk comes near this unpacked; real ones are some 100 KiB.
+const MAX_CHUNK: usize = 2 * 1024 * 1024;
+/// Patches smaller than this many cells (16 blocks each) are left out of the areas.
+const MIN_AREA: i64 = 16;
+/// How often a file with unreadable chunks is tried again before waiting for it to change. The
+/// game may be writing it at that moment.
+const TRIES: u32 = 3;
+
+#[derive(Drop)]
+struct Region {
+    x: i64,
+    z: i64,
+    /// When the file read had last changed.
+    when: u64,
+    tries: u32,
+    cells: Vec<u8>,
+    /// Which cells belong to a finished patch.
+    finished: Vec<bool>,
+}
+
+#[derive(Drop)]
+struct Dimension {
+    path: Vec<String>,
+    regions: Vec<Region>,
+    /// The patches with no unexplored land beside them. They can't grow, so they are worked out
+    /// once; only the others are gone over again as the map grows.
+    finished: Vec<Area>,
+}
+
+#[derive(Drop)]
+struct Reader<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let part = self.bytes.get(self.at..)?.get(..n)?;
+        self.at = self.at.checked_add(n)?;
+        Some(part)
+    }
+
+    fn unsigned(&mut self, n: usize) -> Option<u64> {
+        let mut v: u64 = 0;
+        for &b in self.take(n)? {
+            v = v.wrapping_shl(8) | u64::from(b);
+        }
+        Some(v)
+    }
+
+    fn count(&mut self, n: usize) -> Option<usize> {
+        usize::try_from(self.unsigned(n)?).ok()
+    }
+
+    /// Text with a two-byte length before it.
+    fn text(&mut self) -> Option<&'a [u8]> {
+        let n = self.count(2)?;
+        self.take(n)
+    }
+}
+
+/// The names met so far; a biome's id is its place here. Id 0 is no biome.
+fn id_of(names: &mut Vec<String>, name: &[u8]) -> u8 {
+    for (i, known) in names.iter().enumerate() {
+        if known.as_bytes() == name {
+            return u8::try_from(i).unwrap_or(0);
+        }
+    }
+    let Ok(id) = u8::try_from(names.len()) else {
+        return 0;
+    };
+    let Ok(name) = String::from_utf8(name.to_vec()) else {
+        return 0;
+    };
+    names.push(name);
+    id
+}
+
+/// A 16-block section's biomes, one a block: a palette, and indexes into it packed in 8-byte words,
+/// of as few bits as the palette needs, that don't straddle words. Without words, all of the
+/// section is the palette's first.
+#[derive(Drop)]
+struct Section<'a> {
+    index: i32,
+    palette: Vec<u8>,
+    bits: u32,
+    /// How many indexes a word holds.
+    each: usize,
+    words: &'a [u8],
+}
+
+impl<'a> Section<'a> {
+    fn read(index: i32, r: &mut Reader<'a>, names: &mut Vec<String>) -> Option<Section<'a>> {
+        let n = r.count(4)?;
+        if n == 0 || n > BLOCKS {
+            return None;
+        }
+        let mut palette = Vec::new();
+        for _ in 0..n {
+            palette.push(id_of(names, r.text()?));
+        }
+        let mut bits: u32 = 1;
+        while bits < 12 && 1usize.wrapping_shl(bits) < n {
+            bits = bits.saturating_add(1);
+        }
+        let each = usize::try_from(64u32.checked_div(bits)?).ok()?;
+        let count = r.count(4)?;
+        if count != 0 && count != BLOCKS.checked_add(each)?.checked_sub(1)?.checked_div(each)? {
+            return None;
+        }
+        let words = r.take(count.checked_mul(8)?)?;
+        Some(Section { index, palette, bits, each, words })
+    }
+
+    /// The biome of the block at `at`: y × 256 + z × 16 + x.
+    fn biome(&self, at: usize) -> Option<u8> {
+        if self.words.is_empty() {
+            return self.palette.first().copied();
+        }
+        let mut r = Reader { bytes: self.words, at: at.checked_div(self.each)?.checked_mul(8)? };
+        let word = r.unsigned(8)?;
+        let shift = u32::try_from(at.checked_rem(self.each)?).ok()?.wrapping_mul(self.bits);
+        let mask = 1u64.wrapping_shl(self.bits).wrapping_sub(1);
+        self.palette.get(usize::try_from(word.wrapping_shr(shift) & mask).ok()?).copied()
+    }
+}
+
+/// The surface biome of a chunk's 4×4 cells, row by row, from its unpacked snapshot.
+fn chunk_biomes(bytes: &[u8], names: &mut Vec<String>) -> Option<Vec<u8>> {
+    let mut r = Reader { bytes, at: 0 };
+    if r.take(4)? != b"JMCS" || r.unsigned(1)? != 2 {
+        return None;
+    }
+    let mut lowest = 0i32;
+    for i in 0..3 {
+        let part = r.take(4)?;
+        let v = i32::from_be_bytes([*part.first()?, *part.get(1)?, *part.get(2)?, *part.get(3)?]);
+        // The lowest section, then the world's lowest and highest blocks.
+        if i == 0 {
+            lowest = v;
+        }
+    }
+    let mut sections: Vec<Section> = Vec::new();
+    for _ in 0..r.count(1)? {
+        let index = i32::try_from(r.unsigned(1)?).ok()?;
+        // The block states: a palette of names with properties, then 4096 two-byte indexes.
+        for _ in 0..r.count(4)? {
+            r.text()?;
+            for _ in 0..r.count(1)? {
+                r.text()?;
+                r.text()?;
+            }
+        }
+        r.take(8192)?;
+        sections.push(Section::read(index, &mut r, names)?);
+    }
+    // The height maps: which kind, then 256 heights, each the first block above the surface.
+    let mut heights: Option<&[u8]> = None;
+    for _ in 0..r.count(1)? {
+        let kind = r.unsigned(1)?;
+        let map = r.take(512)?;
+        // 1 is WORLD_SURFACE.
+        if kind == 1 || heights.is_none() {
+            heights = Some(map);
+        }
+    }
+    let heights = heights?;
+    let mut out = Vec::new();
+    for cz in 0..4usize {
+        for cx in 0..4usize {
+            // The column in the middle of the cell.
+            let column = cz.wrapping_mul(4).wrapping_add(2).wrapping_mul(16).wrapping_add(cx.wrapping_mul(4)).wrapping_add(2);
+            let pair = heights.get(column.wrapping_mul(2)..)?.get(..2)?;
+            let y = i32::from(i16::from_be_bytes([*pair.first()?, *pair.get(1)?])).wrapping_sub(1);
+            let index = y.wrapping_shr(4).wrapping_sub(lowest);
+            let at = usize::try_from(y & 15).ok()?.wrapping_mul(256).wrapping_add(column);
+            let mut id = 0u8;
+            for section in sections.iter() {
+                if section.index == index {
+                    id = section.biome(at)?;
+                }
+            }
+            out.push(id);
+        }
+    }
+    Some(out)
+}
+
+/// Reads a region into its cells, and says whether every chunk could be read. The cells of one that
+/// can't be stay as they were.
+fn region_biomes(file: &[u8], cells: &mut Vec<u8>, names: &mut Vec<String>, buffer: &mut Vec<u8>) -> Option<bool> {
+    if !file.starts_with(b"JMCA") {
+        return None;
+    }
+    let mut whole = true;
+    let mut offsets = Reader { bytes: file, at: 16 };
+    let mut lengths = Reader { bytes: file, at: 4112 };
+    for cz in 0..32usize {
+        for cx in 0..32usize {
+            let from = offsets.count(4)?;
+            let length = lengths.count(4)?;
+            if from == 0 || length == 0 {
+                continue;
+            }
+            let Some(ids) = chunk_at(file, from, length, names, buffer) else {
+                whole = false;
+                continue;
+            };
+            for (k, &id) in ids.iter().enumerate() {
+                let x = cx.wrapping_mul(4).wrapping_add(k % 4);
+                let z = cz.wrapping_mul(4).wrapping_add(k / 4);
+                if let Some(cell) = cells.get_mut(z.wrapping_mul(SIDE).wrapping_add(x)) {
+                    *cell = id;
+                }
+            }
+        }
+    }
+    Some(whole)
+}
+
+fn chunk_at(file: &[u8], from: usize, length: usize, names: &mut Vec<String>, buffer: &mut Vec<u8>) -> Option<Vec<u8>> {
+    // zlib: a 2-byte header, the stream, then Adler-32.
+    let packed = file.get(from..)?.get(..length)?.get(2..)?;
+    match codec::inflate(packed, buffer) {
+        Ok((written, _)) => chunk_biomes(buffer.get(..written)?, names),
+        Err(_) => None,
+    }
+}
+
+/// "c.-5.0.jmc" gives (-5, 0).
+fn region_name(name: &str) -> Option<(i64, i64)> {
+    let mut parts = name.as_bytes().split(|&c| c == b'.');
+    if parts.next()? != b"c" {
+        return None;
+    }
+    let x = json::small_int(parts.next()?)?;
+    let z = json::small_int(parts.next()?)?;
+    if parts.next()? != b"jmc" || parts.next().is_some() {
+        return None;
+    }
+    Some((x, z))
+}
+
+/// A cell's block, given its region and its place in the region: the cell's north-west corner.
+fn block(region: i64, cell: usize) -> i64 {
+    region.wrapping_mul(512).wrapping_add(i64::try_from(cell).unwrap_or(0).wrapping_mul(4))
+}
+
+/// The cells beside a cell: (region x, region z, place in that region).
+fn beside(x: i64, z: i64, at: usize) -> [(i64, i64, usize); 4] {
+    let column = at % SIDE;
+    let last = SIDE.wrapping_sub(1);
+    let bottom = CELLS.wrapping_sub(SIDE);
+    [
+        if column == 0 { (x.wrapping_sub(1), z, at.wrapping_add(last)) } else { (x, z, at.wrapping_sub(1)) },
+        if column == last { (x.wrapping_add(1), z, at.wrapping_sub(last)) } else { (x, z, at.wrapping_add(1)) },
+        if at < SIDE { (x, z.wrapping_sub(1), at.wrapping_add(bottom)) } else { (x, z, at.wrapping_sub(SIDE)) },
+        if at >= bottom { (x, z.wrapping_add(1), at.wrapping_sub(bottom)) } else { (x, z, at.wrapping_add(SIDE)) },
+    ]
+}
+
+#[derive(Drop, Clone, Copy)]
+struct Area {
+    id: u8,
+    x: i64,
+    z: i64,
+    cells: i64,
+}
+
+/// The connected patches of each biome, across region borders.
+fn areas(d: &mut Dimension) -> Vec<Area> {
+    let mut done: Vec<(usize, usize)> = Vec::new();
+    let open = unfinished(d, &mut done);
+    for (i, at) in done {
+        if let Some(mark) = d.regions.get_mut(i).and_then(|r| r.finished.get_mut(at)) {
+            *mark = true;
+        }
+    }
+    let mut out = d.finished.clone();
+    for (area, finished) in open {
+        if area.cells < MIN_AREA {
+            continue;
+        }
+        if finished {
+            d.finished.push(area);
+        }
+        out.push(area);
+    }
+    out
+}
+
+/// The patches not finished before, whether each now is, and in `done` the cells of those that are.
+fn unfinished(d: &Dimension, done: &mut Vec<(usize, usize)>) -> Vec<(Area, bool)> {
+    let regions = &d.regions;
+    let mut places: HashMap<(i64, i64), usize> = HashMap::new();
+    let mut seen: Vec<Vec<bool>> = Vec::new();
+    for (i, r) in regions.iter().enumerate() {
+        places.insert((r.x, r.z), i);
+        seen.push(r.finished.clone());
+    }
+    let mut out = Vec::new();
+    for (i, r) in regions.iter().enumerate() {
+        for (at, &id) in r.cells.iter().enumerate() {
+            if id == 0 || seen.get(i).and_then(|s| s.get(at)).copied() != Some(false) {
+                continue;
+            }
+            if let Some(mark) = seen.get_mut(i).and_then(|s| s.get_mut(at)) {
+                *mark = true;
+            }
+            // `patch` is both the cells found and, from `next` on, the ones to look around.
+            let mut patch: Vec<(i64, i64, usize)> = vec![(r.x, r.z, at)];
+            let mut next: usize = 0;
+            let mut finished = true;
+            while let Some(&(x, z, cell)) = patch.get(next) {
+                next = next.saturating_add(1);
+                for (nx, nz, n) in beside(x, z, cell) {
+                    let Some(&j) = places.get(&(nx, nz)) else {
+                        finished = false;
+                        continue;
+                    };
+                    let other = regions.get(j).and_then(|o| o.cells.get(n)).copied().unwrap_or(0);
+                    if other == 0 {
+                        finished = false;
+                    }
+                    if other != id {
+                        continue;
+                    }
+                    if let Some(mark) = seen.get_mut(j).and_then(|s| s.get_mut(n)) {
+                        if !*mark {
+                            *mark = true;
+                            patch.push((nx, nz, n));
+                        }
+                    }
+                }
+            }
+            let count = i64::try_from(patch.len()).unwrap_or(0);
+            if finished {
+                for &(x, z, cell) in patch.iter() {
+                    if let Some(&j) = places.get(&(x, z)) {
+                        done.push((j, cell));
+                    }
+                }
+            }
+            // The centroid can lie outside a bent patch, so take the patch's own cell nearest it.
+            let (mut sx, mut sz) = (0i64, 0i64);
+            for &(x, z, cell) in patch.iter() {
+                sx = sx.wrapping_add(block(x, cell % SIDE));
+                sz = sz.wrapping_add(block(z, cell / SIDE));
+            }
+            let mx = sx.checked_div(count).unwrap_or(0);
+            let mz = sz.checked_div(count).unwrap_or(0);
+            let mut best: Option<(i64, i64, i64)> = None;
+            for &(x, z, cell) in patch.iter() {
+                let (bx, bz) = (block(x, cell % SIDE), block(z, cell / SIDE));
+                let (dx, dz) = (bx.wrapping_sub(mx), bz.wrapping_sub(mz));
+                let far = dx.wrapping_mul(dx).wrapping_add(dz.wrapping_mul(dz));
+                let nearer = match best {
+                    Some((least, _, _)) => far < least,
+                    None => true,
+                };
+                if nearer {
+                    best = Some((far, bx, bz));
+                }
+            }
+            if let Some((_, x, z)) = best {
+                // The middle of the cell.
+                out.push((Area { id, x: x.wrapping_add(2), z: z.wrapping_add(2), cells: count }, finished));
+            }
+        }
+    }
+    out
+}
+
+fn name_of(names: &[String], id: u8) -> &str {
+    match names.get(usize::from(id)) {
+        Some(n) => n.as_str(),
+        None => "",
+    }
+}
+
+fn region_json(cells: &[u8], names: &[String]) -> Vec<u8> {
+    let mut out = Vec::new();
+    json::raw(&mut out, "{\"names\":[");
+    for (i, n) in names.iter().enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        json::quote(&mut out, n.as_str());
+    }
+    json::raw(&mut out, "],\"runs\":[");
+    let mut run: Option<(u8, i64)> = None;
+    let mut first = true;
+    // One past the end flushes the last run.
+    for next in cells.iter().map(|&c| Some(c)).chain(std::iter::once(None)) {
+        run = match (run, next) {
+            (Some((id, n)), Some(c)) if id == c => Some((id, n.saturating_add(1))),
+            (before, _) => {
+                if let Some((id, n)) = before {
+                    if !first {
+                        out.push(b',');
+                    }
+                    first = false;
+                    json::int(&mut out, i64::from(id));
+                    out.push(b',');
+                    json::int(&mut out, n);
+                }
+                next.map(|c| (c, 1))
+            }
+        };
+    }
+    json::raw(&mut out, "]}");
+    out
+}
+
+fn areas_json(dimensions: &mut Vec<Dimension>, names: &[String]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.push(b'[');
+    for (i, d) in dimensions.iter_mut().enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        json::raw(&mut out, "{\"path\":[");
+        for (j, p) in d.path.iter().enumerate() {
+            if j > 0 {
+                out.push(b',');
+            }
+            json::quote(&mut out, p.as_str());
+        }
+        json::raw(&mut out, "],\"areas\":[");
+        for (j, a) in areas(d).iter().enumerate() {
+            if j > 0 {
+                out.push(b',');
+            }
+            out.push(b'[');
+            json::quote(&mut out, name_of(names, a.id));
+            for n in [a.x, a.z, a.cells] {
+                out.push(b',');
+                json::int(&mut out, n);
+            }
+            out.push(b']');
+        }
+        json::raw(&mut out, "]}");
+    }
+    out.push(b']');
+    out
+}
+
+/// Where the areas are kept, in the cache folder.
+pub fn areas_file(cache: &Path) -> PathBuf {
+    cache.join("biomes").join("areas.json")
+}
+
+/// Writes the file whole, or not at all, and only if that changes it.
+#[unconfined]
+fn save(file: &Path, body: &[u8]) {
+    if let Ok(old) = fs::read(file) {
+        if old.as_slice() == body {
+            return;
+        }
+    }
+    let Some(dir) = file.parent() else {
+        return;
+    };
+    let part = file.with_extension("part");
+    if fs::create_dir_all(dir).is_err() || fs::write(&part, body).is_err() || fs::rename(&part, file).is_err() {
+        eprintln!("biomes: can't write {}", file.display());
+    }
+}
+
+#[unconfined]
+fn changed(path: &Path) -> Option<u64> {
+    let since = fs::metadata(path).ok()?.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+    u64::try_from(since.as_millis()).ok()
+}
+
+/// Every chunk_cache folder, with the folders that lead to it.
+#[unconfined]
+fn find(dir: &Path, path: &mut Vec<String>, out: &mut Vec<(Vec<String>, PathBuf)>) {
+    if path.len() > 5 {
+        return;
+    }
+    for child in journeymap::children(dir) {
+        if !child.is_dir || child.name.starts_with(".") {
+            continue;
+        }
+        if child.name.as_str() == "chunk_cache" {
+            out.push((path.clone(), child.path.clone()));
+            continue;
+        }
+        path.push(child.name.clone());
+        find(&child.path, path, out);
+        path.pop();
+    }
+}
+
+/// Reads what changed in one dimension, and says whether anything did.
+#[unconfined]
+fn update(d: &mut Dimension, folder: &Path, out: &Path, names: &mut Vec<String>, buffer: &mut Vec<u8>) -> bool {
+    let mut fresh = false;
+    for child in journeymap::children(folder) {
+        let Some((x, z)) = region_name(child.name.as_str()) else {
+            continue;
+        };
+        // Taken before the file is read, so a change during the reading shows up next time.
+        let Some(when) = changed(&child.path) else {
+            continue;
+        };
+        let known = d.regions.iter().position(|r| r.x == x && r.z == z);
+        let mut tries: u32 = 0;
+        if let Some(r) = known.and_then(|i| d.regions.get(i)) {
+            if r.when == when {
+                if r.tries == 0 || r.tries >= TRIES {
+                    continue;
+                }
+                tries = r.tries;
+            }
+        }
+        let Ok(file) = fs::read(&child.path) else {
+            continue;
+        };
+        let old = known.and_then(|i| d.regions.get(i)).map(|r| r.cells.clone()).unwrap_or(vec![0u8; CELLS]);
+        let mut cells = old.clone();
+        let whole = region_biomes(&file, &mut cells, names, buffer).unwrap_or(false);
+        tries = if whole { 0 } else { tries.saturating_add(1) };
+        if tries == TRIES {
+            eprintln!("biomes: some chunks of {} can't be read", child.path.display());
+        }
+        save(&out.join(format!("{},{}.json", x, z).as_str()), &region_json(&cells, names));
+        // A biome never changes, but which one is on the surface can, say where someone digs down
+        // to a cave. Then no patch can be taken as finished.
+        if old.iter().zip(cells.iter()).any(|(&a, &b)| a != 0 && a != b) {
+            d.finished.clear();
+            for r in d.regions.iter_mut() {
+                r.finished = vec![false; CELLS];
+            }
+        }
+        match known.and_then(|i| d.regions.get_mut(i)) {
+            Some(r) => {
+                r.when = when;
+                r.tries = tries;
+                r.cells = cells;
+            }
+            None => d.regions.push(Region { x, z, when, tries, cells, finished: vec![false; CELLS] }),
+        }
+        fresh = true;
+    }
+    fresh
+}
+
+/// Keeps the index current for as long as the server runs.
+#[unconfined]
+pub fn keep(root: PathBuf, cache: PathBuf) {
+    let mut names: Vec<String> = vec![String::new()];
+    let mut dimensions: Vec<Dimension> = Vec::new();
+    let mut buffer = vec![0u8; MAX_CHUNK];
+    loop {
+        let mut folders = Vec::new();
+        find(&root, &mut Vec::new(), &mut folders);
+        let mut fresh = false;
+        for (path, folder) in folders {
+            let mut out = cache.join("biomes");
+            for part in path.iter() {
+                out.push(part.as_str());
+            }
+            let at = match dimensions.iter().position(|d| d.path == path) {
+                Some(i) => i,
+                None => {
+                    dimensions.push(Dimension { path, regions: Vec::new(), finished: Vec::new() });
+                    dimensions.len().saturating_sub(1)
+                }
+            };
+            if let Some(d) = dimensions.get_mut(at) {
+                fresh = update(d, &folder, &out, &mut names, &mut buffer) || fresh;
+            }
+        }
+        if fresh {
+            save(&areas_file(&cache), &areas_json(&mut dimensions, &names));
+        }
+        thread::sleep(Duration::from_secs(10));
+    }
+}
