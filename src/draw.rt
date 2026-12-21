@@ -620,11 +620,14 @@ impl Drawer {
     /// Draws every tile whose sources changed, and takes away those that have none any more.
     #[unconfined]
     pub fn round(&mut self) {
-        let world = friends::settings(&self.uploads).map;
+        let settings = friends::settings(&self.uploads);
+        // The map shows one world. Land of others is only kept.
+        let land = friends::land(&self.uploads, settings.shown.as_str());
+        let world = settings.map;
         let mut files: Files = HashMap::new();
-        if world.len() == 2 {
+        if world.len() == 2 && !settings.shown.is_empty() {
             for friend in friends::list(&self.uploads) {
-                for k in uploads::kept(&self.uploads, friend.id.as_str()) {
+                for k in uploads::kept(&land, friend.id.as_str()) {
                     let when = changed(&k.file);
                     let key = (k.dimension, k.place, k.x, k.z);
                     match files.get_mut(&key) {

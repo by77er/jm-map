@@ -3,13 +3,15 @@
 //!
 //!   settings   lines of `name=value`:
 //!                open=yes          the server takes uploads (anything else: it doesn't)
-//!                world=<64 hex>    the code of a world they may be from; a line for each
 //!                map=<folders>     the map they go on, as in /api/layers: mp/<world>
+//!                shown=<64 hex>    the world whose land goes on that map
+//!   worlds     the worlds they may be from, a line each: code, `on`, `off` or `removed`, and the
+//!              name, with tabs between
 //!   friends    a line each: id, SHA-256 of the key's secret, when added, `active` or `removed`,
 //!              and the name, with tabs between
 //!   keys/<name>.txt   a new friend's key, to send to them; the server never reads it
-//!   inbox/, kept/     what they sent (uploads.rt)
-//!   archive/<time>/   the same from before a fresh start (see `fresh`)
+//!   land/<code>/   what they sent from each world (uploads.rt)
+//!   archive/<time>/   a world's land from before a fresh start (see `fresh`)
 //!
 //! A world's code is what the mod makes of the Realm's number and world slot, or of the server's
 //! address. It keeps land from someone's other worlds off the map. It is no secret and proves
@@ -50,29 +52,30 @@ pub struct Friend {
 #[derive(Drop, Clone)]
 pub struct Settings {
     pub open: bool,
-    pub worlds: Vec<String>,
+    /// The code of the world that is on the map, or nothing.
+    pub shown: String,
     /// The folders of the world on the map, such as mp and My~Realm.
     pub map: Vec<String>,
 }
 
 #[unconfined]
 pub fn settings(dir: &Path) -> Settings {
-    let mut out = Settings { open: false, worlds: Vec::new(), map: Vec::new() };
+    let mut out = Settings { open: false, shown: String::new(), map: Vec::new() };
     let Ok(text) = fs::read_to_string(dir.join("settings")) else {
         return out;
     };
     for line in text.lines() {
         if let Some(value) = line.strip_prefix("open=") {
             out.open = value == "yes";
-        } else if let Some(value) = line.strip_prefix("world=") {
+        } else if let Some(value) = line.strip_prefix("shown=") {
             if is_code(value.as_bytes()) {
-                out.worlds.push(String::from(value));
+                out.shown = String::from(value);
             }
         } else if let Some(value) = line.strip_prefix("map=") {
             out.map = value.split('/').filter(|p| safe(p)).map(|p| String::from(p)).collect();
         }
     }
-    // Without a map there is nothing to take uploads for. Without a world, all of them are refused.
+    // Without a map there is nothing to take uploads for.
     out.open = out.open && out.map.len() == 2;
     out
 }
@@ -83,6 +86,72 @@ fn safe(folder: &str) -> bool {
 
 fn is_code(b: &[u8]) -> bool {
     b.len() == 64 && b.iter().all(|&c| (c >= b'0' && c <= b'9') || (c >= b'a' && c <= b'f'))
+}
+
+/// A world that land may come from.
+#[derive(Drop, Clone)]
+pub struct World {
+    pub code: String,
+    pub state: State,
+    pub name: String,
+}
+
+#[derive(Drop, Clone, Copy, PartialEq)]
+pub enum State {
+    On,
+    Off,
+    /// Off the list, but what was sent of it is kept.
+    Removed,
+}
+
+#[unconfined]
+pub fn worlds(dir: &Path) -> Vec<World> {
+    let mut out = Vec::new();
+    let Ok(text) = fs::read_to_string(dir.join("worlds")) else {
+        return out;
+    };
+    for line in text.lines() {
+        let parts: Vec<&str> = line.split('\t').collect();
+        if let (Some(code), Some(state), Some(name)) = (parts.first(), parts.get(1), parts.get(2)) {
+            // The code names a folder.
+            if !is_code(code.as_bytes()) {
+                continue;
+            }
+            let state = match *state {
+                "on" => State::On,
+                "off" => State::Off,
+                _ => State::Removed,
+            };
+            out.push(World { code: String::from(*code), state, name: String::from(*name) });
+        }
+    }
+    out
+}
+
+/// Whether land from a world is taken now.
+#[unconfined]
+pub fn takes(dir: &Path, code: &[u8]) -> bool {
+    worlds(dir).iter().any(|w| w.state == State::On && w.code.as_bytes() == code)
+}
+
+/// Where what was sent from a world is.
+#[unconfined]
+pub fn land(dir: &Path, code: &str) -> PathBuf {
+    dir.join("land").join(code)
+}
+
+#[unconfined]
+fn save_worlds(dir: &Path, worlds: &[World]) -> bool {
+    let mut text = String::new();
+    for w in worlds.iter() {
+        let state = match w.state {
+            State::On => "on",
+            State::Off => "off",
+            State::Removed => "removed",
+        };
+        text.push_str(format!("{}\t{}\t{}\n", w.code, state, w.name).as_str());
+    }
+    private_folder(dir) && save_private(&dir.join("worlds"), text.as_bytes())
 }
 
 #[unconfined]
@@ -170,7 +239,7 @@ fn save_list(dir: &Path, friends: &[Friend]) -> bool {
 }
 
 #[unconfined]
-fn save_settings(dir: &Path, open: bool, worlds: &[String], map: &[String]) -> bool {
+fn save_settings(dir: &Path, open: bool, shown: &str, map: &[String]) -> bool {
     let mut folders = String::new();
     for (i, part) in map.iter().enumerate() {
         if i > 0 {
@@ -178,10 +247,7 @@ fn save_settings(dir: &Path, open: bool, worlds: &[String], map: &[String]) -> b
         }
         folders.push_str(part.as_str());
     }
-    let mut text = format!("open={}\nmap={}\n", if open { "yes" } else { "no" }, folders);
-    for world in worlds.iter() {
-        text.push_str(format!("world={}\n", world).as_str());
-    }
+    let text = format!("open={}\nmap={}\nshown={}\n", if open { "yes" } else { "no" }, folders, shown);
     save_private(&dir.join("settings"), text.as_bytes())
 }
 
@@ -291,8 +357,9 @@ fn remove(dir: &Path, name: &str, erase: bool) -> i32 {
     }
     let _ = fs::remove_file(dir.join("keys").join(format!("{}.txt", name).as_str()));
     if erase {
-        let _ = fs::remove_dir_all(dir.join("inbox").join(id.as_str()));
-        let _ = fs::remove_dir_all(dir.join("kept").join(id.as_str()));
+        for world in worlds(dir) {
+            crate::uploads::erase(&land(dir, world.code.as_str()), id.as_str());
+        }
         println!("{}'s key no longer works, and what they sent is gone. The map redraws in a moment.", name);
     } else {
         println!("{}'s key no longer works. What they sent stays on the map; use --erase to take it off too.", name);
@@ -320,14 +387,11 @@ fn uploads(dir: &Path, words: &[&str]) -> i32 {
     match words {
         ["status"] => {
             println!("Uploads are {}.", if now.open { "on" } else { "off" });
-            if now.worlds.is_empty() {
-                println!("No world is set, so everything is refused. Set it with: jm-map uploads world CODE");
-            }
-            for world in now.worlds.iter() {
-                println!("They may be from the world {}…", world.get(..8).unwrap_or(""));
+            if !worlds(dir).iter().any(|w| w.state == State::On) {
+                println!("No world is on the list, so everything is refused. Add one with: jm-map worlds add CODE NAME");
             }
             if now.map.len() == 2 {
-                println!("They go on the map in {:?}.", now.map);
+                println!("Land goes on the map in {:?}.", now.map);
             } else {
                 println!("No map is set.");
             }
@@ -354,56 +418,200 @@ fn uploads(dir: &Path, words: &[&str]) -> i32 {
             now.map = map;
             finish(dir, &now, "The map is set.")
         }
-        ["fresh"] => fresh(dir, &now),
-        ["world", "remove", code] => {
-            let before = now.worlds.len();
-            now.worlds.retain(|w| w.as_str() != *code);
-            if now.worlds.len() == before {
-                eprintln!("That world wasn't on the list.");
-                return 1;
-            }
-            finish(dir, &now, "Land from that world is refused now. What was sent stays on the map.")
+        _ => help(),
+    }
+}
+
+/// Which world someone means by a name or a code.
+#[unconfined]
+fn which(worlds: &[World], name: &str) -> Option<usize> {
+    let found = worlds.iter().position(|w| w.name.as_str() == name || w.code.as_str() == name);
+    if found.is_none() {
+        eprintln!("There is no world called {}. See: jm-map worlds list", name);
+    }
+    found
+}
+
+#[unconfined]
+fn say(ok: bool, done: &str) -> i32 {
+    if ok {
+        println!("{}", done);
+        0
+    } else {
+        eprintln!("Can't write the list of worlds. Nothing was changed.");
+        1
+    }
+}
+
+#[unconfined]
+fn add_world(dir: &Path, code: &str, name: &str) -> i32 {
+    if !is_code(code.as_bytes()) {
+        eprintln!("That isn't a world's code. It is 64 digits and letters a to f; the mod can copy it for you.");
+        return 1;
+    }
+    if !good_name(name) {
+        eprintln!("A name is 1 to 32 letters, digits, spaces, - or _.");
+        return 1;
+    }
+    let mut all = worlds(dir);
+    if all.iter().any(|w| w.name.as_str() == name && w.code.as_str() != code) {
+        eprintln!("There is already a world called {}.", name);
+        return 1;
+    }
+    all.retain(|w| w.code.as_str() != code);
+    all.push(World { code: String::from(code), state: State::On, name: String::from(name) });
+    if !save_worlds(dir, &all) {
+        return say(false, "");
+    }
+    println!("Land from {} is taken now.", name);
+    let settings = settings(dir);
+    let mut shown = settings.shown.clone();
+    // The first world is the one on the map.
+    if shown.is_empty() {
+        shown = String::from(code);
+        if !save_settings(dir, settings.open, shown.as_str(), &settings.map) {
+            eprintln!("Can't write the settings, so it isn't on the map yet. Try: jm-map worlds show {}", name);
+            return 1;
         }
-        ["world", code] => {
-            if !is_code(code.as_bytes()) {
-                eprintln!("That isn't a world's code. It is 64 digits and letters a to f; the mod can copy it for you.");
+    }
+    if shown.as_str() == code {
+        println!("It is the world on the map.");
+    } else {
+        println!("It is kept, but another world is on the map. To change that: jm-map worlds show {}", name);
+    }
+    if !settings.open {
+        println!("Uploads are off. Turn them on with: jm-map uploads on");
+    }
+    0
+}
+
+#[unconfined]
+fn change_worlds(dir: &Path, words: &[&str]) -> i32 {
+    let mut all = worlds(dir);
+    match words {
+        ["list"] => {
+            let settings = settings(dir);
+            if all.is_empty() {
+                println!("No worlds yet, so everything is refused. Add one with: jm-map worlds add CODE NAME");
+            }
+            for w in all.iter() {
+                let state = match w.state {
+                    State::On => "on",
+                    State::Off => "off",
+                    State::Removed => "removed, its land is kept",
+                };
+                let shown = if w.code == settings.shown { ", on the map" } else { "" };
+                println!("{}  ({}{})  {}", w.name, state, shown, w.code);
+            }
+            0
+        }
+        ["add", code, name @ ..] => {
+            // A name may come as several words, as it does through wsl.exe.
+            let mut whole = String::new();
+            for (i, word) in name.iter().enumerate() {
+                if i > 0 {
+                    whole.push_str(" ");
+                }
+                whole.push_str(*word);
+            }
+            add_world(dir, code, whole.as_str())
+        }
+        ["rename", name, new] => {
+            let Some(at) = which(&all, name) else {
+                return 1;
+            };
+            if !good_name(new) || all.iter().any(|w| w.name.as_str() == *new) {
+                eprintln!("That name is taken, or isn't 1 to 32 letters, digits, spaces, - or _.");
                 return 1;
             }
-            if !now.worlds.iter().any(|w| w.as_str() == *code) {
-                now.worlds.push(String::from(*code));
+            if let Some(w) = all.get_mut(at) {
+                w.name = String::from(*new);
             }
-            finish(dir, &now, if now.open { "The world is set. Uploads are on." } else { "The world is set. Uploads are off; turn them on with: jm-map uploads on" })
+            say(save_worlds(dir, &all), "Renamed.")
+        }
+        ["on", name] | ["off", name] | ["remove", name] => {
+            let Some(at) = which(&all, name) else {
+                return 1;
+            };
+            let (state, done) = match words.first() {
+                Some(&"on") => (State::On, "Land from there is taken now."),
+                Some(&"off") => (State::Off, "Land from there is refused now. What was sent stays."),
+                _ => (State::Removed, "That world is off the list. What was sent of it stays; `worlds erase` deletes that."),
+            };
+            if let Some(w) = all.get_mut(at) {
+                w.state = state;
+            }
+            say(save_worlds(dir, &all), done)
+        }
+        ["show", name] => {
+            let Some(at) = which(&all, name) else {
+                return 1;
+            };
+            let mut now = settings(dir);
+            now.shown = all.get(at).map(|w| w.code.clone()).unwrap_or(String::new());
+            finish(dir, &now, "It is the world on the map now. The map redraws in a moment.")
+        }
+        ["erase", name] => {
+            let Some(at) = which(&all, name) else {
+                return 1;
+            };
+            let gone = all.remove(at);
+            if !save_worlds(dir, &all) {
+                return say(false, "");
+            }
+            let mut now = settings(dir);
+            if now.shown == gone.code {
+                now.shown = String::new();
+                save_settings(dir, now.open, "", &now.map);
+            }
+            // Give the server time to finish what it has in hand of it.
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            let _ = fs::remove_dir_all(land(dir, gone.code.as_str()));
+            println!("That world is off the list, and all that was sent of it is gone.");
+            0
+        }
+        ["fresh", name] => {
+            let Some(at) = which(&all, name) else {
+                return 1;
+            };
+            fresh(dir, all, at)
         }
         _ => help(),
     }
 }
 
-/// Moves everything friends sent aside. The server may be at work on it, so this closes uploads
-/// first, and gives it time to finish what it has in hand.
+/// Moves everything friends sent from a world aside, for when the Realm gets a new one. The server
+/// may be at work on it, so this takes the world off the list first, and gives it time to finish.
 #[unconfined]
-fn fresh(dir: &Path, settings: &Settings) -> i32 {
-    let archive = dir.join("archive").join(format!("{}", now()).as_str());
-    if !private_folder(&dir.join("archive")) || !private_folder(&archive) || !save_settings(dir, false, &settings.worlds, &settings.map) {
-        eprintln!("Can't write in {}. Nothing was changed.", dir.display());
+fn fresh(dir: &Path, before: Vec<World>, at: usize) -> i32 {
+    let mut closed = before.clone();
+    let Some(world) = closed.get_mut(at) else {
         return 1;
+    };
+    world.state = State::Off;
+    let from = land(dir, world.code.as_str());
+    let archive = dir.join("archive");
+    let to = archive.join(format!("{}", now()).as_str());
+    if !private_folder(&archive) || !save_worlds(dir, &closed) {
+        return say(false, "");
     }
-    let mut moved = true;
-    for name in ["inbox", "kept"] {
-        std::thread::sleep(std::time::Duration::from_secs(3));
-        if dir.join(name).exists() {
-            moved = fs::rename(dir.join(name), archive.join(name)).is_ok() && moved;
-        }
+    std::thread::sleep(std::time::Duration::from_secs(5));
+    let moved = !from.exists() || fs::rename(&from, &to).is_ok();
+    if !save_worlds(dir, &before) {
+        eprintln!("Can't write the list of worlds. That world is off now.");
+        return 1;
     }
     if !moved {
-        eprintln!("Can't move everything to {}. Uploads are off now.", archive.display());
+        eprintln!("Can't move what was sent to {}.", to.display());
         return 1;
     }
-    finish(dir, settings, format!("What friends sent is off the map, and kept in {}", archive.display()).as_str())
+    println!("What friends sent of it is off the map, and kept in {}", to.display());
+    0
 }
 
 #[unconfined]
 fn finish(dir: &Path, settings: &Settings, done: &str) -> i32 {
-    if private_folder(dir) && save_settings(dir, settings.open, &settings.worlds, &settings.map) {
+    if private_folder(dir) && save_settings(dir, settings.open, settings.shown.as_str(), &settings.map) {
         println!("{}", done);
         0
     } else {
@@ -420,10 +628,15 @@ fn help() -> i32 {
     eprintln!("jm-map friends remove NAME       stop their uploads; --erase also takes theirs off the map");
     eprintln!("jm-map uploads status|on|off");
     eprintln!("jm-map uploads map mp/WORLD      which map they go on");
-    eprintln!("jm-map uploads world CODE        take land from this world too; the mod shows its code");
-    eprintln!("jm-map uploads world remove CODE");
-    eprintln!("jm-map uploads fresh             put everything sent so far in an archive and start again,");
-    eprintln!("                                 as when the Realm gets a new world");
+    eprintln!("jm-map worlds list");
+    eprintln!("jm-map worlds add CODE NAME      take land from this world; the mod shows its code");
+    eprintln!("jm-map worlds rename NAME NEW");
+    eprintln!("jm-map worlds on|off NAME");
+    eprintln!("jm-map worlds remove NAME        off the list; what was sent of it is kept");
+    eprintln!("jm-map worlds erase NAME         and that is deleted too");
+    eprintln!("jm-map worlds show NAME          the world that is on the map; at first, the first one added");
+    eprintln!("jm-map worlds fresh NAME         put what was sent of it in an archive and start again, as");
+    eprintln!("                                 when the Realm gets a new world");
     2
 }
 
@@ -437,6 +650,7 @@ pub fn command(dir: &Path, words: &[String]) -> i32 {
         ["friends", "remove", name] => remove(dir, name, false),
         ["friends", "remove", name, "--erase"] | ["friends", "remove", "--erase", name] => remove(dir, name, true),
         ["uploads", rest @ ..] => uploads(dir, rest),
+        ["worlds", rest @ ..] => change_worlds(dir, rest),
         _ => help(),
     }
 }

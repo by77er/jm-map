@@ -41,20 +41,24 @@ they are turned on. The first time:
 jm-map uploads map mp/The~Hood~of~Sunnyvale     # the folder in JourneyMap's data they add to
 jm-map friends add NAME                         # prints where the key is; send that file's text privately
 jm-map uploads on
-jm-map uploads world CODE                       # the Realm's code, which the mod can copy
+jm-map worlds add CODE The Hood of Sunnyvale    # the Realm's code, which the mod can copy
 ```
 
 Land from any world whose code isn't on the list is refused, so nobody's single-player world ends up
-on the map. The code stands for the Realm and its world slot, not for the terrain: if that slot gets
-a new world, the code stays the same, so run `jm-map uploads fresh` then.
+on the map. Each world's land is kept apart. The map shows the first one added; `jm-map worlds show`
+changes that. The code stands for the Realm and its world slot, not for the terrain: if that slot gets
+a new world, the code stays the same, so run
+`jm-map worlds fresh NAME` then.
 
 | Command | |
 | --- | --- |
 | `jm-map friends list` | who can upload, and how much they have sent |
 | `jm-map friends remove NAME` | their key stops working at once; what they sent stays |
 | `jm-map friends remove NAME --erase` | and what they sent goes too |
-| `jm-map uploads world remove CODE` | take that world off the list |
-| `jm-map uploads fresh` | take everything sent off the map, into `archive` in the folder below |
+| `jm-map worlds list` / `rename NAME NEW` / `on NAME` / `off NAME` | the worlds that land may come from |
+| `jm-map worlds remove NAME` | refuse a world from now on; what was sent of it stays |
+| `jm-map worlds erase NAME` | and what was sent of it is deleted too |
+| `jm-map worlds fresh NAME` | take what was sent of it off the map, into `archive` in the folder below |
 | `jm-map uploads status` / `on` / `off` | off refuses all uploads; what was sent stays on the map |
 
 None of these needs a restart. Everything is in `~/.local/share/jm-map/uploads`, or `UPLOADS_DIR`;

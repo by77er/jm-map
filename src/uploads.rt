@@ -1,4 +1,5 @@
-//! Keeps what friends send, apart from receiving it (receive.rt) and from drawing it (draw.rt):
+//! Keeps what friends send, apart from receiving it (receive.rt) and from drawing it (draw.rt).
+//! Each world has a folder of its own, land/<code>, with these in it:
 //!
 //!   inbox/<friend>/<received>-<n>.smc    a body as it came, checked, until it is merged. A Worker
 //!       that receives uploads elsewhere would only have to leave its bodies here.
@@ -271,9 +272,9 @@ fn folder_of(place: Place) -> String {
 
 /// Every region that one friend has sent something of.
 #[unconfined]
-pub fn kept(dir: &Path, friend: &str) -> Vec<Kept> {
+pub fn kept(land: &Path, friend: &str) -> Vec<Kept> {
     let mut out = Vec::new();
-    for (dimension, path) in inside(&dir.join("kept").join(friend)) {
+    for (dimension, path) in inside(&land.join("kept").join(friend)) {
         for (layer, path) in inside(&path) {
             let place = if layer.as_str() == "surface" {
                 Place::Surface
@@ -304,14 +305,30 @@ fn weight(file: &Path) -> u64 {
     }
 }
 
-/// How much of their space a friend has used.
+/// Deletes what a friend sent of a world.
+#[unconfined]
+pub fn erase(land: &Path, friend: &str) {
+    let _ = fs::remove_dir_all(land.join("inbox").join(friend));
+    let _ = fs::remove_dir_all(land.join("kept").join(friend));
+}
+
+/// How much of their space a friend has used, with all worlds together.
 #[unconfined]
 pub fn used(dir: &Path, friend: &str) -> u64 {
     let mut sum: u64 = 0;
-    for k in kept(dir, friend) {
+    for world in friends::worlds(dir) {
+        sum = sum.saturating_add(used_in(&friends::land(dir, world.code.as_str()), friend));
+    }
+    sum
+}
+
+#[unconfined]
+fn used_in(land: &Path, friend: &str) -> u64 {
+    let mut sum: u64 = 0;
+    for k in kept(land, friend) {
         sum = sum.saturating_add(weight(&k.file));
     }
-    for (_, file) in inside(&dir.join("inbox").join(friend)) {
+    for (_, file) in inside(&land.join("inbox").join(friend)) {
         sum = sum.saturating_add(weight(&file));
     }
     sum
@@ -329,8 +346,9 @@ pub enum Taken {
 
 /// Puts a checked body in the inbox. It is on the disk when this returns `Yes`.
 #[unconfined]
-pub fn take(dir: &Path, friend: &str, body: &[u8]) -> Taken {
-    let inbox = dir.join("inbox");
+pub fn take(dir: &Path, world: &str, friend: &str, body: &[u8]) -> Taken {
+    let land = friends::land(dir, world);
+    let inbox = land.join("inbox");
     let mine = inbox.join(friend);
     if inside(&mine).len() >= MAX_WAITING {
         return Taken::Busy;
@@ -338,7 +356,7 @@ pub fn take(dir: &Path, friend: &str, body: &[u8]) -> Taken {
     if used(dir, friend) >= MAX_USED {
         return Taken::Full;
     }
-    if !friends::private_folder(&inbox) || !friends::private_folder(&mine) {
+    if !friends::private_folder(&dir.join("land")) || !friends::private_folder(&land) || !friends::private_folder(&inbox) || !friends::private_folder(&mine) {
         return Taken::Failed;
     }
     // Uploads that arrive in the same millisecond get names of their own from the kernel.
@@ -432,13 +450,13 @@ fn lay_chunk(open: &mut Vec<Open>, root: &Path, dimension: &'static str, chunk: 
     }
 }
 
-/// Merges some of what waits in one friend's inbox, and says whether there was anything.
+/// Merges some of what waits in one friend's inbox of a world, and says whether there was anything.
 #[unconfined]
-fn merge(dir: &Path, friend: &str) -> bool {
-    let root = dir.join("kept").join(friend);
+fn merge(dir: &Path, land: &Path, friend: &str) -> bool {
+    let root = land.join("kept").join(friend);
     let mut open: Vec<Open> = Vec::new();
     let mut done: Vec<PathBuf> = Vec::new();
-    for (name, file) in inside(&dir.join("inbox").join(friend)) {
+    for (name, file) in inside(&land.join("inbox").join(friend)) {
         let Some(received) = received(name.as_str()) else {
             continue;
         };
@@ -489,8 +507,11 @@ fn merge(dir: &Path, friend: &str) -> bool {
 #[unconfined]
 pub fn merge_some(dir: &Path) -> bool {
     let mut any = false;
-    for friend in friends::list(dir) {
-        any = merge(dir, friend.id.as_str()) || any;
+    for world in friends::worlds(dir) {
+        let land = friends::land(dir, world.code.as_str());
+        for friend in friends::list(dir) {
+            any = merge(dir, &land, friend.id.as_str()) || any;
+        }
     }
     any
 }
