@@ -27,7 +27,6 @@ final class EveryRefusal {
     try (var map = new RealServer();
         var server = player.server(false);
         var _ = server.connect()) {
-      map.run("uploads", "map", "mp/Test");
       map.run("friends", "add", "Tester");
       map.start();
       new EveryRefusal(player, map, server).run();
@@ -44,7 +43,7 @@ final class EveryRefusal {
     askAgain();
     player.untilNotAccepted();
     String code = Player.mod().world().orElseThrow().hex();
-    map.run("worlds", "add", code, WORLD);
+    map.run("servers", "add", code, WORLD);
     askAgain();
     player.untilCollecting();
 
@@ -116,7 +115,7 @@ final class EveryRefusal {
   private void worldRemoved(String code) throws IOException {
     edit();
     player.until("an edit waits", () -> Player.status().waiting() > 0);
-    map.run("worlds", "remove", WORLD);
+    map.run("servers", "remove", WORLD);
     player.untilNotAccepted();
     long sent = Player.status().sentChunks();
     edit();
@@ -124,7 +123,7 @@ final class EveryRefusal {
     Player.check(
         !Player.isCollecting() && Player.status().sentChunks() == sent,
         "nothing is recorded or sent of a world that was taken off the list");
-    map.run("worlds", "add", code, WORLD);
+    map.run("servers", "add", code, WORLD);
     askAgain();
     player.untilCollecting();
     allSent("what waited is sent once the world is back");
