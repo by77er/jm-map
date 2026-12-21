@@ -28,6 +28,15 @@
           <select id="world-select"></select>
         </label>
         <div class="seg" id="dims" role="group" aria-label="Dimension" title="Keeps you over the matching place: 8 Overworld blocks are 1 Nether block" hidden></div>
+        <div id="over-row" hidden>
+          <label class="switch" title="Draws it where portals would lead, 8 Overworld blocks to 1 Nether block">
+            <input type="checkbox" id="over" role="switch" autocomplete="off">
+            <span class="track" aria-hidden="true"></span>
+            <span id="over-label">Overlay</span>
+          </label>
+          <input type="range" id="over-alpha" min="0" max="100" step="5" value="50" autocomplete="off" aria-label="Overlay opacity" title="Overlay opacity" hidden>
+        </div>
+        <div id="over-view" class="muted" hidden></div>
         <div class="seg" id="styles" role="group" aria-label="Map type" hidden></div>
         <label class="switch" id="night-row" title="Night (N)" hidden>
           <input type="checkbox" id="night" role="switch">
@@ -76,6 +85,7 @@
 
   <section class="panel" id="readout">
     <div id="cursor">X —  Z —</div>
+    <div id="cursor-over"></div>
     <div id="cursor-biome"></div>
     <div id="cursor-sub" class="muted">Move over the map</div>
     <div id="scale"><span id="scale-bar"></span><span id="scale-text"></span></div>

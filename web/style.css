@@ -221,6 +221,7 @@ h1 { margin: 0; font-size: 16px; font-weight: 650; letter-spacing: 0.01em; white
 .track { flex: none; position: relative; width: 30px; height: 18px; border-radius: 99px; background: rgba(255, 255, 255, 0.16); transition: background 0.15s; }
 .track::after { content: ""; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%; background: #e4e9f2; transition: translate 0.15s; }
 .switch input:checked + .track { background: #6170e0; }
+#over:checked + .track { background: #a64dff; }
 .switch input:checked + .track::after { translate: 12px 0; }
 .switch input:focus-visible + .track { outline: 2px solid var(--accent-2); outline-offset: 2px; }
 .depth-head { display: flex; justify-content: space-between; align-items: baseline; font-size: 13px; margin-bottom: 2px; font-variant-numeric: tabular-nums; }
@@ -230,6 +231,14 @@ h1 { margin: 0; font-size: 16px; font-weight: 650; letter-spacing: 0.01em; white
 .fold.collapsed { flex: none; }
 .list-note { padding: 0 6px 4px; font-size: 12px; }
 #cursor-biome { font-weight: 600; }
-#cursor-biome:empty { display: none; }
+#cursor-biome:empty, #cursor-over:empty { display: none; }
+/* The dimension laid over the map, in a portal's purple. */
+#cursor-over, .over { color: #c79bff; }
+/* In place of the chunk and region, so the readout stays clear of the lists above it. */
+#cursor-over:not(:empty) ~ #cursor-sub { display: none; }
+#over-row { display: flex; align-items: center; gap: 12px; min-height: 24px; }
+#over-row .switch { flex: none; }
+#over-alpha { flex: 1; min-width: 0; margin: 0; height: 24px; accent-color: #a64dff; cursor: pointer; }
+#over-view { font-size: 12px; margin-top: -4px; }
 /* Points up, then turned towards the patch. */
 .arrow { flex: none; width: 14px; height: 14px; background: var(--accent-2); clip-path: polygon(50% 0, 100% 100%, 50% 74%, 0 100%); }

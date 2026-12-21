@@ -45,6 +45,9 @@ const MAX_SHAPES: usize = 32;
 const CLICK_SLOP: f64 = 6.0;
 // The colour of screenshot spots, as in style.css.
 const SHOT_COLOR: &str = "#ffcf4a";
+// The edge of a pin, and of one from the dimension laid over the map: a portal's purple.
+const EDGE: &str = "rgba(255,255,255,0.95)";
+const OVER_EDGE: &str = "#a64dff";
 // The colour of a pinned biome patch.
 const BIOME_COLOR: &str = "#6fcf74";
 
@@ -500,13 +503,23 @@ enum Kind {
 struct Place {
     kind: Kind,
     name: String,
+    // Its coordinates in its own dimension, and where that is on the map, in the map's blocks.
+    dim: Dim,
     x: i64,
     y: i64,
     z: i64,
+    at: (f64, f64),
+    // Whether it belongs to the dimension laid over the map.
+    over: bool,
     color: String,
     // A longer description, for the popup.
     detail: String,
     sub: String,
+}
+
+// The dimension before the coordinates of a place that isn't in the one the map shows.
+fn place_dim(p: &Place) -> String {
+    if p.over { format!("{} · ", p.dim.name()) } else { String::new() }
 }
 
 // A pin as drawn this frame: where it can be clicked, and which place it is.
@@ -530,11 +543,15 @@ struct App {
     u_rect: WebGlUniformLocation,
     u_uv: WebGlUniformLocation,
     u_alpha: WebGlUniformLocation,
+    u_rock: WebGlUniformLocation,
     layers: Vec<Layer>,
     waypoints: Vec<Waypoint>,
     spots: Vec<Spot>,
     current: usize,
     fading_from: Option<(usize, f64)>,
+    // Whether the dimension on the other side of the portals is drawn over this one, and how solid.
+    over: bool,
+    over_alpha: f64,
     // How many of the fading layer's blocks one block of the current layer stands for: 8 when
     // crossing into the Nether, 1/8 when crossing out, otherwise 1.
     fading_ratio: f64,
@@ -741,10 +758,13 @@ fn program(gl: &GL) -> Result<WebGlProgram, String> {
         in vec2 t;
         uniform sampler2D tile;
         uniform float alpha;
+        uniform float rock;
         out vec4 color;
         void main() {
             vec4 c = texture(tile, t);
-            color = vec4(c.rgb, c.a * alpha);
+            // Cave maps paint solid rock black, which would only darken a map below.
+            float seen = mix(1.0, smoothstep(0.0, 0.05, max(c.r, max(c.g, c.b))), rock);
+            color = vec4(c.rgb, c.a * alpha * seen);
         }",
     )?;
     let p = gl.create_program().ok_or("no program")?;
@@ -826,7 +846,7 @@ fn pin_height(d: f64, big: bool) -> f64 {
 }
 
 // A teardrop pin whose tip is on (sx, sy).
-fn draw_pin(ctx: &CanvasRenderingContext2d, sx: f64, sy: f64, color: &str, d: f64, big: bool) {
+fn draw_pin(ctx: &CanvasRenderingContext2d, sx: f64, sy: f64, color: &str, edge: &str, d: f64, big: bool) {
     let k = if big { 1.2 } else { 1.0 };
     let r = 7.0 * d * k;
     let h = pin_height(d, big);
@@ -846,7 +866,7 @@ fn draw_pin(ctx: &CanvasRenderingContext2d, sx: f64, sy: f64, color: &str, d: f6
     ctx.fill();
     shadow(ctx, false, d);
     ctx.set_line_width(2.0 * d);
-    ctx.set_stroke_style_str("rgba(255,255,255,0.95)");
+    ctx.set_stroke_style_str(edge);
     ctx.stroke();
     ctx.begin_path();
     let _ = ctx.arc(sx, cy, r * 0.38, 0.0, TAU);
@@ -855,7 +875,7 @@ fn draw_pin(ctx: &CanvasRenderingContext2d, sx: f64, sy: f64, color: &str, d: f6
 }
 
 // A round yellow badge with a camera on it, centred on (sx, sy).
-fn draw_shot(ctx: &CanvasRenderingContext2d, sx: f64, sy: f64, color: &str, d: f64, big: bool) {
+fn draw_shot(ctx: &CanvasRenderingContext2d, sx: f64, sy: f64, color: &str, edge: &str, d: f64, big: bool) {
     let r = 8.0 * d * if big { 1.2 } else { 1.0 };
     ctx.begin_path();
     let _ = ctx.arc(sx, sy, r, 0.0, TAU);
@@ -864,7 +884,7 @@ fn draw_shot(ctx: &CanvasRenderingContext2d, sx: f64, sy: f64, color: &str, d: f
     ctx.fill();
     shadow(ctx, false, d);
     ctx.set_line_width(2.0 * d);
-    ctx.set_stroke_style_str("rgba(255,255,255,0.95)");
+    ctx.set_stroke_style_str(edge);
     ctx.stroke();
     // Only a screenshot's spot has a camera on it.
     if color != SHOT_COLOR {
@@ -1212,7 +1232,7 @@ impl App {
 
     // Where a place's pin is drawn, and where it is clicked.
     fn anchor(&self, p: &Place, big: bool) -> (f64, f64, f64, f64) {
-        let (sx, sy) = self.to_screen(p.x as f64 + 0.5, p.z as f64 + 0.5);
+        let (sx, sy) = self.to_screen(p.at.0, p.at.1);
         match p.kind {
             Kind::Waypoint => (sx, sy, sx, sy - pin_height(dpr(), big)),
             Kind::Shot | Kind::Biome => (sx, sy, sx, sy),
@@ -1236,7 +1256,7 @@ impl App {
         order.sort_by_key(|&i| {
             let p = &self.places[i];
             let lift = Some(i) == self.hovered || Some(i) == self.selected;
-            (lift, p.kind == Kind::Waypoint, p.z)
+            (lift, p.kind == Kind::Waypoint, p.at.1.floor() as i64)
         });
         for &i in &order {
             let p = &self.places[i];
@@ -1245,10 +1265,11 @@ impl App {
             if sx < -60.0 || sy < -60.0 || sx > w + 60.0 || sy > h + 60.0 {
                 continue;
             }
+            let edge = if p.over { OVER_EDGE } else { EDGE };
             match p.kind {
-                Kind::Waypoint => draw_pin(&ctx, sx, sy, &p.color, d, big),
-                Kind::Shot => draw_shot(&ctx, sx, sy, SHOT_COLOR, d, big),
-                Kind::Biome => draw_shot(&ctx, sx, sy, BIOME_COLOR, d, big),
+                Kind::Waypoint => draw_pin(&ctx, sx, sy, &p.color, edge, d, big),
+                Kind::Shot => draw_shot(&ctx, sx, sy, SHOT_COLOR, edge, d, big),
+                Kind::Biome => draw_shot(&ctx, sx, sy, BIOME_COLOR, edge, d, big),
             }
             self.markers.push(Marker { sx: hx, sy: hy, place: i });
         }
@@ -1271,7 +1292,8 @@ impl App {
         for i in labelled {
             let Some(m) = self.markers.iter().find(|m| m.place == i) else { continue };
             let p = &self.places[i];
-            let tw = ctx.measure_text(&p.name).map(|t| t.width()).unwrap_or(0.0);
+            let name = if p.over { format!("{} · {}", p.name, p.dim.name()) } else { p.name.clone() };
+            let tw = ctx.measure_text(&name).map(|t| t.width()).unwrap_or(0.0);
             let (pad, lh) = (7.0 * d, 20.0 * d);
             let x = m.sx + 13.0 * d;
             let y = m.sy - lh / 2.0;
@@ -1287,7 +1309,7 @@ impl App {
             ctx.fill();
             shadow(&ctx, false, d);
             ctx.set_fill_style_str("#f3f5fa");
-            let _ = ctx.fill_text(&p.name, x + pad, m.sy + 0.5 * d);
+            let _ = ctx.fill_text(&name, x + pad, m.sy + 0.5 * d);
         }
     }
 
@@ -1296,47 +1318,63 @@ impl App {
         self.places.clear();
         self.hovered = None;
         self.select(None);
-        if let Some(layer) = self.layers.get(self.current) {
-            let (dim, world) = (layer.dim, layer.world.clone());
-            if self.show_waypoints {
-                for wp in &self.waypoints {
-                    if wp.world != world || !wp.dims.iter().any(|d| dimension_of(d) == dim) {
-                        continue;
+        let here = self.layers.get(self.current).map(|l| (l.world.clone(), l.dim));
+        let other = self.over_layer().map(|(i, _)| self.layers[i].dim);
+        if let Some((world, home)) = here {
+            for dim in [Some(home), other].into_iter().flatten() {
+                let over = dim != home;
+                let blocks = 1.0 / self.portal_factor(dim);
+                let at = |x: i64, z: i64| ((x as f64 + 0.5) * blocks, (z as f64 + 0.5) * blocks);
+                if self.show_waypoints {
+                    for wp in &self.waypoints {
+                        if wp.world != world || !wp.dims.iter().any(|d| dimension_of(d) == dim) {
+                            continue;
+                        }
+                        // One in both dimensions is on the map already.
+                        if over && wp.dims.iter().any(|d| dimension_of(d) == home) {
+                            continue;
+                        }
+                        self.places.push(Place {
+                            kind: Kind::Waypoint,
+                            dim,
+                            at: at(wp.x, wp.z),
+                            over,
+                            name: if wp.name.trim().is_empty() { "Waypoint".into() } else { wp.name.clone() },
+                            x: wp.x,
+                            y: wp.y,
+                            z: wp.z,
+                            color: format!("#{:06x}", wp.color & 0xFFFFFF),
+                            detail: String::new(),
+                            sub: String::new(),
+                        });
                     }
-                    self.places.push(Place {
-                        kind: Kind::Waypoint,
-                        name: if wp.name.trim().is_empty() { "Waypoint".into() } else { wp.name.clone() },
-                        x: wp.x,
-                        y: wp.y,
-                        z: wp.z,
-                        color: format!("#{:06x}", wp.color & 0xFFFFFF),
-                        detail: String::new(),
-                        sub: String::new(),
-                    });
                 }
-            }
-            if self.show_spots {
-                for s in &self.spots {
-                    if dimension_of(&s.dim) != dim {
-                        continue;
+                if self.show_spots {
+                    for s in &self.spots {
+                        if dimension_of(&s.dim) != dim {
+                            continue;
+                        }
+                        let notes = s.notes.trim();
+                        let name = if !notes.is_empty() {
+                            short_title(notes)
+                        } else {
+                            "Screenshot".into()
+                        };
+                        let detail = if name == notes { String::new() } else { notes.to_string() };
+                        self.places.push(Place {
+                            kind: Kind::Shot,
+                            dim,
+                            at: at(s.x, s.z),
+                            over,
+                            name,
+                            x: s.x,
+                            y: s.y,
+                            z: s.z,
+                            color: SHOT_COLOR.into(),
+                            detail,
+                            sub: s.shot.clone(),
+                        });
                     }
-                    let notes = s.notes.trim();
-                    let name = if !notes.is_empty() {
-                        short_title(notes)
-                    } else {
-                        "Screenshot".into()
-                    };
-                    let detail = if name == notes { String::new() } else { notes.to_string() };
-                    self.places.push(Place {
-                        kind: Kind::Shot,
-                        name,
-                        x: s.x,
-                        y: s.y,
-                        z: s.z,
-                        color: SHOT_COLOR.into(),
-                        detail,
-                        sub: s.shot.clone(),
-                    });
                 }
             }
         }
@@ -1444,9 +1482,13 @@ impl App {
     // Flies to a biome patch and pins it.
     fn show_area(&mut self, i: usize) {
         let Some((id, x, z, cells)) = self.areas().get(i).cloned() else { return };
+        let Some(dim) = self.layers.get(self.current).map(|l| l.dim) else { return };
         self.select(None);
         self.places.push(Place {
             kind: Kind::Biome,
+            dim,
+            at: (x as f64 + 0.5, z as f64 + 0.5),
+            over: false,
             name: biome_name(&id),
             x,
             y: 0,
@@ -1485,7 +1527,7 @@ impl App {
             let _ = swatch.set_attribute("style", &format!("background:{}", p.color));
             let text = el("span", "place-text", "");
             let _ = text.append_child(&el("span", "place-name", &p.name));
-            let _ = text.append_child(&el("span", "place-xyz", &format!("{}, {}, {}", p.x, p.y, p.z)));
+            let _ = text.append_child(&el("span", if p.over { "place-xyz over" } else { "place-xyz" }, &format!("{}{}, {}, {}", place_dim(p), p.x, p.y, p.z)));
             let _ = button.append_child(&swatch);
             let _ = button.append_child(&text);
             let _ = item.append_child(&button);
@@ -1545,15 +1587,18 @@ impl App {
             let _ = xyz.append_child(&part);
         }
         let _ = info.append_child(&xyz);
+        if p.over {
+            let _ = info.append_child(&el("div", "pop-sub over", &format!("In the {}", p.dim.name())));
+        }
         if !p.detail.is_empty() {
             let _ = info.append_child(&el("div", "pop-detail", &p.detail));
         }
         if !p.sub.is_empty() {
             let _ = info.append_child(&el("div", "pop-sub", &p.sub));
         }
-        let there = match self.layers.get(self.current).map(|l| l.dim) {
-            Some(Dim::Nether) => format!("Overworld ≈ {}, {}", p.x * 8, p.z * 8),
-            Some(Dim::Overworld) => format!("Nether ≈ {}, {}", p.x.div_euclid(8), p.z.div_euclid(8)),
+        let there = match p.dim {
+            Dim::Nether => format!("Overworld ≈ {}, {}", p.x * 8, p.z * 8),
+            Dim::Overworld => format!("Nether ≈ {}, {}", p.x.div_euclid(8), p.z.div_euclid(8)),
             _ => String::new(),
         };
         if !there.is_empty() {
@@ -1614,6 +1659,11 @@ impl App {
         let (x, z) = (bx.floor() as i64, bz.floor() as i64);
         element::<HtmlElement>("cursor-biome").set_inner_text(&self.biome_at(me, x, z).unwrap_or_default());
         element::<HtmlElement>("cursor").set_inner_text(&format!("X {}   Z {}", grouped(x), grouped(z)));
+        let other = self.over_layer().map(|(i, factor)| {
+            let across = |b: f64| grouped((b * factor).floor() as i64);
+            format!("{} X {}, Z {}", self.layers[i].dim.name(), across(bx), across(bz))
+        });
+        element::<HtmlElement>("cursor-over").set_inner_text(&other.unwrap_or_default());
         element::<HtmlElement>("cursor-sub").set_inner_text(&format!(
             "Chunk {}, {}  ·  Region {}, {}",
             x.div_euclid(16),
@@ -1876,15 +1926,57 @@ impl App {
         self.last_view.insert(place, view);
     }
 
-    // Opens a dimension of a world as it was last seen in this visit, or as it first opens.
-    fn enter(&mut self, world: &str, dim: Dim) {
+    // The layer that shows a dimension as it was last seen in this visit, or as it first opens.
+    fn layer_of(&self, world: &str, dim: Dim) -> Option<usize> {
         let last = self.last_view.get(&(world.to_string(), dim)).copied();
-        let layer = last
-            .and_then(|v| self.layers.iter().position(|l| l.world == world && l.dim == dim && l.view == v))
-            .or_else(|| first_view(&self.layers, world, dim));
-        if let Some(i) = layer {
+        last.and_then(|v| self.layers.iter().position(|l| l.world == world && l.dim == dim && l.view == v))
+            .or_else(|| first_view(&self.layers, world, dim))
+    }
+
+    fn enter(&mut self, world: &str, dim: Dim) {
+        if let Some(i) = self.layer_of(world, dim) {
             self.set_layer(i);
         }
+    }
+
+    // The layer of the dimension on the other side of the portals, if the map has one, and how many
+    // of its blocks one block here stands for.
+    fn other_layer(&self) -> Option<(usize, f64)> {
+        let here = self.layers.get(self.current)?;
+        let dim = match here.dim {
+            Dim::Overworld => Dim::Nether,
+            Dim::Nether => Dim::Overworld,
+            Dim::End => return None,
+        };
+        Some((self.layer_of(&here.world, dim)?, self.portal_factor(dim)))
+    }
+
+    // The same, while it is laid over the map.
+    fn over_layer(&self) -> Option<(usize, f64)> {
+        self.other_layer().filter(|_| self.over)
+    }
+
+    fn set_over(&mut self, on: bool) {
+        self.over = on;
+        // Settle what the other dimension shows, so more tiles arriving can't change it.
+        if let Some((i, _)) = self.over_layer() {
+            let l = &self.layers[i];
+            self.last_view.insert((l.world.clone(), l.dim), l.view);
+        }
+        self.update_controls();
+        self.refresh_places();
+    }
+
+    // Draws the other dimension over this one, each of its blocks where a portal would put it.
+    fn draw_over(&mut self, me: &Rc<RefCell<App>>) {
+        let Some((i, factor)) = self.over_layer() else { return };
+        let view = (self.cx, self.cz, self.scale);
+        (self.cx, self.cz, self.scale) = (view.0 * factor, view.1 * factor, view.2 / factor);
+        let caves = matches!(self.layers[i].view, View::Slice(..));
+        self.gl.uniform1f(Some(&self.u_rock), if caves { 1.0 } else { 0.0 });
+        self.draw_layer(me, i, self.over_alpha);
+        self.gl.uniform1f(Some(&self.u_rock), 0.0);
+        (self.cx, self.cz, self.scale) = view;
     }
 
     // How many blocks of dimension `to` one block here stands for, by way of a portal.
@@ -1940,6 +2032,15 @@ impl App {
         }
         dims.sort_by_key(|d| *d as u8);
         segmented("dims", dims.iter().map(|d| (d.name().to_string(), *d == here.dim)).collect());
+
+        let other = self.other_layer().map(|(i, _)| &self.layers[i]);
+        element::<HtmlElement>("over-row").set_hidden(other.is_none());
+        element::<HtmlElement>("over-view").set_hidden(other.is_none() || !self.over);
+        element::<HtmlElement>("over-alpha").set_hidden(!self.over);
+        if let Some(l) = other {
+            element::<HtmlElement>("over-label").set_inner_text(&format!("Overlay {}", l.dim.name()));
+            element::<HtmlElement>("over-view").set_inner_text(&format!("Showing {}", l.label));
+        }
 
         let mut styles: Vec<&str> = Vec::new();
         for l in &here_too {
@@ -2087,6 +2188,7 @@ impl App {
                     self.draw_layer(me, self.current, 1.0);
                 }
             }
+            self.draw_over(me);
         }
         self.draw_overlay();
         self.place_popup();
@@ -2190,7 +2292,8 @@ pub async fn start() -> Result<(), JsValue> {
     gl.enable_vertex_attrib_array(0);
     gl.vertex_attrib_pointer_with_i32(0, 2, GL::FLOAT, false, 0, 0);
     gl.enable(GL::BLEND);
-    gl.blend_func(GL::SRC_ALPHA, GL::ONE_MINUS_SRC_ALPHA);
+    // The map itself stays opaque under anything see-through drawn on it.
+    gl.blend_func_separate(GL::SRC_ALPHA, GL::ONE_MINUS_SRC_ALPHA, GL::ONE, GL::ONE_MINUS_SRC_ALPHA);
     gl.uniform1i(gl.get_uniform_location(&prog, "tile").as_ref(), 0);
 
     let (layers, waypoints, spots, biomes) = fetch_all().await;
@@ -2227,12 +2330,15 @@ pub async fn start() -> Result<(), JsValue> {
         u_rect: gl.get_uniform_location(&prog, "rect").ok_or("no rect")?,
         u_uv: gl.get_uniform_location(&prog, "uv").ok_or("no uv")?,
         u_alpha: gl.get_uniform_location(&prog, "alpha").ok_or("no alpha")?,
+        u_rock: gl.get_uniform_location(&prog, "rock").ok_or("no rock")?,
         layers,
         waypoints,
         spots,
         current,
         fading_from: None,
         fading_ratio: 1.0,
+        over: false,
+        over_alpha: 0.5,
         cx: hash.as_ref().map(|h| h.0).unwrap_or(0.0),
         cz: hash.as_ref().map(|h| h.1).unwrap_or(0.0),
         scale: hash.as_ref().map(|h| 2f64.powf(h.2)).unwrap_or(0.25),
@@ -2461,7 +2567,7 @@ pub async fn start() -> Result<(), JsValue> {
             let Some(p) = a.places.get(i).cloned() else { return };
             fold_on_phones("places");
             let goal = a.scale.log2().max(0.0);
-            let (x, z) = a.centre_for(p.x as f64 + 0.5, p.z as f64 + 0.5, goal);
+            let (x, z) = a.centre_for(p.at.0, p.at.1, goal);
             a.fly_to(x, z, goal);
             a.select(Some(i));
         });
@@ -2511,6 +2617,30 @@ pub async fn start() -> Result<(), JsValue> {
                 a.enter(&world, dim);
             }
             let _ = s.blur();
+        });
+    }
+    {
+        let app = app.clone();
+        let input: HtmlInputElement = element("over");
+        let i2 = input.clone();
+        let target: &web_sys::EventTarget = input.as_ref();
+        listen(target, "change", true, move |_: web_sys::Event| {
+            let mut a = app.borrow_mut();
+            a.set_over(i2.checked());
+            if let Some((sx, sy)) = a.pointer {
+                a.show_cursor(&app, sx, sy);
+            }
+        });
+    }
+    {
+        let app = app.clone();
+        let input: HtmlInputElement = element("over-alpha");
+        let i2 = input.clone();
+        let target: &web_sys::EventTarget = input.as_ref();
+        listen(target, "input", true, move |_: web_sys::Event| {
+            let mut a = app.borrow_mut();
+            a.over_alpha = i2.value().parse::<f64>().unwrap_or(50.0) / 100.0;
+            a.dirty = true;
         });
     }
     for id in ["dims", "styles"] {
