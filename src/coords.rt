@@ -1,6 +1,6 @@
 //! Reads the screenshot log, minecraft-coordinates.json: an object whose "screenshots" are
 //! {"screenshot", "dimension", "biome", "x", "y", "z", "notes"}. Entries without coordinates are
-//! skipped. tools/spots.py checks the log and makes the Markdown page from it.
+//! skipped. tools/spots.py checks the log and adds to it.
 
 use crate::json;
 use crate::json::Value;

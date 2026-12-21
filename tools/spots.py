@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""The screenshot log: minecraft-coordinates.json, and the Markdown page made from it.
+"""Checks and adds to the screenshot log, minecraft-coordinates.json, which the map reads.
 
-  spots.py render             check the JSON and write the Markdown beside it
-  spots.py add '<entry>'      add one screenshot (a JSON object), then render
+  spots.py check              check every entry
+  spots.py add '<entry>'      add one screenshot (a JSON object)
 
-The JSON is the source: {"instance": ..., "folder": ..., "screenshots": [entry, ...]}, where an
+The log is {"instance": ..., "folder": ..., "screenshots": [entry, ...]}, where an
 entry is {"screenshot", "dimension", "biome", "x", "y", "z", "notes"}. A screenshot that shows no
 coordinates has only "screenshot" and "notes". Biome is null when it isn't shown.
 
@@ -55,33 +55,6 @@ def problems(log):
     return out
 
 
-def markdown(log):
-    cell = lambda s: s.replace("|", "\\|")
-    lines = [
-        "<!-- Made from minecraft-coordinates.json by jm-map's tools/spots.py. Edit the JSON, not this file. -->",
-        "",
-        "# Minecraft coordinates",
-        "",
-        f"Logged from screenshots in the Prism instance **{log['instance']}**",
-        f"(`{log['folder']}`).",
-        "",
-        "Only screenshots showing coordinates (F3 screen, Sodium Extra HUD, or chat) are in the table."
-        " Nether rows include the Overworld equivalent (×8).",
-        "",
-        "| Screenshot | Dimension | Biome | X | Y | Z | Notes |",
-        "|---|---|---|---|---|---|---|",
-    ]
-    for e in log["screenshots"]:
-        if "x" in e:
-            lines.append(
-                f"| {e['screenshot']} | {e['dimension']} | {cell(e['biome'] or '—')} "
-                f"| {e['x']} | {e['y']} | {e['z']} | {cell(e['notes'])} |"
-            )
-    lines += ["", "## Screenshots without coordinates", ""]
-    lines += [f"- {e['screenshot']}: {e['notes']}" for e in log["screenshots"] if "x" not in e]
-    return "\n".join(lines) + "\n"
-
-
 def replace(path, text):
     """Swaps the file in whole, so the map server never reads half of it."""
     new = path.with_name(path.name + ".new")
@@ -90,18 +63,17 @@ def replace(path, text):
 
 
 def main(args):
-    if args[:1] not in (["render"], ["add"]) or len(args) != (2 if args[0] == "add" else 1):
+    if args[:1] not in (["check"], ["add"]) or len(args) != (2 if args[0] == "add" else 1):
         sys.exit(__doc__)
     log = json.loads(LOG.read_text(encoding="utf-8"))
     if args[0] == "add":
         log["screenshots"].append(json.loads(args[1]))
     bad = problems(log)
     if bad:
-        sys.exit("nothing written:\n  " + "\n  ".join(bad))
+        sys.exit("not valid, nothing written:\n  " + "\n  ".join(bad))
     if args[0] == "add":
         log["screenshots"].sort(key=lambda e: e["screenshot"])
         replace(LOG, json.dumps(log, ensure_ascii=False, indent=2) + "\n")
-    replace(LOG.with_suffix(".md"), markdown(log))
     print(f"{len(log['screenshots'])} screenshots, {sum('x' in e for e in log['screenshots'])} with coordinates")
 
 
