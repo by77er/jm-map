@@ -30,16 +30,15 @@
 #![targets("x86_64-linux")]
 
 use rattle_async::net::TcpStream;
-use rattle_async::time::{Sleep, timeout};
+use rattle_async::time::timeout;
 use rattle_async::{Handle, Runtime};
-use rattle_h2::{Alarm as H2Alarm, Body, Clock, Field, Patience, Request, Response, Server};
-use rattle_tls::{Acceptor, Alarm, Clients, Limited, TlsStream, Transport};
+use rattle_h2::{Body, Field, Patience, Request, Response, Server};
+use rattle_tls::{Acceptor, Alarm, Clients, Clock, Limited, TlsStream, Transport};
 use std::boxed::Box;
 use std::collections::HashMap;
 use std::future::poll_fn;
 use std::net::{IpAddr, Shutdown, SocketAddr};
 use std::os::unix::fs::MetadataExt;
-use std::pin::Pin;
 use std::string::String;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -221,32 +220,9 @@ impl Transport for Socket {
     }
 }
 
-#[derive(Drop)]
-struct Timer {
-    handle: Handle,
-    sleep: Option<Pin<Box<Sleep>>>,
-}
+type Stream = TlsStream<Limited<Socket, Ticks>>;
 
-impl Alarm for Timer {
-    #[partial]
-    #[unconfined]
-    fn set(&mut self, time: Duration) {
-        self.sleep = Some(Box::pin(self.handle.sleep(time)));
-    }
-
-    #[partial]
-    #[unconfined]
-    fn poll(&mut self, context: &mut Context<'_>) -> Poll<()> {
-        match &mut self.sleep {
-            Some(sleep) => Sleep::poll(sleep.as_mut(), context),
-            None => Poll::Pending,
-        }
-    }
-}
-
-type Stream = TlsStream<Limited<Socket, Timer>>;
-
-/// HTTP/2's clock: it lets go of a connection that has had no stream open for IDLE.
+/// The runtime's time, for TLS's limits (Limited) and HTTP/2's idle time alike.
 #[derive(Drop)]
 struct Ticks {
     handle: Handle,
@@ -263,7 +239,7 @@ impl Clock for Ticks {
 
     #[partial]
     #[unconfined]
-    fn alarm(&self, millis: u64) -> Option<H2Alarm> {
+    fn alarm(&self, millis: u64) -> Option<Alarm> {
         Some(Box::pin(self.handle.sleep(Duration::from_millis(millis))))
     }
 }
@@ -788,8 +764,8 @@ async fn h1(front: Arc<Front>, spot: Spot, stream: Stream) {
 #[unconfined]
 async fn talk(front: Arc<Front>, stream: TcpStream, spot: Spot, _open: Seat, _place: Place) {
     let acceptor = front.acceptor.read().clone();
-    let timer = || Timer { handle: front.handle.clone(), sleep: None };
-    let below = Limited::new(Socket(stream), ms(IDLE), timer(), timer());
+    let clock = Ticks { handle: front.handle.clone(), begun: Instant::now() };
+    let below = Limited::new(Socket(stream), ms(IDLE), clock);
     let shaken = {
         let Some(_shaking) = Seat::take(&front.shaking, MOST_SHAKING) else {
             return;
