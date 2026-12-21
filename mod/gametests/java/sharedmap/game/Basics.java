@@ -29,7 +29,7 @@ final class Basics {
       player.game().waitTicks(100);
       Player.check(
           !Player.isCollecting() && Player.status().waiting() == 0 && got.count() == 0,
-          "a world that isn't on the map isn't recorded");
+          "a server the map does not accept is not recorded");
       player.game().takeScreenshot("told-in-chat");
 
       map.accept(Player.mod().world().orElseThrow());

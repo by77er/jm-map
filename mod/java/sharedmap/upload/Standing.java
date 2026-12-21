@@ -1,14 +1,17 @@
 package sharedmap.upload;
 
-/** Whether the world the player is in belongs on the map. */
+/** Whether land from the server or Realm the player is on belongs on the map. */
 public sealed interface Standing {
-  /** Not in a world, or in one that is never recorded, such as single-player. */
+  /** Not on a server, or somewhere that is never recorded, such as single-player. */
   record Nowhere() implements Standing {}
 
   /** The map server hasn't said yet. */
   record Unknown() implements Standing {}
 
   record Accepted(String name) implements Standing {}
+
+  /** The map accepts it, but the player switched it off. */
+  record SwitchedOff(String name) implements Standing {}
 
   record NotAccepted() implements Standing {}
 }

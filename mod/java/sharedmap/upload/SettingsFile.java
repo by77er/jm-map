@@ -2,6 +2,8 @@ package sharedmap.upload;
 
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParseException;
 import java.io.IOException;
@@ -9,8 +11,10 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.util.Optional;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import sharedmap.format.WorldCode;
 import sharedmap.threads.OffGameThread;
 
 /**
@@ -60,6 +64,14 @@ final class SettingsFile {
     if (o.has("enabled")) {
       s = s.withEnabled(o.get("enabled").getAsBoolean());
     }
+    if (o.has("switchedOff")) {
+      for (JsonElement code : o.getAsJsonArray("switchedOff")) {
+        Optional<WorldCode> server = WorldCode.parse(code.getAsString());
+        if (server.isPresent()) {
+          s = s.withServer(server.get(), false);
+        }
+      }
+    }
     if (o.has("diskLimitMb")) {
       s = s.withDiskLimitMb(o.get("diskLimitMb").getAsInt());
     }
@@ -74,6 +86,9 @@ final class SettingsFile {
     o.addProperty("server", s.address());
     o.addProperty("key", s.key());
     o.addProperty("enabled", s.enabled());
+    var off = new JsonArray();
+    s.switchedOff().stream().map(WorldCode::hex).sorted().forEach(off::add);
+    o.add("switchedOff", off);
     o.addProperty("diskLimitMb", s.diskLimitMb());
     o.addProperty("uploadLimitKbPerSecond", s.uploadLimitKb());
     SafeFiles.write(path, (GSON.toJson(o) + "\n").getBytes(StandardCharsets.UTF_8));

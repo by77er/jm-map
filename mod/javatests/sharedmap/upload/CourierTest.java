@@ -22,6 +22,7 @@ import sharedmap.testkit.Samples;
 class CourierTest {
   @TempDir private Path folder;
   private final List<Notice> notices = new CopyOnWriteArrayList<>();
+  private final List<Notice> goodNews = new CopyOnWriteArrayList<>();
   private FakeMapServer server;
   private Courier courier;
 
@@ -31,10 +32,19 @@ class CourierTest {
     courier = courier(QuickTiming.QUICK);
   }
 
+  /** Good news is kept apart, so that most tests can say there was no trouble. */
+  private void told(Notice n) {
+    if (n instanceof Notice.Sharing) {
+      goodNews.add(n);
+    } else {
+      notices.add(n);
+    }
+  }
+
   private Courier courier(Timing timing) {
     var c =
         new Courier(
-            folder.resolve("sharedmap"), folder.resolve("settings.json"), notices::add, timing);
+            folder.resolve("sharedmap"), folder.resolve("settings.json"), this::told, timing);
     c.start();
     return c;
   }
@@ -118,7 +128,7 @@ class CourierTest {
     int asked = server.requests();
     Thread.sleep(300);
     assertEquals(asked, server.requests(), "no more tries");
-    assertEquals(List.of(Notice.BAD_KEY), notices);
+    assertEquals(List.of(Notice.Trouble.BAD_KEY), notices);
     assertEquals(5, courier.status().waiting());
     server.stopRefusing();
     courier.askNow();
@@ -129,7 +139,7 @@ class CourierTest {
   void aWorldThatIsNotOnTheMap() throws InterruptedException {
     configure(FakeMapServer.KEY);
     courier.enter(Optional.of(Samples.OTHER_WORLD));
-    until("told", () -> notices.equals(List.of(Notice.WORLD_NOT_ACCEPTED)));
+    until("told", () -> notices.equals(List.of(Notice.Trouble.SERVER_NOT_ACCEPTED)));
     until("not accepted", () -> courier.status().standing() instanceof Standing.NotAccepted);
     assertTrue(courier.status().collecting().isEmpty());
     see(Samples.OTHER_WORLD, 3);
@@ -148,7 +158,7 @@ class CourierTest {
     until("waiting", () -> courier.status().waiting() == 3);
     server.accept();
     server.stopRefusing();
-    until("told", () -> notices.equals(List.of(Notice.WORLD_NOT_ACCEPTED)));
+    until("told", () -> notices.equals(List.of(Notice.Trouble.SERVER_NOT_ACCEPTED)));
     until("not collecting", () -> courier.status().collecting().isEmpty());
     assertEquals(3, courier.status().waiting());
     server.accept(Samples.WORLD);
@@ -270,7 +280,7 @@ class CourierTest {
     untilStopped(Link.Reason.OLD_MOD);
     courier.askNow();
     Thread.sleep(100);
-    assertEquals(List.of(Notice.FULL, Notice.OLD_MOD), notices);
+    assertEquals(List.of(Notice.Trouble.FULL, Notice.Trouble.OLD_MOD), notices);
     assertEquals(2, courier.status().waiting());
   }
 
@@ -331,5 +341,102 @@ class CourierTest {
     courier.close();
     courier = courier(QuickTiming.QUICK);
     until("read again", () -> courier.status().settings().key().equals(FakeMapServer.KEY));
+  }
+
+  @Test
+  void saysOnceThatLandIsShared() throws InterruptedException {
+    join();
+    until("told", () -> goodNews.equals(List.of(new Notice.Sharing("Test Map"))));
+    courier.askNow();
+    see(3);
+    until("sent", () -> server.chunks().size() == 3);
+    assertEquals(1, goodNews.size());
+    courier.enter(Optional.of(Samples.OTHER_WORLD));
+    until("the next one isn't", () -> !notices.isEmpty());
+    assertEquals(1, goodNews.size());
+    courier.enter(Optional.of(Samples.WORLD));
+    until("told on every join", () -> goodNews.size() == 2);
+  }
+
+  @Test
+  void asksNothingWhilePlayingAlone() throws InterruptedException {
+    join();
+    courier.close();
+    int asked = server.requests();
+    courier = courier(QuickTiming.QUICK);
+    until("ready", () -> courier.status().link() instanceof Link.Idle);
+    courier.enter(Optional.empty());
+    Thread.sleep(300);
+    assertEquals(asked, server.requests());
+    courier.enter(Optional.of(Samples.WORLD));
+    until("asks on joining", () -> courier.status().link() instanceof Link.Connected);
+  }
+
+  @Test
+  void aServerThatIsSwitchedOff() throws InterruptedException {
+    join();
+    Settings on = courier.status().settings();
+    courier.configure(on.withServer(Samples.WORLD, false));
+    until("not collecting", () -> courier.status().collecting().isEmpty());
+    until("off", () -> courier.status().standing().equals(new Standing.SwitchedOff("Test World")));
+    see(3);
+    Thread.sleep(300);
+    assertEquals(0, courier.status().waiting());
+    assertEquals(0, server.chunks().size());
+    courier.close();
+    courier = courier(QuickTiming.QUICK);
+    courier.enter(Optional.of(Samples.WORLD));
+    until(
+        "still off after a restart",
+        () -> courier.status().standing() instanceof Standing.SwitchedOff);
+    courier.configure(on);
+    until("collecting again", () -> courier.status().collecting().isPresent());
+    see(3);
+    until("sent", () -> server.chunks().size() == 3);
+  }
+
+  @Test
+  void whatWaitsIsNotSentAfterSwitchingOff() throws InterruptedException {
+    join();
+    server.goAway();
+    see(4);
+    until("on disk", this::onDisk);
+    Settings on = courier.status().settings();
+    courier.configure(on.withServer(Samples.WORLD, false));
+    comeBack();
+    until("connected", () -> courier.status().link() instanceof Link.Connected);
+    Thread.sleep(300);
+    assertEquals(0, server.chunks().size());
+    courier.configure(on);
+    until("sent once it's on again", () -> server.chunks().size() == 4);
+  }
+
+  @Test
+  void offlineOnTheFirstJoin() throws InterruptedException {
+    server.goAway();
+    configure(FakeMapServer.KEY);
+    courier.enter(Optional.of(Samples.WORLD));
+    awaitTrouble();
+    see(3);
+    Thread.sleep(200);
+    assertTrue(courier.status().collecting().isEmpty());
+    assertEquals(0, courier.status().waiting());
+    assertTrue(!onDisk());
+    comeBack();
+    until("asked again by itself", () -> courier.status().collecting().isPresent());
+  }
+
+  @Test
+  void movingBetweenTwoServers() throws InterruptedException {
+    server.accept(Samples.WORLD, Samples.OTHER_WORLD);
+    join();
+    see(2);
+    courier.enter(Optional.of(Samples.OTHER_WORLD));
+    until(
+        "the other one",
+        () -> courier.status().collecting().equals(Optional.of(Samples.OTHER_WORLD)));
+    see(Samples.OTHER_WORLD, 3);
+    until("all sent", () -> server.chunks().size() == 5);
+    assertEquals(2, server.chunks().stream().filter(g -> g.world().equals(Samples.WORLD)).count());
   }
 }

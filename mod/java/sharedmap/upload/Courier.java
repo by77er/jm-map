@@ -3,7 +3,7 @@ package sharedmap.upload;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.time.Duration;
-import java.util.EnumSet;
+import java.util.HashSet;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.BlockingQueue;
@@ -62,6 +62,10 @@ public final class Courier implements AutoCloseable {
   private Asked asked = new Asked.Nothing();
   private long questions;
   private boolean helloDue = true;
+
+  /** The player changed something or pressed Test, and wants to know. */
+  private boolean testing;
+
   private boolean heardFromServer;
   private int failures;
   private int refusals;
@@ -70,7 +74,7 @@ public final class Courier implements AutoCloseable {
   private long notBefore = now();
   private long lastHello = now();
   private long lastSave = now();
-  private final Set<Notice> told = EnumSet.noneOf(Notice.class);
+  private final Set<Notice> told = new HashSet<>();
   private String lastMishap = "";
   private long sentChunks;
   private long sentBytes;
@@ -209,14 +213,15 @@ public final class Courier implements AutoCloseable {
     switch (message) {
       case Message.Seen(Captured c) -> {
         room.release();
-        if (settings.enabled() && known.worlds().containsKey(c.world())) {
+        if (isWanted(c.world())) {
           outbox.add(c, now());
         }
       }
       case Message.Configure(Settings s) -> configure(outbox, s);
       case Message.Enter(Optional<WorldCode> w) -> {
         world = w;
-        told.remove(Notice.WORLD_NOT_ACCEPTED);
+        told.remove(Notice.Trouble.SERVER_NOT_ACCEPTED);
+        told.removeIf(n -> n instanceof Notice.Sharing);
         if (w.isPresent()) {
           startOver();
         } else {
@@ -224,7 +229,10 @@ public final class Courier implements AutoCloseable {
           outbox.saveSent();
         }
       }
-      case Message.AskNow() -> startOver();
+      case Message.AskNow() -> {
+        testing = true;
+        startOver();
+      }
       case Message.Clear() -> outbox.clear();
       case Message.Answered(long question, Answer a) -> answered(outbox, question, a);
       case Message.Quit() -> throw new IllegalStateException("handled by the loop");
@@ -246,6 +254,7 @@ public final class Courier implements AutoCloseable {
       outbox.forgetSent();
     }
     told.clear();
+    testing = true;
     startOver();
     outbox.limitDisk(s.diskLimitBytes());
     settingsFile.save(s);
@@ -289,6 +298,10 @@ public final class Courier implements AutoCloseable {
     if (!(asked instanceof Asked.Nothing) || link instanceof Link.Stopped || now < notBefore) {
       return;
     }
+    if (world.isEmpty() && !testing && outbox.chunks() == 0) {
+      link = link instanceof Link.Connected ? link : new Link.Idle();
+      return;
+    }
     if (helloDue || (isWorldRefused() && now - lastHello > timing.askAgain().toMillis())) {
       helloDue = false;
       lastHello = now;
@@ -296,7 +309,7 @@ public final class Courier implements AutoCloseable {
       return;
     }
     Optional<Batch> next =
-        outbox.next(now - timing.settle().toMillis(), mostChunks, known.worlds()::containsKey);
+        outbox.next(now - timing.settle().toMillis(), mostChunks, this::isWanted);
     if (next.isEmpty()) {
       return;
     }
@@ -356,11 +369,23 @@ public final class Courier implements AutoCloseable {
         mostChunks = chunks;
         mostBytes = bytes;
         helloDue = false;
+        testing = false;
         heardFromServer = true;
         failures = 0;
         link = new Link.Connected(map, friend);
-        if (isWorldRefused()) {
-          tell(Notice.WORLD_NOT_ACCEPTED);
+        switch (standing()) {
+          case Standing.NotAccepted() -> {
+            told.removeIf(n -> n instanceof Notice.Sharing);
+            tell(Notice.Trouble.SERVER_NOT_ACCEPTED);
+          }
+          case Standing.Accepted _ when settings.enabled() -> {
+            told.remove(Notice.Trouble.SERVER_NOT_ACCEPTED);
+            tell(new Notice.Sharing(map));
+          }
+          case Standing.Accepted _,
+              Standing.SwitchedOff _,
+              Standing.Nowhere(),
+              Standing.Unknown() -> {}
         }
       }
       case Answer.SlowDown(Duration wait) -> {
@@ -451,9 +476,9 @@ public final class Courier implements AutoCloseable {
   private void stop(Link.Reason why) {
     link = new Link.Stopped(why);
     switch (why) {
-      case BAD_KEY -> tell(Notice.BAD_KEY);
-      case OLD_MOD -> tell(Notice.OLD_MOD);
-      case FULL -> tell(Notice.FULL);
+      case BAD_KEY -> tell(Notice.Trouble.BAD_KEY);
+      case OLD_MOD -> tell(Notice.Trouble.OLD_MOD);
+      case FULL -> tell(Notice.Trouble.FULL);
       case NOT_OPEN -> {} // nothing the player can do, and it may well be on purpose
     }
   }
@@ -478,6 +503,11 @@ public final class Courier implements AutoCloseable {
     return Math.clamp(Math.max(tick, untilAllowed), 1, LONGEST_NAP.toMillis());
   }
 
+  /** Whether the map takes land from there and the player wants it sent. */
+  private boolean isWanted(WorldCode server) {
+    return known.worlds().containsKey(server) && settings.isOn(server);
+  }
+
   private boolean isWorldRefused() {
     return world.isPresent() && !known.worlds().containsKey(world.get());
   }
@@ -488,7 +518,9 @@ public final class Courier implements AutoCloseable {
     }
     String name = known.worlds().get(world.get());
     if (name != null) {
-      return new Standing.Accepted(name);
+      return settings.switchedOff().contains(world.get())
+          ? new Standing.SwitchedOff(name)
+          : new Standing.Accepted(name);
     }
     return heardFromServer ? new Standing.NotAccepted() : new Standing.Unknown();
   }
@@ -506,6 +538,7 @@ public final class Courier implements AutoCloseable {
             link,
             standing,
             collecting ? world : Optional.empty(),
+            known.worlds(),
             outbox.chunks(),
             outbox.diskBytes(),
             sentChunks,

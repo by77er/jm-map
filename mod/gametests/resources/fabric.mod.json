@@ -4,8 +4,7 @@
   "version": "${version}",
   "environment": "client",
   "entrypoints": {
-    "fabric-client-gametest": ["sharedmap.game.GameTests"],
-    "preLaunch": ["sharedmap.game.Reference"]
+    "fabric-client-gametest": ["sharedmap.game.GameTests"]
   },
   "mixins": ["sharedmap-tests.mixins.json"],
   "depends": { "minecraft": "*", "fabricloader": "*", "sharedmap": "*" }

@@ -22,12 +22,16 @@ public final class Notices {
   }
 
   private static Component text(Notice notice) {
-    return Component.translatable(
-        switch (notice) {
-          case BAD_KEY -> "sharedmap.told.bad_key";
-          case OLD_MOD -> "sharedmap.told.old";
-          case FULL -> "sharedmap.told.full";
-          case WORLD_NOT_ACCEPTED -> "sharedmap.told.world";
-        });
+    return switch (notice) {
+      case Notice.Sharing(String map) ->
+          map.isEmpty()
+              ? Component.translatable("sharedmap.told.sharing_unnamed")
+              : Component.translatable("sharedmap.told.sharing", map);
+      case Notice.Trouble.BAD_KEY -> Component.translatable("sharedmap.told.bad_key");
+      case Notice.Trouble.OLD_MOD -> Component.translatable("sharedmap.told.old");
+      case Notice.Trouble.FULL -> Component.translatable("sharedmap.told.full");
+      case Notice.Trouble.SERVER_NOT_ACCEPTED ->
+          Component.translatable("sharedmap.told.not_accepted");
+    };
   }
 }

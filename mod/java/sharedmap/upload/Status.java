@@ -1,5 +1,6 @@
 package sharedmap.upload;
 
+import java.util.Map;
 import java.util.Optional;
 import sharedmap.format.WorldCode;
 
@@ -7,6 +8,7 @@ import sharedmap.format.WorldCode;
  * Everything the rest of the mod may know about the uploads, as of one moment.
  *
  * @param collecting the world to record chunks of, if any
+ * @param servers every server and Realm the map accepts, as far as is known, with their names
  * @param waiting chunks that aren't sent yet
  * @param diskBytes what the mod's folder takes
  */
@@ -15,6 +17,7 @@ public record Status(
     Link link,
     Standing standing,
     Optional<WorldCode> collecting,
+    Map<WorldCode, String> servers,
     int waiting,
     long diskBytes,
     long sentChunks,
@@ -26,6 +29,7 @@ public record Status(
           new Link.Connecting(),
           new Standing.Nowhere(),
           Optional.empty(),
+          Map.of(),
           0,
           0,
           0,

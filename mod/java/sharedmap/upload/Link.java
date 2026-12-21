@@ -8,6 +8,9 @@ public sealed interface Link {
 
   record BadAddress() implements Link {}
 
+  /** Nothing to ask: the player isn't on a server, and nothing waits. */
+  record Idle() implements Link {}
+
   record Connecting() implements Link {}
 
   record Connected(String map, String friend) implements Link {}

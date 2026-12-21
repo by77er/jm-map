@@ -21,7 +21,7 @@ public final class GameTests implements FabricClientGameTest {
           "worlds", Worlds::run,
           "leaving", Leaving::run,
           "together", Together::run,
-          "reference", Reference::run,
+          "servers", Servers::run,
           "refusals", (player, _) -> EveryRefusal.run(player),
           "live", (player, _) -> Live.run(player));
 

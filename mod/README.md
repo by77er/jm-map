@@ -1,7 +1,7 @@
 # Shared Map, a Fabric mod
 
 It sends the land you see in Minecraft to a map that you share with friends. Nothing is recorded or sent
-until you paste a key, and only in worlds that are on that map.
+until you paste a key, and only on servers and Realms that the map accepts.
 
 ## What you need
 
@@ -17,14 +17,20 @@ Java comes with Minecraft. Mod Menu, JourneyMap, Sodium and Iris are fine to hav
 1. Put the two jars, this one and Fabric API, in your `mods` folder and start the game.
 2. Open the settings: type `/sharedmap` in chat, or use Mod Menu.
 3. Paste your key and press **Test connection**.
-4. Play. `/sharedmap status` says how it's going.
+4. Play. When you join, the chat says whether the map accepts that server or Realm. `/sharedmap status`
+   says how it's going.
 
-If it says that this world isn't on the map, press **Copy world code** and give that to the person who
-runs the map.
+If the map doesn't accept it, press **Copy server code** and give that to the person who runs the map. To
+keep a server off the map yourself, switch off **Share this server**.
 
 On slow or metered internet, set an **upload limit**. Everything that is kept on your computer is in the
 `sharedmap` folder beside `mods`. You can delete that folder whenever the game is closed; you only lose
 land that wasn't sent yet.
+
+## What was tried
+
+In the real game, on Linux with Minecraft 26.4 (Loader 0.20.0) and 26.4.1, and on Windows with 26.4.1. It
+should work on a Mac too, but nobody tried that yet, nor a real Realm: the tests use a made-up one.
 
 ## Building it
 

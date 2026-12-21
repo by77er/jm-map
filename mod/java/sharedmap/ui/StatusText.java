@@ -29,9 +29,12 @@ final class StatusText {
   }
 
   private static ChatFormatting color(Status s) {
-    return s.link() instanceof Link.Connected && !(s.standing() instanceof Standing.NotAccepted)
-        ? ChatFormatting.GREEN
-        : ChatFormatting.YELLOW;
+    boolean isFine =
+        s.link() instanceof Link.Idle
+            || (s.link() instanceof Link.Connected
+                && !(s.standing() instanceof Standing.NotAccepted
+                    || s.standing() instanceof Standing.SwitchedOff));
+    return isFine ? ChatFormatting.GREEN : ChatFormatting.YELLOW;
   }
 
   private static Component link(Link link) {
@@ -39,6 +42,7 @@ final class StatusText {
       case Link.Off() -> Component.translatable("sharedmap.status.off");
       case Link.NoKey() -> Component.translatable("sharedmap.status.no_key");
       case Link.BadAddress() -> Component.translatable("sharedmap.status.bad_address");
+      case Link.Idle() -> Component.translatable("sharedmap.status.idle");
       case Link.Connecting() -> Component.translatable("sharedmap.status.connecting");
       case Link.Connected(String map, String friend) ->
           Component.translatable("sharedmap.status.connected", map, friend);
@@ -81,9 +85,10 @@ final class StatusText {
       case Standing.Unknown() -> Component.empty();
       case Standing.Accepted(String name) ->
           name.isEmpty()
-              ? Component.translatable("sharedmap.world.accepted")
-              : Component.translatable("sharedmap.world.accepted_as", name);
-      case Standing.NotAccepted() -> Component.translatable("sharedmap.world.not_accepted");
+              ? Component.translatable("sharedmap.server.accepted")
+              : Component.translatable("sharedmap.server.accepted_as", name);
+      case Standing.SwitchedOff(_) -> Component.translatable("sharedmap.server.switched_off");
+      case Standing.NotAccepted() -> Component.translatable("sharedmap.server.not_accepted");
     };
   }
 

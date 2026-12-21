@@ -21,7 +21,7 @@ public final class Commands {
         ClientCommands.literal("sharedmap")
             .executes(c -> openSettings(c, mod))
             .then(ClientCommands.literal("status").executes(c -> showStatus(c, mod)))
-            .then(ClientCommands.literal("world").executes(c -> copyWorld(c, mod))));
+            .then(ClientCommands.literal("code").executes(c -> copyCode(c, mod))));
   }
 
   private static int openSettings(CommandContext<FabricClientCommandSource> c, SharedMapMod mod) {
@@ -36,13 +36,13 @@ public final class Commands {
     return DONE;
   }
 
-  private static int copyWorld(CommandContext<FabricClientCommandSource> c, SharedMapMod mod) {
+  private static int copyCode(CommandContext<FabricClientCommandSource> c, SharedMapMod mod) {
     if (mod.world().isEmpty()) {
-      c.getSource().sendError(Component.translatable("sharedmap.world.none"));
+      c.getSource().sendError(Component.translatable("sharedmap.server.none"));
       return NOTHING_DONE;
     }
     c.getSource().getClient().keyboardHandler.setClipboard(mod.world().get().hex());
-    c.getSource().sendFeedback(Component.translatable("sharedmap.world.copied"));
+    c.getSource().sendFeedback(Component.translatable("sharedmap.server.copied"));
     return DONE;
   }
 }

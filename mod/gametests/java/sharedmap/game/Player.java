@@ -92,11 +92,13 @@ record Player(ClientGameTestContext game) {
   }
 
   void untilCollecting() {
-    until("this world is recorded", Player::isCollecting);
+    until("this server is recorded", Player::isCollecting);
   }
 
   void untilNotAccepted() {
-    until("this world isn't on the map", () -> status().standing() instanceof Standing.NotAccepted);
+    until(
+        "the map doesn't accept this server",
+        () -> status().standing() instanceof Standing.NotAccepted);
   }
 
   /** A real server on this computer. The user has accepted Minecraft's EULA for those. */
@@ -110,6 +112,7 @@ record Player(ClientGameTestContext game) {
     var p = new Properties();
     p.setProperty("server-ip", "127.0.0.1");
     p.setProperty("server-port", Integer.toString(PORT));
+    p.setProperty("max-players", "5"); // as it can take a while to notice that someone left
     p.setProperty("view-distance", "8");
     p.setProperty("simulation-distance", "4");
     p.setProperty("level-seed", "1");
