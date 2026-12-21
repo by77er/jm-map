@@ -13,6 +13,7 @@
 //!   /api/layers                      every tile folder and the tiles in it
 //!   /api/waypoints                   JourneyMap's waypoints
 //!   /api/coords                      rows of the screenshot log
+//!   /api/events                      server-sent events as tiles and places change (see live.rt)
 //!   /tiles/<folders…>/<x>,<z>.png    one tile
 //!   /thumbs/<level>/<folders…>/<x>,<z>.png   a tile of 2^level × 2^level tiles, shrunk to one
 
@@ -23,6 +24,7 @@ mod assets;
 mod coords;
 mod journeymap;
 mod json;
+mod live;
 mod nbt;
 mod png;
 mod thumbs;
@@ -329,10 +331,10 @@ fn read_head(stream: &mut TcpStream) -> Option<Vec<u8>> {
 }
 
 #[unconfined]
-fn handle(config: &Config, stream: &mut TcpStream) {
+fn handle(config: &Config, mut stream: TcpStream) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
-    let Some(head) = read_head(stream) else {
+    let Some(head) = read_head(&mut stream) else {
         return;
     };
     // The request line: METHOD SP PATH SP VERSION
@@ -345,6 +347,22 @@ fn handle(config: &Config, stream: &mut TcpStream) {
         (3, Some(&m), Some(&t)) => (m, t),
         _ => (&b""[..], &b""[..]),
     };
+    // The live stream keeps its connection, on a thread of its own.
+    let bare = match target.split(|&c| c == b'?').next() {
+        Some(p) => p,
+        None => target,
+    };
+    if words.len() == 3 && method == b"GET" && bare == b"/api/events" {
+        let start = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store, no-transform\r\nX-Accel-Buffering: no\r\nX-Content-Type-Options: nosniff\r\n\r\nretry: 5000\n\n";
+        if stream.write_all(start.as_bytes()).is_err() || stream.flush().is_err() {
+            return;
+        }
+        eprintln!("200 /api/events (open)");
+        let root = config.jm_data.clone();
+        let coords = config.coords_file.clone();
+        std::thread::spawn_detached(move || live::serve(stream, root, coords));
+        return;
+    }
     let (response, is_head) = if words.len() != 3 {
         (text("400 Bad Request", "bad request"), false)
     } else if method != b"GET" && method != b"HEAD" {
@@ -403,8 +421,8 @@ fn main() {
     };
     eprintln!("jm-map: listening on http://{}", address);
     for stream in listener.incoming() {
-        if let Ok(mut stream) = stream {
-            handle(&config, &mut stream);
+        if let Ok(stream) = stream {
+            handle(&config, stream);
         }
     }
 }

@@ -41,6 +41,15 @@ struct LayerJson {
     tiles: Vec<(i64, i64)>,
 }
 
+// A tile that JourneyMap saved again, from the server's /api/events stream.
+#[derive(Deserialize)]
+struct TileEvent {
+    path: Vec<String>,
+    x: i64,
+    z: i64,
+    v: u64,
+}
+
 #[derive(Deserialize, Clone)]
 struct Waypoint {
     world: String,
@@ -222,12 +231,23 @@ impl Layer {
         }
     }
 
-    fn url(&self, level: u32, x: i64, z: i64) -> String {
+    // A tile that changed since the page loaded gets its change time in the query, so no cache
+    // on the way can answer with the old picture.
+    fn url(&self, level: u32, x: i64, z: i64, version: Option<u64>) -> String {
         let name = js_sys::encode_uri_component(&format!("{},{}", x, z));
+        let query = version.map(|v| format!("?v={}", v)).unwrap_or_default();
         if level == 0 {
-            format!("/tiles/{}/{}.png", self.url_path, name)
+            format!("/tiles/{}/{}.png{}", self.url_path, name, query)
         } else {
-            format!("/thumbs/{}/{}/{}.png", level, self.url_path, name)
+            format!("/thumbs/{}/{}/{}.png{}", level, self.url_path, name, query)
+        }
+    }
+
+    // Adds a tile, and the thumbnails over it, to what the layer has.
+    fn add_tile(&mut self, x: i64, z: i64) {
+        for (level, set) in self.levels.iter_mut().enumerate() {
+            let side = 1i64 << level;
+            set.insert((x.div_euclid(side), z.div_euclid(side)));
         }
     }
 }
@@ -295,6 +315,8 @@ struct App {
     cz: f64,
     scale: f64,
     textures: HashMap<Key, Tex>,
+    // When each tile (and thumbnail) that changed since the page loaded last changed.
+    versions: HashMap<Key, u64>,
     frame: u64,
     dirty: bool,
     // Pointers that are down, as (id, x, y) in device pixels.
@@ -652,13 +674,67 @@ impl App {
         if l < 0.0 { 0 } else { (l as u32).min(MAX_LEVEL) }
     }
 
+    // JourneyMap saved a tile again: fetch it and the thumbnails over it afresh. What's on screen
+    // stays until the new picture has loaded, so nothing flickers.
+    fn tile_changed(&mut self, me: &Rc<RefCell<App>>, event: TileEvent) {
+        let index = match self.layers.iter().position(|l| l.path == event.path) {
+            Some(i) => i,
+            None => {
+                // A layer that didn't exist when the page loaded, such as the first trip to the Nether.
+                self.layers.push(Layer::new(LayerJson { path: event.path, tiles: Vec::new() }));
+                self.update_controls();
+                self.layers.len() - 1
+            }
+        };
+        self.layers[index].add_tile(event.x, event.z);
+        for level in 0..=MAX_LEVEL {
+            let side = 1i64 << level;
+            let key = (index, level, event.x.div_euclid(side), event.z.div_euclid(side));
+            self.versions.insert(key, event.v);
+            self.reload(me, key);
+        }
+        self.dirty = true;
+    }
+
+    fn reload(&mut self, me: &Rc<RefCell<App>>, key: Key) {
+        match self.textures.get(&key).map(|t| &t.state) {
+            Some(TexState::Ready(_)) => {}
+            // Never shown, or not there before: the next draw asks for it, with the new version.
+            Some(TexState::Missing) => {
+                self.textures.remove(&key);
+                return;
+            }
+            _ => return,
+        }
+        let (layer, level, x, z) = key;
+        let url = self.layers[layer].url(level, x, z, self.versions.get(&key).copied());
+        let Ok(image) = HtmlImageElement::new() else { return };
+        let on_load = {
+            let app = me.clone();
+            let image = image.clone();
+            Closure::once_into_js(move || {
+                let mut a = app.borrow_mut();
+                let Some(texture) = upload(&a.gl, &image) else { return };
+                let used = a.frame;
+                if let Some(Tex { state: TexState::Ready(old), .. }) =
+                    a.textures.insert(key, Tex { state: TexState::Ready(texture), used })
+                {
+                    a.gl.delete_texture(Some(&old));
+                }
+                a.dirty = true;
+            })
+        };
+        image.set_onload(Some(on_load.unchecked_ref()));
+        image.set_src(&url);
+    }
+
     fn request(&mut self, me: &Rc<RefCell<App>>, key: Key) {
         let loading = self.textures.values().filter(|t| matches!(t.state, TexState::Loading)).count();
         if loading >= MAX_LOADING {
             return;
         }
         let (layer, level, x, z) = key;
-        let url = self.layers[layer].url(level, x, z);
+        let url = self.layers[layer].url(level, x, z, self.versions.get(&key).copied());
         self.textures.insert(key, Tex { state: TexState::Loading, used: self.frame });
         let image = match HtmlImageElement::new() {
             Ok(i) => i,
@@ -670,30 +746,12 @@ impl App {
             Closure::once_into_js(move || {
                 let mut a = app.borrow_mut();
                 a.dirty = true;
-                let gl = a.gl.clone();
-                let texture = match gl.create_texture() {
-                    Some(t) => t,
-                    None => return,
-                };
-                gl.bind_texture(GL::TEXTURE_2D, Some(&texture));
-                if gl
-                    .tex_image_2d_with_u32_and_u32_and_html_image_element(
-                        GL::TEXTURE_2D, 0, GL::RGBA as i32, GL::RGBA, GL::UNSIGNED_BYTE, &image,
-                    )
-                    .is_err()
-                {
-                    let used = a.frame;
-                    a.textures.insert(key, Tex { state: TexState::Missing, used });
-                    return;
-                }
-                gl.generate_mipmap(GL::TEXTURE_2D);
-                gl.tex_parameteri(GL::TEXTURE_2D, GL::TEXTURE_MIN_FILTER, GL::LINEAR_MIPMAP_LINEAR as i32);
-                // Blocks stay square and sharp when zoomed in.
-                gl.tex_parameteri(GL::TEXTURE_2D, GL::TEXTURE_MAG_FILTER, GL::NEAREST as i32);
-                gl.tex_parameteri(GL::TEXTURE_2D, GL::TEXTURE_WRAP_S, GL::CLAMP_TO_EDGE as i32);
-                gl.tex_parameteri(GL::TEXTURE_2D, GL::TEXTURE_WRAP_T, GL::CLAMP_TO_EDGE as i32);
                 let used = a.frame;
-                a.textures.insert(key, Tex { state: TexState::Ready(texture), used });
+                let state = match upload(&a.gl, &image) {
+                    Some(texture) => TexState::Ready(texture),
+                    None => TexState::Missing,
+                };
+                a.textures.insert(key, Tex { state, used });
             })
         };
         let on_error = {
@@ -1492,6 +1550,7 @@ pub async fn start() -> Result<(), JsValue> {
         cz: hash.map(|h| h.1).unwrap_or(0.0),
         scale: hash.map(|h| 2f64.powf(h.2)).unwrap_or(0.25),
         textures: HashMap::new(),
+        versions: HashMap::new(),
         frame: 0,
         dirty: true,
         pointers: Vec::new(),
@@ -1833,8 +1892,68 @@ pub async fn start() -> Result<(), JsValue> {
         });
     }
 
+    listen_live(&app);
     start_loop(app);
     Ok(())
+}
+
+// Puts a loaded picture in a new texture.
+fn upload(gl: &GL, image: &HtmlImageElement) -> Option<WebGlTexture> {
+    let texture = gl.create_texture()?;
+    gl.bind_texture(GL::TEXTURE_2D, Some(&texture));
+    if gl
+        .tex_image_2d_with_u32_and_u32_and_html_image_element(GL::TEXTURE_2D, 0, GL::RGBA as i32, GL::RGBA, GL::UNSIGNED_BYTE, image)
+        .is_err()
+    {
+        gl.delete_texture(Some(&texture));
+        return None;
+    }
+    gl.generate_mipmap(GL::TEXTURE_2D);
+    gl.tex_parameteri(GL::TEXTURE_2D, GL::TEXTURE_MIN_FILTER, GL::LINEAR_MIPMAP_LINEAR as i32);
+    // Blocks stay square and sharp when zoomed in.
+    gl.tex_parameteri(GL::TEXTURE_2D, GL::TEXTURE_MAG_FILTER, GL::NEAREST as i32);
+    gl.tex_parameteri(GL::TEXTURE_2D, GL::TEXTURE_WRAP_S, GL::CLAMP_TO_EDGE as i32);
+    gl.tex_parameteri(GL::TEXTURE_2D, GL::TEXTURE_WRAP_T, GL::CLAMP_TO_EDGE as i32);
+    Some(texture)
+}
+
+// Listens to the server's stream of changes. The browser reconnects by itself if it drops.
+fn listen_live(app: &Rc<RefCell<App>>) {
+    let Ok(source) = web_sys::EventSource::new("/api/events") else { return };
+    let on_tile = {
+        let app = app.clone();
+        Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |e: web_sys::MessageEvent| {
+            let Some(text) = e.data().as_string() else { return };
+            let Ok(event) = serde_json::from_str::<TileEvent>(&text) else { return };
+            let me = app.clone();
+            app.borrow_mut().tile_changed(&me, event);
+        })
+    };
+    let _ = source.add_event_listener_with_callback("tile", on_tile.as_ref().unchecked_ref());
+    on_tile.forget();
+    let on_places = {
+        let app = app.clone();
+        Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |_: web_sys::MessageEvent| {
+            let app = app.clone();
+            wasm_bindgen_futures::spawn_local(async move {
+                let waypoints = fetch_text("/api/waypoints").await.and_then(|t| serde_json::from_str(&t).ok());
+                let spots = fetch_text("/api/coords").await.and_then(|t| serde_json::from_str(&t).ok());
+                let mut a = app.borrow_mut();
+                if let Some(w) = waypoints {
+                    a.waypoints = w;
+                }
+                if let Some(s) = spots {
+                    a.spots = s;
+                }
+                a.refresh_places();
+                a.dirty = true;
+            });
+        })
+    };
+    let _ = source.add_event_listener_with_callback("places", on_places.as_ref().unchecked_ref());
+    on_places.forget();
+    // The page keeps the stream for as long as it's open.
+    std::mem::forget(source);
 }
 
 async fn fetch_all() -> (Vec<LayerJson>, Vec<Waypoint>, Vec<Spot>) {

@@ -1,0 +1,115 @@
+//! Live updates: a stream of server-sent events that tells open maps which tiles JourneyMap has
+//! saved since they connected, so they can fetch those again without a reload.
+//!
+//!   event: tile    data: {"path":[folders…],"x":X,"z":Z,"v":<when it changed, ms since 1970>}
+//!   event: places  data: {}          the waypoints or the screenshot log changed
+//!
+//! Each open map gets a thread of its own that looks at the files every two seconds. A comment
+//! line goes out after twenty quiet seconds, so Cloudflare doesn't close the stream as idle.
+
+use std::collections::HashMap;
+use std::fs;
+use std::io::Write;
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, UNIX_EPOCH};
+
+use crate::journeymap;
+use crate::json;
+
+/// When the file last changed, in milliseconds since 1970, or 0 if that can't be told.
+#[unconfined]
+fn changed(path: &Path) -> u64 {
+    let Ok(meta) = fs::metadata(path) else {
+        return 0;
+    };
+    let Ok(time) = meta.modified() else {
+        return 0;
+    };
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(since) => u64::try_from(since.as_millis()).unwrap_or(0),
+        Err(_) => 0,
+    }
+}
+
+#[derive(Drop)]
+struct Seen {
+    /// Each tile, as the start of its event's data, and when it changed.
+    tiles: HashMap<String, u64>,
+    /// The waypoints, as JSON, and when the screenshot log changed.
+    places: Vec<u8>,
+}
+
+#[unconfined]
+fn look(root: &Path, coords: &Path) -> Seen {
+    let mut tiles = HashMap::new();
+    for layer in journeymap::layers(root) {
+        let mut dir = root.to_path_buf();
+        let mut start = Vec::new();
+        json::raw(&mut start, "{\"path\":[");
+        for (j, part) in layer.path.iter().enumerate() {
+            if j > 0 {
+                start.push(b',');
+            }
+            json::quote(&mut start, part.as_str());
+            dir.push(part.as_str());
+        }
+        json::raw(&mut start, "]");
+        for &(x, z) in layer.tiles.iter() {
+            let mut key = start.clone();
+            json::raw(&mut key, ",\"x\":");
+            json::int(&mut key, x);
+            json::raw(&mut key, ",\"z\":");
+            json::int(&mut key, z);
+            let when = changed(&dir.join(format!("{},{}.png", x, z).as_str()));
+            if let Ok(key) = String::from_utf8(key) {
+                tiles.insert(key, when);
+            }
+        }
+    }
+    let mut places = journeymap::waypoints_json(&journeymap::waypoints(root));
+    json::int(&mut places, i64::try_from(changed(coords)).unwrap_or(0));
+    Seen { tiles, places }
+}
+
+/// Sends events to one open map until it goes away.
+#[unconfined]
+pub fn serve(mut stream: TcpStream, root: PathBuf, coords: PathBuf) {
+    let mut seen = look(&root, &coords);
+    let mut quiet: u32 = 0;
+    loop {
+        thread::sleep(Duration::from_secs(2));
+        let now = look(&root, &coords);
+        let mut out: Vec<u8> = Vec::new();
+        for (key, &when) in now.tiles.iter() {
+            let fresh = match seen.tiles.get(key) {
+                Some(&before) => before != when,
+                None => true,
+            };
+            if fresh {
+                json::raw(&mut out, "event: tile\ndata: ");
+                out.extend_from_slice(key.as_bytes());
+                json::raw(&mut out, ",\"v\":");
+                json::int(&mut out, i64::try_from(when).unwrap_or(0));
+                json::raw(&mut out, "}\n\n");
+            }
+        }
+        if now.places != seen.places {
+            json::raw(&mut out, "event: places\ndata: {}\n\n");
+        }
+        if out.is_empty() {
+            quiet = quiet.saturating_add(1);
+            if quiet >= 10 {
+                json::raw(&mut out, ": still here\n\n");
+            }
+        }
+        if !out.is_empty() {
+            quiet = 0;
+            if stream.write_all(&out).is_err() || stream.flush().is_err() {
+                return;
+            }
+        }
+        seen = now;
+    }
+}
