@@ -208,7 +208,8 @@ class CourierStressTest {
                       folder.toString(),
                       server.address(),
                       Integer.toString(r.nextInt(20, 900)),
-                      Integer.toString(death % VERSIONS))
+                      Integer.toString(death % VERSIONS),
+                      Boolean.toString(death % 2 == 0))
                   .inheritIO()
                   .start();
           assertEquals(Victim.KILLED, game.waitFor());
@@ -226,7 +227,10 @@ class CourierStressTest {
     }
   }
 
-  /** A game that dies without warning, wherever it happens to be. */
+  /**
+   * A game that dies without warning, wherever it happens to be. Some do so only after something
+   * was sent: on a slow computer the others may not get that far.
+   */
   static final class Victim {
     static final int KILLED = 3;
 
@@ -240,6 +244,9 @@ class CourierStressTest {
             awaitCollecting(c);
             feed(c, Integer.parseInt(args[3]), 4);
           });
+      while (Boolean.parseBoolean(args[4]) && c.status().sentChunks() == 0) {
+        nap(5);
+      }
       try {
         Thread.sleep(Integer.parseInt(args[2]));
       } catch (InterruptedException _) {

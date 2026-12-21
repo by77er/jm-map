@@ -157,8 +157,9 @@ public final class FakeMapServer implements AutoCloseable {
         worlds.stream()
             .map(w -> "{\"code\":\"" + w.hex() + "\",\"name\":\"Test World\"}")
             .collect(Collectors.joining(","));
-    return "{\"protocol\":1,\"name\":\"Tester\",\"map\":\"Test Map\",\"maxBody\":2097152,"
-        + "\"maxChunks\":64,\"worlds\":["
+    // "features" is from a later version of the protocol, and the mod has to pass over it
+    return "{\"protocol\":1,\"features\":[\"position\"],\"name\":\"Tester\","
+        + "\"map\":\"Test Map\",\"maxBody\":2097152,\"maxChunks\":64,\"worlds\":["
         + list
         + "]}";
   }

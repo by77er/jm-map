@@ -79,6 +79,7 @@ final class Servers {
 
   /** The switch in the settings, and the ones for all servers. */
   private void switches(WorldCode here) {
+    player.game().waitTicks(200); // until the game's own message is off the screen
     player.game().setScreen(() -> Player.mod().settingsScreen(null));
     player.game().waitTicks(5);
     player.game().clickScreenButton("sharedmap.server.share");
