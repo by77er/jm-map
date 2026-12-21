@@ -1,0 +1,17 @@
+load("@rules_java//java:java_binary.bzl", "java_binary")
+load("@rules_java//java:java_library.bzl", "java_library")
+
+java_binary(
+    name = "pack_mod",
+    srcs = ["PackMod.java"],
+    main_class = "rules_fabric.tools.PackMod",
+    visibility = ["//visibility:public"],
+    deps = ["@rules_fabric_gson//jar"],
+)
+
+java_library(
+    name = "play_minecraft",
+    srcs = ["PlayMinecraft.java"],
+    visibility = ["//visibility:public"],
+    deps = ["@rules_fabric_gson//jar"],
+)

@@ -1,0 +1,44 @@
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+load("//:defs.bzl", "fabric_client", "fabric_client_test", "fabric_mod")
+
+fabric_mod(
+    name = "tiny",
+    srcs = ["Tiny.java", "TinyGameTest.java", "TinyMixin.java"],
+    game = "@minecraft",
+    resources = ["tiny.mixins.json"],
+    deps = ["@minecraft//:gametest"],
+    version = "1.2.3",
+)
+
+fabric_client(
+    name = "play",
+    game = "@minecraft",
+    mods = [":tiny"],
+)
+
+fabric_client_test(
+    name = "in_the_game_test",
+    size = "large",
+    game = "@minecraft",
+    mods = [":tiny"],
+)
+
+sh_test(
+    name = "pack_mod_test",
+    size = "small",
+    srcs = ["pack_mod_test.sh"],
+    args = [
+        "$(rootpath //tools:pack_mod)",
+        "$(rootpath :tiny_java)",
+        "$(rootpath :tiny)",
+        "$(rootpath fabric.mod.json)",
+        "$(rootpath tiny.mixins.json)",
+    ],
+    data = [
+        "fabric.mod.json",
+        "tiny.mixins.json",
+        ":tiny",
+        ":tiny_java",
+        "//tools:pack_mod",
+    ],
+)

@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "id": "tiny",
+  "version": "${version}",
+  "environment": "client",
+  "entrypoints": {
+    "client": ["tiny.Tiny"],
+    "fabric-client-gametest": ["tiny.TinyGameTest"]
+  },
+  "mixins": ["tiny.mixins.json"],
+  "depends": {
+    "minecraft": "~26.4-",
+    "fabricloader": ">=0.20.0",
+    "fabric-api": "*"
+  }
+}

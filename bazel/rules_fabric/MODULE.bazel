@@ -1,0 +1,31 @@
+"""Bazel rules for Fabric mods. See README.md."""
+
+module(
+    name = "rules_fabric",
+    version = "0.1.0",
+    bazel_compatibility = [">=9.0.0"],
+)
+
+bazel_dep(name = "platforms", version = "1.1.0")
+bazel_dep(name = "rules_java", version = "9.9.0")
+bazel_dep(name = "rules_shell", version = "0.8.0")
+
+# For reading fabric.mod.json and the asset list.
+http_jar = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_jar")
+
+http_jar(
+    name = "rules_fabric_gson",
+    sha256 = "dd0ce1b55a3ed2080cb70f9c655850cda86c206862310009dcb5e5c95265a5e0",
+    url = "https://repo1.maven.org/maven2/com/google/code/gson/gson/2.13.2/gson-2.13.2.jar",
+)
+
+# The game for this module's own tests. A module that uses these rules chooses its own.
+fabric = use_extension("//:extensions.bzl", "fabric", dev_dependency = True)
+fabric.game(
+    name = "minecraft",
+    api = "0.169.2+26.4",
+    api_modules = ["fabric-lifecycle-events-v1"],
+    loader = "0.20.0",
+    minecraft = "26.4",
+)
+use_repo(fabric, "minecraft")

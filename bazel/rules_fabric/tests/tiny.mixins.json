@@ -1,0 +1,7 @@
+{
+  "required": true,
+  "package": "tiny.mixin",
+  "compatibilityLevel": "JAVA_25",
+  "client": ["TinyMixin"],
+  "injectors": { "defaultRequire": 1 }
+}
