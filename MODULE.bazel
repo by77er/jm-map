@@ -18,31 +18,35 @@ local_path_override(
     path = "../ext/rattle/rattle",
 )
 
-# The HTTPS front end (front/): our runtime, HTTP/2 and TLS libraries, and the
-# byte-stream trait that the last two share. Local checkouts, like Rattle; another place can be given
-# with --override_module=NAME=/path.
+# The HTTPS front end (front/): our runtime, HTTP/2 and TLS libraries, and the byte-stream trait and
+# clock they share. Pinned at published commits, the ones rattle-tls itself pins, so that they agree.
+# A local checkout can stand in with `common --override_module=NAME=/path` in user.bazelrc.
 bazel_dep(name = "rattle_async")
-local_path_override(
+git_override(
     module_name = "rattle_async",
-    path = "../rattle-async",
+    commit = "54d335cb3a2d9f800b63e2118ae0c87ec5676227",
+    remote = "https://github.com/by77er/rattle-async.git",
 )
 
 bazel_dep(name = "rattle_h2")
-local_path_override(
+git_override(
     module_name = "rattle_h2",
-    path = "../rattle-h2",
+    commit = "2c1f64fc6108349fc29c178169a1a95db1b8d553",
+    remote = "https://github.com/by77er/rattle-h2.git",
 )
 
+bazel_dep(name = "rattle_transport")
+git_override(
+    module_name = "rattle_transport",
+    commit = "defe5589d9ad3d44cb751a6d877e367ecaa6b927",
+    remote = "https://github.com/by77er/rattle-transport.git",
+)
+
+# Not published yet: a local checkout beside this one, at 3d9700b.
 bazel_dep(name = "rattle_tls")
 local_path_override(
     module_name = "rattle_tls",
     path = "../rattle-tls",
-)
-
-bazel_dep(name = "rattle_transport")
-local_path_override(
-    module_name = "rattle_transport",
-    path = "../rattle-transport",
 )
 
 # Keep these in step with Rattle's MODULE.bazel.
