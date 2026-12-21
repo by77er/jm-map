@@ -312,11 +312,11 @@ def run(binary, front_binary, minutes, quick):
 
         # Many requests at once, and many connections one after the other.
         rss1 = rss()
-        done = subprocess.run(["curl", "-sS", "--http2", "--cacert", ca, "-o", "/dev/null", "-w", "@@%{http_code}\n",
+        done = subprocess.run(["curl", "-sS", "--http2", "--cacert", ca, "-o", "/dev/null", "-w", "\n=code %{http_code}=\n",
                                "--parallel", "--parallel-max", "50"] +
                               [f"https://localhost:{port}/api/layers"] * 500, capture_output=True)
         # Only the first answer goes to -o; the others' bodies come out between the codes.
-        codes = [part.split()[0] for part in done.stdout.decode().split("@@")[1:]]
+        codes = __import__("re").findall(r"=code (\d+)=", done.stdout.decode())
         check("500 requests on one HTTP/2 connection, 50 at once", codes.count("200") == 500, (len(codes), set(codes)))
         for _ in range(3):
             for _ in range(100):
