@@ -20,8 +20,9 @@ The server reads JourneyMap's folder and never changes it. It makes the thumbnai
 index, and tells open maps when a tile changes. The page and the viewer are built into it, so it
 ships as a single binary.
 
-Friends will be able to add the land they see with a Fabric mod, which is still being built. The
-server's side of it is here, and off by default.
+Friends can add the land they see with the Fabric mod in [mod/](mod/README.md). It takes a key, and
+only land from worlds on the server's list. It never changes JourneyMap's files, and one command
+takes it all off the map again.
 
 ## Running it
 
@@ -45,6 +46,7 @@ viewer without Minecraft or JourneyMap, `bazel run //:mock` serves made-up tiles
 | `src/` | the server; the notes at the top of `main.rt` list its routes |
 | `viewer/` | the map viewer |
 | `web/` | the page and its styles |
+| `mod/` | the Fabric mod that sends friends' land |
 | `play/` | installing and serving it |
 | `tools/` | block colours, the screenshot log, and packing the page into the binary |
 | `dev/` | the stand-in server behind `//:mock`, and tests |
