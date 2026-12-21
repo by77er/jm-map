@@ -12,7 +12,7 @@ state=$HOME/.config/jm-map
 [ -f "$state/env" ] && . "$state/env"
 instance=/mnt/c/Users/bit/AppData/Roaming/PrismLauncher/instances/Fabulously-Optimized-26.4.1-unofficial
 export JM_DATA=${JM_DATA:-$instance/minecraft/journeymap/data}
-export COORDS_FILE=${COORDS_FILE:-/mnt/c/Users/bit/Claude/minecraft-coordinates.md}
+export COORDS_FILE=${COORDS_FILE:-/mnt/c/Users/bit/Claude/minecraft-coordinates.json}
 export PORT=${PORT:-8095}
 
 # One copy at a time: a second launch while the game runs leaves the first serving.

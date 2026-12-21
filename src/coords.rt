@@ -1,7 +1,9 @@
-//! Reads the screenshot log, minecraft-coordinates.md: a Markdown table with the columns
-//! | Screenshot | Dimension | Biome | X | Y | Z | Notes |
+//! Reads the screenshot log, minecraft-coordinates.json: an object whose "screenshots" are
+//! {"screenshot", "dimension", "biome", "x", "y", "z", "notes"}. Entries without coordinates are
+//! skipped. tools/spots.py checks the log and makes the Markdown page from it.
 
 use crate::json;
+use crate::json::Value;
 
 #[derive(Drop)]
 pub struct Spot {
@@ -14,49 +16,38 @@ pub struct Spot {
     pub notes: String,
 }
 
-/// The `n`th cell of a row, trimmed, or nothing.
-fn cell<'a>(cells: &[&'a str], n: usize) -> &'a str {
-    match cells.get(n) {
-        Some(c) => c.trim(),
-        None => "",
+/// A text field, or a dash where the log has none.
+fn text(entry: &Value, key: &str) -> String {
+    match entry.get(key) {
+        Some(v) => String::from(v.text().unwrap_or("—")),
+        None => String::from("—"),
     }
 }
 
-fn int(cell: &str) -> Option<i64> {
-    json::small_int(cell.as_bytes())
+fn block(entry: &Value, key: &str) -> Option<i64> {
+    entry.get(key)?.num()
 }
 
-pub fn parse(text: &str) -> Vec<Spot> {
+pub fn parse(bytes: &[u8]) -> Vec<Spot> {
     let mut out = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if !line.starts_with("|") {
-            continue;
-        }
-        let cells: Vec<&str> = line.split('|').collect();
-        // A row "| a | b | ... | g |" splits into ["", a, b, ..., g, ""].
-        if cells.len() < 9 {
-            continue;
-        }
-        let (Some(x), Some(y), Some(z)) = (int(cell(&cells, 4)), int(cell(&cells, 5)), int(cell(&cells, 6))) else {
+    let Some(log) = json::parse(bytes) else {
+        return out;
+    };
+    let Some(Value::Arr(entries)) = log.get("screenshots") else {
+        return out;
+    };
+    for e in entries.iter() {
+        let (Some(x), Some(y), Some(z)) = (block(e, "x"), block(e, "y"), block(e, "z")) else {
             continue;
         };
-        // Notes may themselves contain "|"; rejoin the cells between the seventh and the last.
-        let mut notes = String::new();
-        for (k, part) in cells.iter().skip(7).take(cells.len().saturating_sub(8)).enumerate() {
-            if k > 0 {
-                notes.push('|');
-            }
-            notes.push_str(part);
-        }
         out.push(Spot {
-            shot: String::from(cell(&cells, 1)),
-            dim: String::from(cell(&cells, 2)),
-            biome: String::from(cell(&cells, 3)),
+            shot: text(e, "screenshot"),
+            dim: text(e, "dimension"),
+            biome: text(e, "biome"),
             x,
             y,
             z,
-            notes: String::from(notes.trim()),
+            notes: text(e, "notes"),
         });
     }
     out

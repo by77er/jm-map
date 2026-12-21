@@ -16,7 +16,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 WEB = Path(os.environ.get("WEB_ROOT", ROOT / "web"))
 PKG = Path(os.environ.get("PKG_ROOT", WEB / "pkg"))
-COORDS = Path(os.environ.get("COORDS_FILE", "/mnt/c/Users/bit/Claude/minecraft-coordinates.md"))
+COORDS = Path(os.environ.get("COORDS_FILE", "/mnt/c/Users/bit/Claude/minecraft-coordinates.json"))
 PORT = int(os.environ.get("PORT", "8095"))
 LAYER = ["mp", "Test Realm", "overworld", "day"]
 # Regions around the logged screenshot spots, so their pins land on tiles.
@@ -46,16 +46,10 @@ def coords():
     if not COORDS.exists():
         return []
     out = []
-    for line in COORDS.read_text(encoding="utf-8").splitlines():
-        cells = [c.strip() for c in line.strip().split("|")]
-        if len(cells) < 9:
-            continue
-        try:
-            x, y, z = int(cells[4]), int(cells[5]), int(cells[6])
-        except ValueError:
-            continue
-        out.append({"shot": cells[1], "dim": cells[2], "biome": cells[3], "x": x, "y": y, "z": z,
-                    "notes": "|".join(cells[7:-1]).strip()})
+    for e in json.loads(COORDS.read_text(encoding="utf-8"))["screenshots"]:
+        if "x" in e:
+            out.append({"shot": e["screenshot"], "dim": e["dimension"], "biome": e["biome"] or "—",
+                        "x": e["x"], "y": e["y"], "z": e["z"], "notes": e["notes"]})
     return out
 
 
