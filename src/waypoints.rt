@@ -1,0 +1,336 @@
+//! Waypoints that friends set on the map's page: map-mod's PROTOCOL.md, "Waypoints". Everybody can
+//! see them. Any friend who is signed in may add one, or change or delete anyone's. Who did what is
+//! written down for undoing mistakes, in a file that is never served.
+//!
+//! Each server or Realm has its own, beside its land: land/<code>/waypoints.json, and the record of
+//! changes, land/<code>/waypoints.log. So they are backed up with the land, `servers fresh`
+//! archives them, `servers erase` deletes them, and removing a friend leaves them.
+//!
+//! Plain functions that know nothing of HTTP; web.rt does that.
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+use crate::friends;
+use crate::json;
+use crate::json::Value;
+use crate::store::Store;
+
+/// The most waypoints a server has.
+pub const MOST: usize = 1000;
+/// The longest body that describes one.
+pub const MAX_BODY: usize = 1024;
+/// How many changes the record keeps.
+const KEPT: usize = 5000;
+const EDGE: i64 = 30_000_000;
+
+#[derive(Drop, Clone)]
+pub struct Waypoint {
+    pub id: String,
+    pub name: String,
+    /// RRGGBB, lowercase.
+    pub color: String,
+    pub dimension: &'static str,
+    pub x: i64,
+    pub y: Option<i64>,
+    pub z: i64,
+}
+
+#[derive(Drop)]
+pub enum Refusal {
+    Bad(&'static str),
+    NotFound,
+    Full,
+    Failed,
+}
+
+#[derive(Drop)]
+pub struct Waypoints {
+    writing: Mutex<()>,
+}
+
+#[unconfined]
+fn file(dir: &Store, server: &str, end: &str) -> PathBuf {
+    friends::land(dir, server).join(format!("waypoints.{}", end).as_str())
+}
+
+fn dimension_of(text: &str) -> Option<&'static str> {
+    match text {
+        "minecraft:overworld" => Some("minecraft:overworld"),
+        "minecraft:the_nether" => Some("minecraft:the_nether"),
+        "minecraft:the_end" => Some("minecraft:the_end"),
+        _ => None,
+    }
+}
+
+/// Whether a name may be shown: 1 to 60 characters, without control characters or marks that turn
+/// the direction of writing.
+pub fn good_name(name: &str) -> bool {
+    let count = name.chars().count();
+    count >= 1
+        && count <= 60
+        && name.len() <= 240
+        && name.trim() == name
+        && name.chars().all(|c| {
+            let n = u32::from(c);
+            !(n < 0x20
+                || (n >= 0x7f && n <= 0x9f)
+                || n == 0x061c
+                || n == 0x200e
+                || n == 0x200f
+                || (n >= 0x202a && n <= 0x202e)
+                || (n >= 0x2066 && n <= 0x2069))
+        })
+}
+
+fn good_color(color: &str) -> bool {
+    color.len() == 6 && color.bytes().all(|c| (c >= b'0' && c <= b'9') || (c >= b'a' && c <= b'f'))
+}
+
+/// Reads a waypoint as the page sends it, without an id.
+pub fn read(body: &[u8]) -> Result<Waypoint, &'static str> {
+    if body.len() > MAX_BODY {
+        return Err("It is too long.");
+    }
+    let Some(value) = json::parse_whole(body) else {
+        return Err("It isn't JSON with whole numbers.");
+    };
+    from_value(&value, String::new())
+}
+
+fn from_value(value: &Value, id: String) -> Result<Waypoint, &'static str> {
+    let name = match value.get("name").and_then(|v| v.text()) {
+        Some(n) if good_name(n) => String::from(n),
+        _ => return Err("A name is 1 to 60 characters, without spaces at either end."),
+    };
+    let color = match value.get("color").and_then(|v| v.text()) {
+        Some(c) if good_color(c) => String::from(c),
+        _ => return Err("A colour is six lowercase hex digits, such as e0a030."),
+    };
+    let Some(dimension) = value.get("dimension").and_then(|v| v.text()).and_then(dimension_of) else {
+        return Err("The dimension is none of minecraft:overworld, minecraft:the_nether and minecraft:the_end.");
+    };
+    let whole = |key: &str, low: i64, high: i64| value.get(key).and_then(|v| v.num()).filter(|&n| n >= low && n <= high);
+    let (Some(x), Some(z)) = (whole("x", -EDGE, EDGE), whole("z", -EDGE, EDGE)) else {
+        return Err("x and z must be whole numbers within the world border.");
+    };
+    let y = match value.get("y") {
+        None | Some(Value::Null) => None,
+        Some(_) => match whole("y", -2048, 2047) {
+            Some(y) => Some(y),
+            None => return Err("y must be a whole number from -2048 to 2047, or left out."),
+        },
+    };
+    Ok(Waypoint { id, name, color, dimension, x, y, z })
+}
+
+/// The waypoints of a server.
+#[unconfined]
+pub fn all(dir: &Store, server: &str) -> Vec<Waypoint> {
+    let Ok(bytes) = fs::read(file(dir, server, "json")) else {
+        return Vec::new();
+    };
+    let Some(Value::Arr(items)) = json::parse(&bytes) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items.iter() {
+        let Some(id) = item.get("id").and_then(|v| v.text()) else {
+            continue;
+        };
+        if let Ok(w) = from_value(item, String::from(id)) {
+            out.push(w);
+        }
+    }
+    out
+}
+
+fn one(out: &mut Vec<u8>, w: &Waypoint) {
+    json::raw(out, "{\"id\":");
+    json::quote(out, w.id.as_str());
+    json::raw(out, ",\"name\":");
+    json::quote(out, w.name.as_str());
+    json::raw(out, ",\"color\":");
+    json::quote(out, w.color.as_str());
+    json::raw(out, ",\"dimension\":");
+    json::quote(out, w.dimension);
+    json::raw(out, ",\"x\":");
+    json::int(out, w.x);
+    if let Some(y) = w.y {
+        json::raw(out, ",\"y\":");
+        json::int(out, y);
+    }
+    json::raw(out, ",\"z\":");
+    json::int(out, w.z);
+    json::raw(out, "}");
+}
+
+/// One waypoint as JSON.
+pub fn to_json(w: &Waypoint) -> Vec<u8> {
+    let mut out = Vec::new();
+    one(&mut out, w);
+    out
+}
+
+/// Waypoints as a JSON list, one a line or, with `line` empty, all on one. Nothing in it says who
+/// set them.
+pub fn list_json(list: &[Waypoint], line: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    json::raw(&mut out, "[");
+    for (i, w) in list.iter().enumerate() {
+        if i > 0 {
+            json::raw(&mut out, ",");
+        }
+        json::raw(&mut out, line);
+        one(&mut out, w);
+    }
+    json::raw(&mut out, line);
+    json::raw(&mut out, "]");
+    json::raw(&mut out, line);
+    out
+}
+
+impl Waypoints {
+    pub fn new() -> Waypoints {
+        Waypoints { writing: Mutex::new(()) }
+    }
+
+    /// Adds one, and gives it with its new id.
+    #[unconfined]
+    pub fn add(&self, dir: &Store, server: &str, by: &str, mut w: Waypoint, now: i64) -> Result<Waypoint, Refusal> {
+        let _writing = self.writing.lock();
+        let mut list = all(dir, server);
+        if list.len() >= MOST {
+            return Err(Refusal::Full);
+        }
+        let Some(bytes) = friends::random(5) else {
+            return Err(Refusal::Failed);
+        };
+        w.id = friends::letters(&bytes, b"abcdefghijklmnopqrstuvwxyz234567", 5, 8);
+        list.push(w.clone());
+        write(dir, server, &list, by, "add", None, Some(&w), now)?;
+        Ok(w)
+    }
+
+    /// Changes one, anyone's.
+    #[unconfined]
+    pub fn change(&self, dir: &Store, server: &str, by: &str, id: &str, mut w: Waypoint, now: i64) -> Result<Waypoint, Refusal> {
+        let _writing = self.writing.lock();
+        let mut list = all(dir, server);
+        let Some(old) = list.iter().find(|o| o.id.as_str() == id).cloned() else {
+            return Err(Refusal::NotFound);
+        };
+        w.id = String::from(id);
+        for o in list.iter_mut() {
+            if o.id.as_str() == id {
+                *o = w.clone();
+            }
+        }
+        write(dir, server, &list, by, "change", Some(&old), Some(&w), now)?;
+        Ok(w)
+    }
+
+    /// Deletes one, anyone's.
+    #[unconfined]
+    pub fn remove(&self, dir: &Store, server: &str, by: &str, id: &str, now: i64) -> Result<(), Refusal> {
+        let _writing = self.writing.lock();
+        let mut list = all(dir, server);
+        let Some(old) = list.iter().find(|o| o.id.as_str() == id).cloned() else {
+            return Err(Refusal::NotFound);
+        };
+        list.retain(|o| o.id.as_str() != id);
+        write(dir, server, &list, by, "remove", Some(&old), None, now)
+    }
+}
+
+/// Saves the list, and notes the change in the record.
+#[unconfined]
+fn write(dir: &Store, server: &str, list: &[Waypoint], by: &str, what: &str, before: Option<&Waypoint>, after: Option<&Waypoint>, now: i64) -> Result<(), Refusal> {
+    if !dir.save(&file(dir, server, "json"), &list_json(list, "\n")) {
+        return Err(Refusal::Failed);
+    }
+    let mut line = Vec::new();
+    json::raw(&mut line, "{\"at\":");
+    json::int(&mut line, now);
+    json::raw(&mut line, ",\"by\":");
+    json::quote(&mut line, by);
+    json::raw(&mut line, ",\"did\":");
+    json::quote(&mut line, what);
+    for (key, w) in [(",\"before\":", before), (",\"after\":", after)] {
+        json::raw(&mut line, key);
+        match w {
+            Some(w) => one(&mut line, w),
+            None => json::raw(&mut line, "null"),
+        }
+    }
+    json::raw(&mut line, "}\n");
+    let record = file(dir, server, "log");
+    let old = fs::read(&record).unwrap_or(Vec::new());
+    let lines: Vec<&[u8]> = old.split(|&c| c == b'\n').filter(|l| !l.is_empty()).collect();
+    let mut text: Vec<u8> = Vec::new();
+    for l in lines.iter().skip(lines.len().saturating_sub(KEPT.saturating_sub(1))) {
+        text.extend_from_slice(l);
+        text.push(b'\n');
+    }
+    text.extend_from_slice(&line);
+    // The waypoint itself is saved; a record that can't be written is only noted.
+    if !dir.save(&record, &text) {
+        crate::log::note("waypoints: the record of changes can't be written");
+    }
+    Ok(())
+}
+
+/// When a server's waypoints last changed, for the live stream: the file's length and time.
+#[unconfined]
+pub fn stamp(dir: &Store, server: &str) -> (u64, u128) {
+    match fs::metadata(file(dir, server, "json")) {
+        Ok(meta) => {
+            let time = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0);
+            (meta.len(), time)
+        }
+        Err(_) => (0, 0),
+    }
+}
+
+/// `jm-map waypoints …`: for the owner, on the server's own machine.
+#[unconfined]
+pub fn command(dir: &Store, words: &[&str]) -> i32 {
+    let server = friends::settings(dir).shown;
+    if server.is_empty() {
+        crate::log::note("No server is on the map.");
+        return 1;
+    }
+    match words {
+        ["list"] => {
+            for w in all(dir, server.as_str()) {
+                let y = w.y.map(|y| format!("{}", y)).unwrap_or(String::from("~"));
+                crate::log::tell(format!("{}  {} {} {}  {}  {}", w.id, w.x, y, w.z, w.dimension, w.name).as_str());
+            }
+            0
+        }
+        ["log"] => {
+            let text = fs::read_to_string(file(dir, server.as_str(), "log")).unwrap_or(String::new());
+            crate::log::tell(text.trim_end());
+            0
+        }
+        ["remove", id] => match Waypoints::new().remove(dir, server.as_str(), "(owner)", id, crate::clock::now()) {
+            Ok(()) => {
+                crate::log::tell("Deleted.");
+                0
+            }
+            Err(Refusal::NotFound) => {
+                crate::log::note("There is no waypoint with that id.");
+                1
+            }
+            Err(_) => {
+                crate::log::note("Can't write the waypoints.");
+                1
+            }
+        },
+        _ => {
+            crate::log::note("jm-map waypoints list|log|remove ID   the waypoints of the server on the map");
+            2
+        }
+    }
+}

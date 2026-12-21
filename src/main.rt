@@ -36,6 +36,10 @@
 //!   /api/events                      server-sent events as tiles and places change (see watch.rt)
 //!   /tiles/<folders…>/<x>,<z>.png    one tile
 //!   /thumbs/<level>/<folders…>/<x>,<z>.png   a tile of 2^level × 2^level tiles, shrunk to one
+//!   /api/waypoints                   the waypoints of the server on the map
+//!   /sign-in                         where a sign-in link from the mod leads
+//!   /api/account/…, changes to /api/waypoints/…   what the page may change, when a friend is
+//!                                    signed in there (see web.rt)
 //!   /api/contribute/v1/…             where friends' mods send what they saw, and where they are
 //!                                    (see receive.rt)
 //!   /api/local/players               where players are, for `jm-map players list` alone: it needs
@@ -45,6 +49,7 @@
 #![never_panics]
 
 /// Generated at build time by tools/embed.sh: the page and the viewer, as byte arrays.
+mod account;
 mod agenda;
 mod assets;
 mod batch;
@@ -71,6 +76,8 @@ mod swamp;
 mod thumbs;
 mod uploads;
 mod watch;
+mod waypoints;
+mod web;
 
 use std::env;
 use std::fs;
@@ -97,6 +104,7 @@ struct Config {
     thumbs: thumbs::Thumbs,
     limits: receive::Limits,
     players: Arc<players::Players>,
+    web: web::Web,
     /// What `jm-map players list` shows to be let in.
     local: String,
 }
@@ -281,6 +289,10 @@ fn route(config: &Config, path: &[u8]) -> Response {
     if path == b"/api/layers" {
         return json_response(model::layers_json(&config.map.layers()));
     }
+    if path == b"/api/waypoints" {
+        let server = friends::settings(&config.store).shown;
+        return json_response(waypoints::list_json(&waypoints::all(&config.store, server.as_str()), "\n"));
+    }
     if path == b"/api/coords" {
         let spots = match fs::read(&config.coords_file) {
             Ok(bytes) => coords::parse(&bytes),
@@ -404,7 +416,26 @@ fn handle(config: &Config, stream: TcpStream, head: Vec<u8>, rest: Vec<u8>) -> O
             encoding: header(&head, b"content-encoding"),
             chunked: header(&head, b"transfer-encoding").is_some(),
         };
-        return receive::handle(&config.store, &config.limits, &config.players, &request, rest, stream);
+        return receive::handle(&config.store, &config.limits, &config.players, &config.web.accounts, &request, rest, stream);
+    }
+    let bare_path = match target.split(|&c| c == b'?').next() {
+        Some(p) => p,
+        None => target,
+    };
+    if words.len() == 3 && web::mine(bare_path) && !(method == b"GET" && bare_path == b"/api/waypoints") && method != b"HEAD" {
+        let asked = web::Asked {
+            method,
+            path: bare_path,
+            host: header(&head, b"host"),
+            origin: header(&head, b"origin"),
+            fetch_site: header(&head, b"sec-fetch-site"),
+            content_type: header(&head, b"content-type"),
+            length: header(&head, b"content-length"),
+            encoding: header(&head, b"content-encoding"),
+            chunked: header(&head, b"transfer-encoding").is_some(),
+            cookie: header(&head, b"cookie"),
+        };
+        return config.web.handle(&config.store, &asked, rest, stream);
     }
     if words.len() == 3 && method == b"GET" && target == b"/api/local/players" {
         let asked = header(&head, b"authorization").unwrap_or(b"");
@@ -529,6 +560,7 @@ fn work(server: &Server) {
         server.working.fetch_add(1, Ordering::SeqCst);
         let order = match job {
             Job::Request(stream, head, rest) => handle(&server.config, stream, head, rest),
+            Job::Upload(stream, upload, body) if upload.kind == net::Kind::Web => server.config.web.arrive(&server.config.store, &upload, body, stream),
             Job::Upload(stream, upload, body) => {
                 let (order, new) = receive::arrive(&server.config.store, &server.config.players, &upload, body, stream);
                 if new {
@@ -724,6 +756,10 @@ fn main() {
     if words.len() == 2 && words.first().map(|w| w.as_str()) == Some("players") && words.get(1).map(|w| w.as_str()) == Some("list") {
         std::process::exit(list_players(&store));
     }
+    if words.first().map(|w| w.as_str()) == Some("waypoints") {
+        let rest: Vec<&str> = words.iter().skip(1).map(|w| w.as_str()).collect();
+        std::process::exit(waypoints::command(&store, &rest));
+    }
     if !words.is_empty() {
         std::process::exit(friends::command(&store, &words));
     }
@@ -767,6 +803,7 @@ fn main() {
             thumbs: thumbs::Thumbs::new(store.clone()),
             limits: receive::Limits::new(),
             players: Arc::new(players::Players::new()),
+            web: web::Web::new(),
             local,
         },
         net: net.clone(),

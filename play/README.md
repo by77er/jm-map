@@ -61,6 +61,25 @@ the same, so run `jm-map servers fresh NAME` then.
 | `jm-map uploads off` | refuses all uploads and empties the map; `on` brings it back |
 | `jm-map uploads pause` | refuses all uploads, but the map stays |
 
+### Players and waypoints
+
+A friend whose mod shares their location shows on the map as a dot, without a name, for as long as
+they keep sending it: it goes 20 seconds after the last. Nothing of it is written down.
+`jm-map players list` shows who is where.
+
+Friends add, change and delete waypoints on the page, after signing in with a link that their mod
+opens. Anyone can see the waypoints; any friend who is signed in may change any of them. Who did
+what is kept in a record that is never served.
+
+| Command | |
+| --- | --- |
+| `jm-map players list` | where players are, by name, as the running server knows |
+| `jm-map waypoints list` | the waypoints of the server on the map |
+| `jm-map waypoints log` | who changed which, and how, for undoing mistakes |
+| `jm-map waypoints remove ID` | deletes one |
+
+Sign-ins last 30 days. Removing a friend signs them out everywhere.
+
 None of these needs a restart. To put land from `archive` back, move its `kept` folder back into
 `land/CODE` and run `jm-map uploads on`.
 
@@ -68,7 +87,7 @@ The server writes only to its own folder, `~/.local/share/jm-map` (or `DATA_DIR`
 
 | Folder | |
 | --- | --- |
-| `uploads` | friends' keys and what they sent; nothing in it is served. Back this one up |
+| `uploads` | friends' keys, sign-ins, what they sent, and the waypoints; nothing in it is served. Back this one up |
 | `drawn`, `thumbs` | the tiles, and their thumbnails |
 | `biomes` | the biome index |
 

@@ -8,7 +8,10 @@ genrule(
     srcs = [
         "src/colors.txt",
         "//viewer",
+        "//web:account.js",
         "//web:index.html",
+        "//web:sign-in.html",
+        "//web:sign-in.js",
         "//web:style.css",
     ],
     outs = ["server/assets.rt"],
@@ -21,6 +24,9 @@ genrule(
         done
         $(location //tools:embed.sh) $@ \
             /=$(location //web:index.html) \
+            /account.js=$(location //web:account.js) \
+            /sign-in=$(location //web:sign-in.html) \
+            /sign-in.js=$(location //web:sign-in.js) \
             /style.css=$(location //web:style.css) \
             /pkg/viewer.js=$$js \
             /pkg/viewer_bg.wasm=$$wasm \

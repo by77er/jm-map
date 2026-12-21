@@ -65,6 +65,10 @@
         <span class="chev" aria-hidden="true"></span>
       </button>
       <div class="places-body">
+        <div id="account" hidden>
+          <button type="button" id="wp-add">Add waypoint</button>
+          <span class="muted account-who">Signed in as <span id="me"></span> · <button type="button" id="sign-out" class="link">Sign out</button></span>
+        </div>
         <input id="search" type="search" placeholder="Search places" autocomplete="off" spellcheck="false">
         <ul id="place-list"></ul>
       </div>
@@ -86,6 +90,7 @@
 
   <section class="panel" id="toggles" aria-label="Show on map">
     <label class="chip"><input type="checkbox" id="show-shots" checked><span class="chip-dot shot"></span>Screenshots</label>
+    <label class="chip"><input type="checkbox" id="show-waypoints" checked><span class="chip-dot waypoint"></span>Waypoints</label>
     <label class="chip"><input type="checkbox" id="show-grid" checked><span class="chip-dot grid"></span>Grid</label>
   </section>
 
@@ -104,6 +109,33 @@
   </section>
 
   <div id="info" hidden></div>
+
+  <dialog id="wp-form" class="panel">
+    <form method="dialog">
+      <h2>New waypoint</h2>
+      <label class="wp-wide">Name <input name="name" required maxlength="60" autocomplete="off"></label>
+      <div class="wp-row">
+        <label>X <input name="x" type="number" step="1" required></label>
+        <label>Y <input name="y" type="number" step="1" placeholder="any"></label>
+        <label>Z <input name="z" type="number" step="1" required></label>
+      </div>
+      <div class="wp-row">
+        <label>Dimension
+          <select name="dimension">
+            <option value="minecraft:overworld">Overworld</option>
+            <option value="minecraft:the_nether">Nether</option>
+            <option value="minecraft:the_end">End</option>
+          </select>
+        </label>
+        <label>Colour <input name="color" type="color"></label>
+      </div>
+      <p id="wp-problem" role="alert"></p>
+      <div class="pop-actions">
+        <button type="button" id="wp-cancel">Cancel</button>
+        <button value="save" class="primary">Save</button>
+      </div>
+    </form>
+  </dialog>
 
   <div id="empty" class="panel" hidden>
     <strong>Nothing explored yet</strong>
@@ -131,6 +163,7 @@
     });
   }
 
+  import '/account.js';
   import init from '/pkg/viewer.js';
   init().catch((e) => {
     const box = document.getElementById('empty');

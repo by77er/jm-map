@@ -218,7 +218,7 @@ pub fn random(n: usize) -> Option<Vec<u8>> {
 }
 
 /// `count` characters of `alphabet`, one for every `bits` bits.
-fn letters(bytes: &[u8], alphabet: &[u8], bits: u32, count: usize) -> String {
+pub fn letters(bytes: &[u8], alphabet: &[u8], bits: u32, count: usize) -> String {
     let mut out = Vec::new();
     let (mut held, mut have) = (0u32, 0u32);
     for &b in bytes {
@@ -593,6 +593,8 @@ fn help() -> i32 {
     log::note("jm-map servers fresh NAME        put what was sent of it in an archive and start again, as");
     log::note("                                 when it starts over with new land");
     log::note("jm-map players list              where players are, as the running server knows (PORT)");
+    log::note("jm-map waypoints list|log        the waypoints of the server on the map, and who changed them");
+    log::note("jm-map waypoints remove ID       deletes one");
     2
 }
 

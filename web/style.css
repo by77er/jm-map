@@ -264,3 +264,32 @@ h1 { margin: 0; font-size: 16px; font-weight: 650; letter-spacing: 0.01em; white
 #cursor-over:not(:empty) ~ #cursor-sub { display: none; }
 /* Points up, then turned towards the patch. */
 .arrow { flex: none; width: 14px; height: 14px; background: var(--accent-2); clip-path: polygon(50% 0, 100% 100%, 50% 74%, 0 100%); }
+
+/* The page that a sign-in link opens. */
+.sign-in-page { display: grid; place-items: center; min-height: 100%; }
+.sign-in-card { position: static; max-width: 26rem; padding: 1.25rem 1.5rem; }
+.sign-in-card h1 { margin: 0 0 0.5rem; font-size: 1.1rem; }
+.sign-in-card a { color: var(--accent-2); }
+#sign-in-go { padding: 8px 18px; border-radius: 9px; border: 1px solid rgba(111, 211, 122, 0.5); background: rgba(111, 211, 122, 0.22); color: var(--text); font: inherit; font-weight: 600; cursor: pointer; }
+#sign-in-go:disabled { opacity: 0.6; cursor: default; }
+
+/* Waypoints, and what friends who are signed in see. */
+.swatch.waypoint { border-radius: 2px; transform: rotate(45deg) scale(0.85); }
+.chip-dot.waypoint { background: #e0a030; border-radius: 1px; transform: rotate(45deg) scale(0.85); }
+.signed-only { display: none; }
+body.signed-in .signed-only { display: block; }
+#account { display: flex; flex-direction: column; gap: 6px; margin-bottom: 8px; }
+#wp-add { padding: 7px 10px; border-radius: 9px; border: 1px solid var(--line); background: rgba(111, 211, 122, 0.16); cursor: pointer; font-weight: 600; }
+#wp-add:hover { background: rgba(111, 211, 122, 0.26); }
+.account-who { font-size: 12px; }
+button.link { padding: 0; border: 0; background: none; color: var(--accent-2); cursor: pointer; font: inherit; }
+#wp-form { position: fixed; inset: 0; margin: auto; width: min(22rem, calc(100% - 24px)); height: fit-content; padding: 16px 18px; color: var(--text); }
+#wp-form::backdrop { background: rgba(0, 0, 0, 0.45); }
+#wp-form h2 { margin: 0 0 10px; font-size: 15px; }
+#wp-form label { display: flex; flex-direction: column; gap: 3px; font-size: 12px; color: var(--muted); flex: 1; min-width: 0; }
+#wp-form input, #wp-form select { padding: 6px 8px; border-radius: 8px; border: 1px solid var(--line); background: rgba(255, 255, 255, 0.06); color: var(--text); font: inherit; font-size: 13.5px; min-width: 0; }
+#wp-form input[type=color] { padding: 2px; height: 32px; }
+.wp-wide { margin-bottom: 8px; }
+.wp-row { display: flex; gap: 8px; margin-bottom: 8px; }
+#wp-problem { min-height: 1em; margin: 4px 0 0; font-size: 12.5px; color: #ff8a8a; }
+.pop-actions button.primary { background: rgba(111, 211, 122, 0.22); border-color: rgba(111, 211, 122, 0.5); }

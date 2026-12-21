@@ -340,6 +340,44 @@ impl Player {
     }
 }
 
+// A waypoint, as /api/waypoints and the live stream give it.
+#[derive(Deserialize, Clone)]
+struct Waypoint {
+    id: String,
+    name: String,
+    color: String,
+    dimension: String,
+    x: i64,
+    y: Option<i64>,
+    z: i64,
+}
+
+fn dim_id(dim: Dim) -> &'static str {
+    match dim {
+        Dim::Overworld => "minecraft:overworld",
+        Dim::Nether => "minecraft:the_nether",
+        _ => "minecraft:the_end",
+    }
+}
+
+// A waypoint's pin: a diamond in its colour.
+fn draw_waypoint(ctx: &CanvasRenderingContext2d, sx: f64, sy: f64, color: &str, edge: &str, d: f64, big: bool) {
+    let r = 9.0 * d * if big { 1.2 } else { 1.0 };
+    ctx.begin_path();
+    ctx.move_to(sx, sy - r);
+    ctx.line_to(sx + r, sy);
+    ctx.line_to(sx, sy + r);
+    ctx.line_to(sx - r, sy);
+    ctx.close_path();
+    shadow(ctx, true, d);
+    ctx.set_fill_style_str(color);
+    ctx.fill();
+    shadow(ctx, false, d);
+    ctx.set_line_width(2.0 * d);
+    ctx.set_stroke_style_str(edge);
+    ctx.stroke();
+}
+
 #[derive(Deserialize, Clone)]
 struct Spot {
     shot: String,
@@ -573,6 +611,8 @@ enum Kind {
     Shot,
     // The middle of a biome patch, pinned while its popup is open.
     Biome,
+    // Set by friends on the page.
+    Waypoint,
 }
 
 // Something to pin on the map: a screenshot spot, or a patch of a biome.
@@ -592,6 +632,18 @@ struct Place {
     // A longer description, for the popup.
     detail: String,
     sub: String,
+    // A waypoint's id, for changing it.
+    id: String,
+    // Whether Y means anything: a biome patch and some waypoints have none.
+    has_y: bool,
+}
+
+fn swatch_class(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Shot => "swatch spot",
+        Kind::Waypoint => "swatch waypoint",
+        Kind::Biome => "swatch",
+    }
 }
 
 // The dimension before the coordinates of a place that isn't in the one the map shows.
@@ -653,6 +705,8 @@ struct App {
     // Whether the page is about to load again, as the map just got its first land or lost its last.
     reloading: bool,
     show_spots: bool,
+    show_waypoints: bool,
+    waypoints: Vec<Waypoint>,
     show_grid: bool,
     places: Vec<Place>,
     markers: Vec<Marker>,
@@ -1443,6 +1497,7 @@ impl App {
             match p.kind {
                 Kind::Shot => draw_shot(&ctx, sx, sy, SHOT_COLOR, edge, d, big),
                 Kind::Biome => draw_shot(&ctx, sx, sy, BIOME_COLOR, edge, d, big),
+                Kind::Waypoint => draw_waypoint(&ctx, sx, sy, &p.color, edge, d, big),
             }
             self.markers.push(Marker { sx, sy, place: i });
         }
@@ -1605,6 +1660,30 @@ impl App {
                             color: SHOT_COLOR.into(),
                             detail,
                             sub: s.shot.clone(),
+                            id: String::new(),
+                            has_y: true,
+                        });
+                    }
+                }
+                if self.show_waypoints {
+                    for w in &self.waypoints {
+                        if dimension_of(&w.dimension) != dim {
+                            continue;
+                        }
+                        self.places.push(Place {
+                            kind: Kind::Waypoint,
+                            dim,
+                            at: at(w.x, w.z),
+                            over,
+                            name: w.name.clone(),
+                            x: w.x,
+                            y: w.y.unwrap_or(0),
+                            z: w.z,
+                            color: format!("#{}", w.color),
+                            detail: String::new(),
+                            sub: String::new(),
+                            id: w.id.clone(),
+                            has_y: w.y.is_some(),
                         });
                     }
                 }
@@ -1779,6 +1858,8 @@ impl App {
             y: 0,
             z,
             color: BIOME_COLOR.into(),
+            id: String::new(),
+            has_y: false,
             detail: String::new(),
             sub: format!("Middle of a patch of {} blocks", grouped(cells * 16)),
         });
@@ -1808,11 +1889,12 @@ impl App {
             let button = el("button", if Some(i) == self.selected { "place active" } else { "place" }, "");
             let _ = button.set_attribute("type", "button");
             let _ = button.set_attribute("data-i", &i.to_string());
-            let swatch = el("span", if p.kind == Kind::Shot { "swatch spot" } else { "swatch" }, "");
+            let swatch = el("span", swatch_class(p.kind), "");
             let _ = swatch.set_attribute("style", &format!("background:{}", p.color));
             let text = el("span", "place-text", "");
             let _ = text.append_child(&el("span", "place-name", &p.name));
-            let _ = text.append_child(&el("span", if p.over { "place-xyz over" } else { "place-xyz" }, &format!("{}{}, {}, {}", place_dim(p), p.x, p.y, p.z)));
+            let xyz = if p.has_y { format!("{}, {}, {}", p.x, p.y, p.z) } else { format!("{}, {}", p.x, p.z) };
+            let _ = text.append_child(&el("span", if p.over { "place-xyz over" } else { "place-xyz" }, &format!("{}{}", place_dim(p), xyz)));
             let _ = button.append_child(&swatch);
             let _ = button.append_child(&text);
             let _ = item.append_child(&button);
@@ -1850,7 +1932,7 @@ impl App {
         info.set_inner_html("");
         let p = self.places[i].clone();
         let head = el("div", "pop-head", "");
-        let swatch = el("span", if p.kind == Kind::Shot { "swatch spot" } else { "swatch" }, "");
+        let swatch = el("span", swatch_class(p.kind), "");
         let _ = swatch.set_attribute("style", &format!("background:{}", p.color));
         let close = el("button", "pop-close", "×");
         let _ = close.set_attribute("type", "button");
@@ -1862,8 +1944,8 @@ impl App {
         let _ = info.append_child(&head);
         let xyz = el("div", "pop-xyz", "");
         for (axis, v) in [("X", p.x), ("Y", p.y), ("Z", p.z)] {
-            // A biome patch has no height of its own.
-            if p.kind == Kind::Biome && axis == "Y" {
+            // A biome patch has no height of its own, nor has every waypoint.
+            if !p.has_y && axis == "Y" {
                 continue;
             }
             let part = el("span", "", "");
@@ -1890,12 +1972,27 @@ impl App {
             let _ = info.append_child(&el("div", "pop-sub", &there));
         }
         let actions = el("div", "pop-actions", "");
-        let xyz = if p.kind == Kind::Biome { format!("{} {}", p.x, p.z) } else { format!("{} {} {}", p.x, p.y, p.z) };
+        let xyz = if p.has_y { format!("{} {} {}", p.x, p.y, p.z) } else { format!("{} {}", p.x, p.z) };
         for (label, text) in [("Copy coordinates", xyz)] {
             let b = el("button", "", label);
             let _ = b.set_attribute("type", "button");
             let _ = b.set_attribute("data-copy", &text);
             let _ = actions.append_child(&b);
+        }
+        // Friends who are signed in may change any waypoint; web/account.js does that.
+        if p.kind == Kind::Waypoint {
+            if let Some(w) = self.waypoints.iter().find(|w| w.id == p.id) {
+                let edit = el("button", "signed-only", "Edit");
+                let _ = edit.set_attribute("type", "button");
+                let fields = serde_json::json!({"id": w.id, "name": w.name, "color": w.color, "dimension": w.dimension, "x": w.x, "y": w.y, "z": w.z});
+                let _ = edit.set_attribute("data-wp-edit", &fields.to_string());
+                let _ = actions.append_child(&edit);
+                let gone = el("button", "signed-only", "Delete");
+                let _ = gone.set_attribute("type", "button");
+                let _ = gone.set_attribute("data-wp-delete", &w.id);
+                let _ = gone.set_attribute("data-wp-name", &w.name);
+                let _ = actions.append_child(&gone);
+            }
         }
         let _ = info.append_child(&actions);
         info.set_hidden(false);
@@ -2575,6 +2672,12 @@ impl App {
         }
         // Only the place, as a reload always starts on the Overworld's surface. From the Nether
         // that is the matching place there.
+        // Where the middle of the map is, for a new waypoint (web/account.js).
+        if let (Some(stage), Some(layer)) = (doc().get_element_by_id("stage"), self.layers.get(self.current)) {
+            let _ = stage.set_attribute("data-x", &format!("{:.0}", self.cx.floor()));
+            let _ = stage.set_attribute("data-z", &format!("{:.0}", self.cz.floor()));
+            let _ = stage.set_attribute("data-dim", dim_id(layer.dim));
+        }
         let factor = self.portal_factor(Dim::Overworld);
         let hash = format!("#{:.0},{:.0},{:.2}", self.cx * factor, self.cz * factor, (self.scale / factor).log2());
         if hash != self.last_hash {
@@ -2723,6 +2826,8 @@ pub async fn start() -> Result<(), JsValue> {
         fit_pending: hash.is_none(),
         reloading: false,
         show_spots: true,
+        show_waypoints: true,
+        waypoints: Vec::new(),
         show_grid: true,
         places: Vec::new(),
         markers: Vec::new(),
@@ -3092,7 +3197,7 @@ pub async fn start() -> Result<(), JsValue> {
             }
         });
     }
-    for id in ["show-shots", "show-grid"] {
+    for id in ["show-shots", "show-waypoints", "show-grid"] {
         let app = app.clone();
         let input: HtmlInputElement = element(id);
         let i2 = input.clone();
@@ -3102,6 +3207,9 @@ pub async fn start() -> Result<(), JsValue> {
             let on = i2.checked();
             if id == "show-shots" {
                 a.show_spots = on;
+                a.refresh_places();
+            } else if id == "show-waypoints" {
+                a.show_waypoints = on;
                 a.refresh_places();
             } else {
                 a.show_grid = on;
@@ -3175,6 +3283,15 @@ pub async fn start() -> Result<(), JsValue> {
     }
 
     listen_live(&app);
+    {
+        let app = app.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            let Some(list) = fetch_text("/api/waypoints").await.and_then(|t| serde_json::from_str::<Vec<Waypoint>>(&t).ok()) else { return };
+            let mut a = app.borrow_mut();
+            a.waypoints = list;
+            a.refresh_places();
+        });
+    }
     start_loop(app);
     Ok(())
 }
@@ -3264,6 +3381,24 @@ fn listen_live(app: &Rc<RefCell<App>>) {
     };
     let _ = source.add_event_listener_with_callback("player", on_player.as_ref().unchecked_ref());
     on_player.forget();
+    let on_waypoints = {
+        let app = app.clone();
+        Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |e: web_sys::MessageEvent| {
+            let Some(text) = e.data().as_string() else { return };
+            let Ok(list) = serde_json::from_str::<Vec<Waypoint>>(&text) else { return };
+            let mut a = app.borrow_mut();
+            // The open popup stays open if its waypoint is still there.
+            let open = a.selected.and_then(|i| a.places.get(i)).filter(|p| p.kind == Kind::Waypoint).map(|p| p.id.clone());
+            a.waypoints = list;
+            a.refresh_places();
+            if let Some(id) = open {
+                let i = a.places.iter().position(|p| p.kind == Kind::Waypoint && p.id == id);
+                a.select(i);
+            }
+        })
+    };
+    let _ = source.add_event_listener_with_callback("waypoints", on_waypoints.as_ref().unchecked_ref());
+    on_waypoints.forget();
     // After a reconnect the server sends every marker again; one it doesn't send is gone.
     let on_open = {
         let app = app.clone();

@@ -1,0 +1,360 @@
+//! What the map's page itself may change: signing in and out, and waypoints (see account.rt and
+//! waypoints.rt). Everything readable is public; only these changes need a friend to be signed in.
+//!
+//!   GET    /api/account/me            who is signed in here: {"name":"…"}, or {} for nobody
+//!   POST   /api/account/sign-in       {"secret":"…"}: the secret of a sign-in link; sets the cookie
+//!   POST   /api/account/sign-out      {"everywhere":false}: ends this session, or all of the friend's
+//!   POST   /api/waypoints             adds one: {"name","color","dimension","x","y","z"}
+//!   PUT    /api/waypoints/<id>        changes one, anyone's
+//!   DELETE /api/waypoints/<id>        deletes one, anyone's
+//!
+//! (GET /api/waypoints, the list, is public and served with the other routes.) Changes must come
+//! from the page itself: from its own Origin, as JSON, and never from another site. The session is a
+//! cookie that scripts can't read, sent only to this site, and never logged.
+
+use std::collections::HashMap;
+use std::net::TcpStream;
+use std::sync::atomic::AtomicUsize;
+use std::sync::{Arc, Mutex};
+
+use crate::account::Accounts;
+use crate::clock;
+use crate::friends;
+use crate::friends::Friend;
+use crate::json;
+use crate::log;
+use crate::net::{Kind, Order, Seat, Then, Upload};
+use crate::receive::Bucket;
+use crate::store::Store;
+use crate::waypoints;
+use crate::waypoints::{Refusal, Waypoints};
+
+const COOKIE: &str = "__Host-session";
+/// How many bodies may be read at once.
+const MOST_READING: usize = 8;
+
+#[derive(Drop)]
+pub struct Web {
+    pub accounts: Accounts,
+    pub waypoints: Waypoints,
+    reading: Arc<AtomicUsize>,
+    asked: Mutex<HashMap<String, Bucket>>,
+}
+
+/// A request as main.rt read it.
+#[derive(Drop)]
+pub struct Asked<'a> {
+    pub method: &'a [u8],
+    pub path: &'a [u8],
+    pub host: Option<&'a [u8]>,
+    pub origin: Option<&'a [u8]>,
+    pub fetch_site: Option<&'a [u8]>,
+    pub content_type: Option<&'a [u8]>,
+    pub length: Option<&'a [u8]>,
+    pub encoding: Option<&'a [u8]>,
+    pub chunked: bool,
+    pub cookie: Option<&'a [u8]>,
+}
+
+#[derive(Drop)]
+struct Answer {
+    status: &'static str,
+    body: Vec<u8>,
+    /// A Set-Cookie value, if the session changes.
+    cookie: Option<String>,
+}
+
+fn answer(status: &'static str, body: Vec<u8>) -> Answer {
+    Answer { status, body, cookie: None }
+}
+
+fn refuse(status: &'static str, code: &str, message: &str) -> Answer {
+    let mut body = Vec::new();
+    json::raw(&mut body, "{\"error\":");
+    json::quote(&mut body, code);
+    json::raw(&mut body, ",\"message\":");
+    json::quote(&mut body, message);
+    json::raw(&mut body, "}");
+    answer(status, body)
+}
+
+/// Writes the answer, and notes it without the session or the body.
+#[unconfined]
+fn send(stream: TcpStream, what: &str, a: &Answer, then: Then) -> Order {
+    let mut out = Vec::new();
+    json::raw(&mut out, "HTTP/1.1 ");
+    json::raw(&mut out, a.status);
+    if a.status != "204 No Content" {
+        json::raw(&mut out, "\r\nContent-Type: application/json\r\nContent-Length: ");
+        json::int(&mut out, i64::try_from(a.body.len()).unwrap_or(0));
+    }
+    if let Some(cookie) = &a.cookie {
+        json::raw(&mut out, "\r\nSet-Cookie: ");
+        json::raw(&mut out, cookie.as_str());
+    }
+    json::raw(&mut out, "\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n");
+    out.extend_from_slice(&a.body);
+    log::note(format!("{} {}", a.status, what).as_str());
+    Order::Send(stream, out, then)
+}
+
+fn session_cookie(secret: &str, seconds: i64) -> String {
+    format!("{}={}; Max-Age={}; Path=/; Secure; HttpOnly; SameSite=Strict", COOKIE, secret, seconds)
+}
+
+/// The session's secret from a Cookie header.
+fn session_of(cookie: Option<&[u8]>) -> String {
+    let Some(cookie) = cookie else {
+        return String::new();
+    };
+    for part in cookie.split(|&c| c == b';') {
+        let mut part = part;
+        while let Some((&b' ', rest)) = part.split_first() {
+            part = rest;
+        }
+        if let Some(value) = part.strip_prefix(COOKIE.as_bytes()).and_then(|v| v.strip_prefix(b"=")) {
+            if let Ok(text) = std::str::from_utf8(value) {
+                return String::from(text);
+            }
+        }
+    }
+    String::new()
+}
+
+/// Whether a change comes from the page itself.
+fn same_site(asked: &Asked) -> bool {
+    if let Some(site) = asked.fetch_site {
+        if site != b"same-origin" {
+            return false;
+        }
+    }
+    let (Some(origin), Some(host)) = (asked.origin, asked.host) else {
+        return false;
+    };
+    let local = host.starts_with(b"127.0.0.1:") || host.starts_with(b"localhost:") || host == b"localhost";
+    let mut https = b"https://".to_vec();
+    https.extend_from_slice(host);
+    let mut http = b"http://".to_vec();
+    http.extend_from_slice(host);
+    origin == https.as_slice() || (local && origin == http.as_slice())
+}
+
+fn digits(b: &[u8]) -> Option<usize> {
+    if b.is_empty() || b.len() > 12 {
+        return None;
+    }
+    let mut n: usize = 0;
+    for &c in b {
+        if c < b'0' || c > b'9' {
+            return None;
+        }
+        n = n.wrapping_mul(10).wrapping_add(usize::from(c.wrapping_sub(b'0')));
+    }
+    Some(n)
+}
+
+/// What a request is, by its method and path.
+#[derive(Drop, Clone, Copy, PartialEq)]
+enum Call {
+    Me,
+    SignIn,
+    SignOut,
+    Add,
+    Change,
+    Remove,
+}
+
+fn call_of(method: &[u8], path: &[u8]) -> Option<(Call, String)> {
+    let id = path.strip_prefix(b"/api/waypoints/").and_then(|id| std::str::from_utf8(id).ok()).filter(|id| {
+        id.len() == 8 && id.bytes().all(|c| (c >= b'a' && c <= b'z') || (c >= b'2' && c <= b'7'))
+    });
+    let call = match (method, path) {
+        (b"GET", b"/api/account/me") => Call::Me,
+        (b"POST", b"/api/account/sign-in") => Call::SignIn,
+        (b"POST", b"/api/account/sign-out") => Call::SignOut,
+        (b"POST", b"/api/waypoints") => Call::Add,
+        (b"PUT", _) if id.is_some() => Call::Change,
+        (b"DELETE", _) if id.is_some() => Call::Remove,
+        _ => return None,
+    };
+    Some((call, String::from(id.unwrap_or(""))))
+}
+
+fn name_of(call: Call) -> &'static str {
+    match call {
+        Call::Me => "GET /api/account/me",
+        Call::SignIn => "POST /api/account/sign-in",
+        Call::SignOut => "POST /api/account/sign-out",
+        Call::Add => "POST /api/waypoints",
+        Call::Change => "PUT /api/waypoints/…",
+        Call::Remove => "DELETE /api/waypoints/…",
+    }
+}
+
+fn call_from(text: &str) -> Option<Call> {
+    [Call::Me, Call::SignIn, Call::SignOut, Call::Add, Call::Change, Call::Remove].into_iter().find(|&c| name_of(c) == text)
+}
+
+/// Whether the path is one of this file's.
+pub fn mine(path: &[u8]) -> bool {
+    path.starts_with(b"/api/account/") || path == b"/api/waypoints" || path.starts_with(b"/api/waypoints/")
+}
+
+impl Web {
+    pub fn new() -> Web {
+        Web { accounts: Accounts::new(), waypoints: Waypoints::new(), reading: Arc::new(AtomicUsize::new(0)), asked: Mutex::new(HashMap::new()) }
+    }
+
+    /// Takes one request of `key`, or says to wait.
+    fn take(&self, key: String, now: i64, most: i64, every: i64) -> bool {
+        let mut asked = self.asked.lock();
+        if asked.len() > 10_000 {
+            asked.clear();
+        }
+        let mut bucket = match asked.get(key.as_str()) {
+            Some(&b) => b,
+            None => Bucket::full(most, now),
+        };
+        let ok = bucket.take(now, most, every).is_none();
+        asked.insert(key, bucket);
+        ok
+    }
+
+    /// Answers a request to one of this file's paths, or has its body read first.
+    #[unconfined]
+    pub fn handle(&self, dir: &Store, asked: &Asked, start: Vec<u8>, stream: TcpStream) -> Order {
+        let Some((call, id)) = call_of(asked.method, asked.path) else {
+            let a = if asked.path == b"/api/waypoints" && asked.method == b"GET" {
+                // Served with the other routes; never here.
+                refuse("404 Not Found", "not_found", "There is nothing here.")
+            } else {
+                refuse("405 Method Not Allowed", "bad_method", "That can't be done here.")
+            };
+            return send(stream, "(account)", &a, Then::Leave);
+        };
+        let what = name_of(call);
+        let session = session_of(asked.cookie);
+        if call == Call::Me {
+            let a = match self.accounts.who(dir, session.as_str(), clock::now()) {
+                Some(f) => {
+                    let mut body = Vec::new();
+                    json::raw(&mut body, "{\"name\":");
+                    json::quote(&mut body, f.name.as_str());
+                    json::raw(&mut body, "}");
+                    answer("200 OK", body)
+                }
+                None => answer("200 OK", b"{}".to_vec()),
+            };
+            return send(stream, what, &a, Then::Close);
+        }
+        let has_body = asked.chunked || asked.length.is_some_and(|l| l != b"0");
+        let then = if has_body { Then::Leave } else { Then::Close };
+        if !same_site(asked) {
+            return send(stream, what, &refuse("403 Forbidden", "other_site", "Changes can only come from the map's own page."), then);
+        }
+        let length = match asked.length {
+            Some(l) if !asked.chunked => digits(l),
+            None if !asked.chunked => Some(0),
+            _ => None,
+        };
+        let Some(length) = length else {
+            return send(stream, what, &refuse("411 Length Required", "length_required", "The body needs a Content-Length."), then);
+        };
+        if length > waypoints::MAX_BODY {
+            return send(stream, what, &refuse("413 Content Too Large", "too_big", "The body is too large."), then);
+        }
+        if asked.encoding.is_some() {
+            return send(stream, what, &refuse("400 Bad Request", "bad_body", "Send it as plain JSON."), then);
+        }
+        let json_type = asked.content_type.is_some_and(|t| t == b"application/json" || t.starts_with(b"application/json;"));
+        if length > 0 && !json_type {
+            return send(stream, what, &refuse("403 Forbidden", "bad_type", "Send it as application/json."), then);
+        }
+        if call != Call::SignIn && self.accounts.who(dir, session.as_str(), clock::now()).is_none() {
+            return send(stream, what, &refuse("401 Unauthorized", "signed_out", "Sign in to change the map."), then);
+        }
+        if start.len() == length {
+            let a = self.act(dir, call, id.as_str(), session.as_str(), &start);
+            return send(stream, what, &a, Then::Close);
+        }
+        match Seat::take(&self.reading, MOST_READING) {
+            // What and whose travel with the body; the session stays in memory only.
+            Some(seat) => Order::Read(stream, Upload { friend: format!("{}\t{}", what, id), server: session, seat, kind: Kind::Web, gzip: false }, start, length),
+            None => send(stream, what, &refuse("429 Too Many Requests", "slow_down", "The server is busy."), Then::Leave),
+        }
+    }
+
+    /// Answers once the body has been read, or didn't come whole.
+    #[unconfined]
+    pub fn arrive(&self, dir: &Store, upload: &Upload, body: Option<Vec<u8>>, stream: TcpStream) -> Order {
+        let mut parts = upload.friend.split('\t');
+        let what = parts.next().unwrap_or("");
+        let id = parts.next().unwrap_or("");
+        let a = match (call_from(what), body) {
+            (Some(call), Some(body)) => self.act(dir, call, id, upload.server.as_str(), &body),
+            _ => refuse("408 Request Timeout", "too_slow", "The body didn't come in time."),
+        };
+        send(stream, what, &a, Then::Close)
+    }
+
+    /// Does what was asked, once all of it is here.
+    #[unconfined]
+    fn act(&self, dir: &Store, call: Call, id: &str, session: &str, body: &[u8]) -> Answer {
+        let now = clock::now();
+        if call == Call::SignIn {
+            // Links are far too long to guess; this only keeps the work small.
+            if !self.take(String::from("sign-in"), now, 30, 2000) {
+                return refuse("429 Too Many Requests", "slow_down", "Too many tries. Please wait a minute.");
+            }
+            let link = json::parse_whole(body).and_then(|v| v.get("secret").and_then(|l| l.text()).map(String::from)).unwrap_or(String::new());
+            return match self.accounts.sign_in(dir, link.as_str(), now) {
+                Some((secret, friend)) => {
+                    log::note("account: a friend signed in");
+                    let mut body = Vec::new();
+                    json::raw(&mut body, "{\"name\":");
+                    json::quote(&mut body, friend.name.as_str());
+                    json::raw(&mut body, "}");
+                    Answer { status: "200 OK", body, cookie: Some(session_cookie(secret.as_str(), crate::account::SESSION_FOR / 1000)) }
+                }
+                None => refuse("401 Unauthorized", "bad_link", "This sign-in link is used up, too old or wrong. Ask the mod for a new one."),
+            };
+        }
+        let Some(friend) = self.accounts.who(dir, session, now) else {
+            return refuse("401 Unauthorized", "signed_out", "Sign in to change the map.");
+        };
+        if call == Call::SignOut {
+            let everywhere = json::parse_whole(body).is_some_and(|v| matches!(v.get("everywhere"), Some(json::Value::Bool(true))));
+            self.accounts.sign_out(dir, session, everywhere);
+            return Answer { status: "204 No Content", body: Vec::new(), cookie: Some(session_cookie("", 0)) };
+        }
+        if !self.take(format!("{} waypoints", friend.id), now, 30, 2000) {
+            return refuse("429 Too Many Requests", "slow_down", "Too many changes. Please wait a moment.");
+        }
+        let server = friends::settings(dir).shown;
+        if server.is_empty() {
+            return refuse("404 Not Found", "no_map", "No server is on the map.");
+        }
+        let by = by_whom(&friend);
+        let done = match call {
+            Call::Add | Call::Change => match waypoints::read(body) {
+                Ok(w) if call == Call::Add => self.waypoints.add(dir, server.as_str(), by.as_str(), w, now).map(Some),
+                Ok(w) => self.waypoints.change(dir, server.as_str(), by.as_str(), id, w, now).map(Some),
+                Err(why) => return refuse("400 Bad Request", "bad_body", why),
+            },
+            _ => self.waypoints.remove(dir, server.as_str(), by.as_str(), id, now).map(|_| None),
+        };
+        match done {
+            Ok(Some(w)) => answer(if call == Call::Add { "201 Created" } else { "200 OK" }, waypoints::to_json(&w)),
+            Ok(None) => answer("204 No Content", Vec::new()),
+            Err(Refusal::NotFound) => refuse("404 Not Found", "not_found", "That waypoint is gone."),
+            Err(Refusal::Full) => refuse("409 Conflict", "full", "The map has as many waypoints as it can hold."),
+            Err(Refusal::Bad(why)) => refuse("400 Bad Request", "bad_body", why),
+            Err(Refusal::Failed) => refuse("500 Internal Server Error", "failed", "The waypoints can't be written."),
+        }
+    }
+}
+
+/// Who changed something, for the private record.
+fn by_whom(friend: &Friend) -> String {
+    format!("{} {}", friend.id, friend.name)
+}

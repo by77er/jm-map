@@ -7,7 +7,8 @@ A live web map of a Minecraft server or Realm, drawn from what its players see. 
 - Caves and the Nether in slices of 16 blocks of height
 - One dimension laid over the other, at the Nether's 1:8 scale
 - Biome names on hover, in the caves too, and a search for the nearest one
-- Places logged from screenshots
+- Places logged from screenshots, and waypoints that friends set on the page
+- Where players are, moving smoothly, without names
 - Updates by itself while someone plays, and works on phones
 
 ## How it works
@@ -18,7 +19,9 @@ the mod in each player's game ──> server (Rattle) ──> viewer (Rust, WebA
 
 The map starts empty and fills in as players explore. Each of them has the Fabric mod in
 [mod/](mod/README.md), which sends the land they see. That takes a key, and only land of servers and
-Realms on the map's list is taken.
+Realms on the map's list is taken. The mod can also share where its player is, skip land the
+server already has, and open a link that signs its player in on the page, to change waypoints.
+Looking at the map needs no sign-in.
 
 The server draws the tiles, makes the thumbnails and the biome index, and tells open maps when a tile
 changes. The page and the viewer are built into it, so it ships as a single binary.

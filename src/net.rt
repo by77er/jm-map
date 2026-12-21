@@ -86,6 +86,8 @@ pub enum Kind {
     Place,
     /// Which layers the server already has.
     Have,
+    /// A change from the map's page (web.rt).
+    Web,
 }
 
 /// What a worker is asked.

@@ -1,0 +1,182 @@
+//! Signing in on the map's page, so that friends can change waypoints there: map-mod's PROTOCOL.md,
+//! "Sign-in links". Reading the map needs nobody to sign in; only changes do.
+//!
+//! A friend's mod asks for a link with their key. Its secret works once, for 5 minutes, and is kept
+//! only as a hash, in memory. Opening it signs that browser in: it gets a session, a cookie that the
+//! server keeps only the hash of, in uploads/sessions, for 30 days. It ends sooner on signing out,
+//! or when the friend is removed.
+//!
+//! Plain functions that know nothing of HTTP; web.rt does that. Neither secret is ever logged.
+
+use std::fs;
+use std::sync::Mutex;
+
+use crate::friends;
+use crate::friends::Friend;
+use crate::sha256;
+use crate::store::Store;
+
+/// How long a link works, and a session lasts, in milliseconds.
+pub const LINK_FOR: i64 = 300_000;
+pub const SESSION_FOR: i64 = 30 * 24 * 3600 * 1000;
+/// The most sessions a friend has at once; the oldest goes.
+const MOST_SESSIONS: usize = 10;
+const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+#[derive(Drop, Clone)]
+struct Link {
+    hash: String,
+    friend: String,
+    until: i64,
+}
+
+#[derive(Drop)]
+pub struct Accounts {
+    links: Mutex<Vec<Link>>,
+    /// Sessions change one at a time.
+    writing: Mutex<()>,
+}
+
+#[derive(Drop, Clone)]
+struct Session {
+    hash: String,
+    friend: String,
+    until: i64,
+}
+
+/// A new secret: 32 random bytes, as 43 characters of base64url.
+#[unconfined]
+fn secret() -> Option<String> {
+    Some(friends::letters(&friends::random(32)?, ALPHABET, 6, 43))
+}
+
+fn hash_of(secret: &str) -> String {
+    sha256::hex(&sha256::hash(secret.as_bytes()))
+}
+
+/// Whether text could be a secret: 43 characters of base64url.
+pub fn well_formed(secret: &str) -> bool {
+    secret.len() == 43 && secret.bytes().all(|c| ALPHABET.contains(&c))
+}
+
+fn number(text: &str) -> Option<i64> {
+    if text.is_empty() || text.len() > 15 {
+        return None;
+    }
+    let mut n: i64 = 0;
+    for c in text.bytes() {
+        if c < b'0' || c > b'9' {
+            return None;
+        }
+        n = n.wrapping_mul(10).wrapping_add(i64::from(c.wrapping_sub(b'0')));
+    }
+    Some(n)
+}
+
+#[unconfined]
+fn sessions(dir: &Store) -> Vec<Session> {
+    let mut out = Vec::new();
+    let Ok(text) = fs::read_to_string(dir.join("sessions")) else {
+        return out;
+    };
+    for line in text.lines() {
+        let parts: Vec<&str> = line.split('\t').collect();
+        if let (Some(hash), Some(friend), Some(until)) = (parts.first(), parts.get(1), parts.get(2)) {
+            if let Some(until) = number(until) {
+                out.push(Session { hash: String::from(*hash), friend: String::from(*friend), until });
+            }
+        }
+    }
+    out
+}
+
+#[unconfined]
+fn save(dir: &Store, all: &[Session]) -> bool {
+    let mut text = String::new();
+    for s in all.iter() {
+        text.push_str(format!("{}\t{}\t{}\n", s.hash, s.friend, s.until).as_str());
+    }
+    dir.save(&dir.join("sessions"), text.as_bytes())
+}
+
+impl Accounts {
+    pub fn new() -> Accounts {
+        Accounts { links: Mutex::new(Vec::new()), writing: Mutex::new(()) }
+    }
+
+    /// A new link's secret for a friend, which ends any earlier one of theirs.
+    #[unconfined]
+    pub fn new_link(&self, friend: &str, now: i64) -> Option<String> {
+        let secret = secret()?;
+        let mut links = self.links.lock();
+        links.retain(|l| l.friend.as_str() != friend && l.until > now);
+        links.push(Link { hash: hash_of(secret.as_str()), friend: String::from(friend), until: now.saturating_add(LINK_FOR) });
+        Some(secret)
+    }
+
+    /// Uses a link: gives the new session's secret, and who signed in. `None` if the link is used
+    /// up, too old, wrong, or its friend was removed.
+    #[unconfined]
+    pub fn sign_in(&self, dir: &Store, link: &str, now: i64) -> Option<(String, Friend)> {
+        if !well_formed(link) {
+            return None;
+        }
+        let hash = hash_of(link);
+        let friend = {
+            let mut links = self.links.lock();
+            let found = links.iter().find(|l| sha256::same(l.hash.as_bytes(), hash.as_bytes()))?.clone();
+            links.retain(|l| l.hash != found.hash);
+            if found.until <= now {
+                return None;
+            }
+            found.friend
+        };
+        let who = friends::list(dir).into_iter().find(|f| f.active && f.id == friend)?;
+        let session = secret()?;
+        let _writing = self.writing.lock();
+        let mut all = sessions(dir);
+        all.retain(|s| s.until > now);
+        let theirs = all.iter().filter(|s| s.friend == friend).count();
+        if theirs >= MOST_SESSIONS {
+            let oldest = all.iter().filter(|s| s.friend == friend).map(|s| s.until).min().unwrap_or(0);
+            let mut dropped = false;
+            all.retain(|s| {
+                let go = !dropped && s.friend == friend && s.until == oldest;
+                dropped = dropped || go;
+                !go
+            });
+        }
+        all.push(Session { hash: hash_of(session.as_str()), friend, until: now.saturating_add(SESSION_FOR) });
+        if !save(dir, &all) {
+            return None;
+        }
+        Some((session, who))
+    }
+
+    /// Who a session's secret belongs to, while it lasts and the friend isn't removed.
+    #[unconfined]
+    pub fn who(&self, dir: &Store, session: &str, now: i64) -> Option<Friend> {
+        if !well_formed(session) {
+            return None;
+        }
+        let hash = hash_of(session);
+        let found = sessions(dir).into_iter().find(|s| sha256::same(s.hash.as_bytes(), hash.as_bytes()) && s.until > now)?;
+        friends::list(dir).into_iter().find(|f| f.active && f.id == found.friend)
+    }
+
+    /// Ends a session, or with `everywhere`, all of its friend's.
+    #[unconfined]
+    pub fn sign_out(&self, dir: &Store, session: &str, everywhere: bool) -> bool {
+        if !well_formed(session) {
+            return false;
+        }
+        let hash = hash_of(session);
+        let _writing = self.writing.lock();
+        let mut all = sessions(dir);
+        let Some(friend) = all.iter().find(|s| sha256::same(s.hash.as_bytes(), hash.as_bytes())).map(|s| s.friend.clone()) else {
+            return false;
+        };
+        all.retain(|s| if everywhere { s.friend != friend } else { s.hash != hash });
+        save(dir, &all)
+    }
+}
