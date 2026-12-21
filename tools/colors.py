@@ -3,43 +3,46 @@
 
 Usage: tools/colors.py <map-mod>/shared/colors.json > src/colors.txt
 
-The colours are averages of the game's textures, which map-mod exports. A few blocks are changed to
-what JourneyMap paints them as, measured from its tiles, so that uploaded land meets its tiles
-without a seam."""
+The colours are plain averages of the game's textures, rounded down, which map-mod exports.
+JourneyMap starts from the same ones, so uploaded land meets its tiles without a seam."""
 import json
 import sys
 
-# Measured from JourneyMap 6.0.12's tiles.
-MEASURED = {
-    "oak_log": "907346",
-    "birch_log": "c0b286",
-    # It multiplies these leaves by their fixed tint twice.
-    "birch_leaves": "21370e",
-    "spruce_leaves": "132f13",
-}
-# It paints leaves darker than their texture.
-LEAVES = 0.8
+# It multiplies these leaves by their fixed tint twice.
+TWICE = {"birch_leaves": "80a755", "spruce_leaves": "619961"}
+
+
+def parts(color):
+    return [int(color[i:i + 2], 16) for i in (0, 2, 4)]
+
+
+def times(color, tint):
+    """One colour times another, to the nearest whole number."""
+    return "".join(f"{(a * b * 2 + 255) // 510:02x}" for a, b in zip(parts(color), parts(tint)))
 
 
 def differs(a, b):
     """Whether two colours, with their tints, look different."""
-    if b is None or a[6:] != b[6:]:
-        return True
-    return max(abs(int(a[i:i + 2], 16) - int(b[i:i + 2], 16)) for i in (0, 2, 4)) > 6
+    return b is None or a[6:] != b[6:] or any(abs(x - y) > 1 for x, y in zip(parts(a), parts(b)))
 
 
 data = json.load(open(sys.argv[1]))
-blocks = data["blocks"]
 letters = {"grass": " g", "foliage": " f", "dry_foliage": " d"}
 out = {}
-for state, b in blocks.items():
+for state, b in data["blocks"].items():
     name = state.removeprefix("minecraft:")
-    color = b["color"]
     plain = name.split("[")[0]
-    if plain.endswith("_leaves"):
-        color = "".join(f"{int(int(color[i:i + 2], 16) * LEAVES):02x}" for i in (0, 2, 4))
-    if name == plain or plain.endswith("_leaves"):
-        color = MEASURED.get(plain, color)
+    color = b["color"]
+    if plain in TWICE:
+        if "fixed" in b:
+            color = times(times(color, TWICE[plain]), TWICE[plain])
+        else:
+            color = times(color, TWICE[plain])
+    elif "fixed" in b:
+        color = times(color, b["fixed"])
+    elif plain.endswith("_leaves") and b.get("tint") == "foliage":
+        # 0.8, which is what it gives leaves that the biome colours.
+        color = times(color, "cccccc")
     out[name] = color + letters.get(b.get("tint"), "")
 for name in sorted(out):
     # A state that looks like its plain name needs no line.

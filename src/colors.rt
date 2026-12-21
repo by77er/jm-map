@@ -109,6 +109,11 @@ impl Paint {
         };
         let [r, g, b] = self.color;
         let [tr, tg, tb] = tint;
-        [r.wrapping_mul(tr) / 255, g.wrapping_mul(tg) / 255, b.wrapping_mul(tb) / 255]
+        // To the nearest whole number, as JourneyMap does.
+        [
+            r.wrapping_mul(tr).wrapping_add(127) / 255,
+            g.wrapping_mul(tg).wrapping_add(127) / 255,
+            b.wrapping_mul(tb).wrapping_add(127) / 255,
+        ]
     }
 }
