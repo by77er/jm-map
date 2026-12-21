@@ -745,8 +745,10 @@ struct App {
     // The view left by the last switch between dimensions, and the one arrived at, to go back to
     // exactly if nothing moved in between.
     switched: Option<(Dim, [f64; 3], [f64; 3])>,
-    // Players' markers, by an id that names nobody.
+    // Players' markers, by an id that changes with each start of the server.
     players: HashMap<String, Player>,
+    // Friends' faces by name, as they load; a name without one keeps a plain marker.
+    faces: HashMap<String, HtmlImageElement>,
     // Whether a marker moved in the last frame, so that the frame after the move gets drawn too.
     players_moved: bool,
 }
@@ -1002,6 +1004,18 @@ fn shadow(ctx: &CanvasRenderingContext2d, on: bool, d: f64) {
 }
 
 // A round yellow badge with a camera on it, centred on (sx, sy).
+// A player's name above their marker.
+fn name_tag(ctx: &CanvasRenderingContext2d, name: &str, x: f64, y: f64, d: f64) {
+    ctx.set_font(&format!("600 {}px ui-sans-serif, system-ui, sans-serif", (12.0 * d).round()));
+    ctx.set_text_baseline("middle");
+    ctx.set_text_align("center");
+    ctx.set_line_width(3.0 * d);
+    ctx.set_stroke_style_str("rgba(16,18,25,0.85)");
+    let _ = ctx.stroke_text(name, x, y);
+    ctx.set_fill_style_str("#f3f5fa");
+    let _ = ctx.fill_text(name, x, y);
+}
+
 fn draw_shot(ctx: &CanvasRenderingContext2d, sx: f64, sy: f64, color: &str, edge: &str, d: f64, big: bool) {
     let r = 8.0 * d * if big { 1.2 } else { 1.0 };
     ctx.begin_path();
@@ -1525,7 +1539,7 @@ impl App {
     }
 
     // Players' markers in the dimension on show: a dot with a point for the way they face, and the
-    // name for signed-in viewers.
+    // friend's name.
     fn draw_players(&self) {
         let (w, h) = self.size();
         let d = dpr();
@@ -1550,6 +1564,31 @@ impl App {
             // 0 is south and 90 west: on the map, south is down.
             let a = yaw.to_radians();
             let (dx, dy) = (-a.sin(), a.cos());
+            let face = p.name.as_ref().and_then(|n| self.faces.get(n)).filter(|img| img.complete() && img.natural_width() > 0);
+            if let Some(img) = face {
+                // The face, pixel for pixel, in a thin frame, with a small arrow beyond it for the heading.
+                let half = 10.0 * d;
+                let tip = half * 1.42 + 7.0 * d;
+                let base = half * 1.42 + 1.0 * d;
+                shadow(ctx, true, d);
+                ctx.begin_path();
+                ctx.move_to(sx + dx * tip, sy + dy * tip);
+                ctx.line_to(sx + dx * base - dy * 5.0 * d, sy + dy * base + dx * 5.0 * d);
+                ctx.line_to(sx + dx * base + dy * 5.0 * d, sy + dy * base - dx * 5.0 * d);
+                ctx.close_path();
+                ctx.set_fill_style_str(PLAYER_COLOR);
+                ctx.fill();
+                ctx.set_fill_style_str(EDGE);
+                ctx.fill_rect(sx - half - 2.0 * d, sy - half - 2.0 * d, 2.0 * half + 4.0 * d, 2.0 * half + 4.0 * d);
+                shadow(ctx, false, d);
+                ctx.set_image_smoothing_enabled(false);
+                let _ = ctx.draw_image_with_html_image_element_and_dw_and_dh(img, sx - half, sy - half, 2.0 * half, 2.0 * half);
+                if let Some(name) = &p.name {
+                    name_tag(ctx, name, sx, sy - half - 12.0 * d, d);
+                }
+                ctx.restore();
+                continue;
+            }
             let (r, tip) = (7.0 * d, 15.0 * d);
             shadow(ctx, true, d);
             ctx.begin_path();
@@ -1569,15 +1608,7 @@ impl App {
             ctx.set_fill_style_str(PLAYER_COLOR);
             ctx.fill();
             if let Some(name) = &p.name {
-                ctx.set_font(&format!("600 {}px ui-sans-serif, system-ui, sans-serif", (12.0 * d).round()));
-                ctx.set_text_baseline("middle");
-                ctx.set_text_align("center");
-                let y = sy - r - 12.0 * d;
-                ctx.set_line_width(3.0 * d);
-                ctx.set_stroke_style_str("rgba(16,18,25,0.85)");
-                let _ = ctx.stroke_text(name, sx, y);
-                ctx.set_fill_style_str("#f3f5fa");
-                let _ = ctx.fill_text(name, sx, y);
+                name_tag(ctx, name, sx, sy - r - 12.0 * d, d);
             }
             ctx.restore();
         }
@@ -2854,6 +2885,7 @@ pub async fn start() -> Result<(), JsValue> {
         last_slice: HashMap::new(),
         switched: None,
         players: HashMap::new(),
+        faces: HashMap::new(),
         players_moved: false,
         loading_shown: false,
     }));
@@ -3376,7 +3408,20 @@ fn listen_live(app: &Rc<RefCell<App>>) {
         Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |e: web_sys::MessageEvent| {
             let Some(text) = e.data().as_string() else { return };
             let Ok(event) = serde_json::from_str::<PlayerEvent>(&text) else { return };
+            let name = event.name.clone();
             app.borrow_mut().player_changed(event);
+            // A friend's face is asked for once; until it has come, or if there is none, the marker is plain.
+            let Some(name) = name else { return };
+            if app.borrow().faces.contains_key(&name) {
+                return;
+            }
+            let Ok(img) = HtmlImageElement::new() else { return };
+            let a = app.clone();
+            let loaded = Closure::<dyn FnMut()>::new(move || a.borrow_mut().dirty = true);
+            img.set_onload(Some(loaded.as_ref().unchecked_ref()));
+            loaded.forget();
+            img.set_src(&format!("/api/face/{}.png", js_sys::encode_uri_component(&name)));
+            app.borrow_mut().faces.insert(name, img);
         })
     };
     let _ = source.add_event_listener_with_callback("player", on_player.as_ref().unchecked_ref());

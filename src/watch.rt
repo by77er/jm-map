@@ -8,7 +8,7 @@
 //!   event: player  data: {"id":"…","dimension":"minecraft:…","x":X,"y":Y,"z":Z,"yaw":DEGREES}
 //!                  where a player is now; or {"id":"…","gone":true} once it no longer counts
 //!
-//! Markers are for everybody, without names. A player's marker goes out at most once a second, and
+//! Markers are for everybody, with the friend's name from the friends list. A player's marker goes out at most once a second, and
 //! only when it moved. A new stream gets all markers at once.
 //!
 //! The drawers tell the map which tiles they changed, so nothing goes looking for those. One thread,
@@ -59,7 +59,8 @@ fn event(out: &mut Vec<u8>, tile: &Tile, when: i64, gone: bool) {
     json::raw(out, if gone { ",\"gone\":true}\n\n" } else { "}\n\n" });
 }
 
-/// One marker as an event. Names are only for signed-in viewers.
+/// One marker as an event, with the name that the friends list has for the friend: never one that the
+/// mod sent, so nobody can pose as someone else.
 fn player(out: &mut Vec<u8>, id: &str, m: &Marker, name: Option<&str>) {
     json::raw(out, "event: player\ndata: {\"id\":");
     json::quote(out, id);
@@ -95,22 +96,29 @@ fn on_the_map(players: &Players, dir: &Store) -> Vec<Marker> {
 #[unconfined]
 pub fn players_now(players: &Players, dir: &Store) -> Vec<u8> {
     let mut out = Vec::new();
+    let friends = friends::list(dir);
     for m in on_the_map(players, dir) {
-        player(&mut out, players.id_of(m.friend.as_str()).as_str(), &m, None);
+        player(&mut out, players.id_of(m.friend.as_str()).as_str(), &m, name_of(&friends, m.friend.as_str()));
     }
     out
 }
 
+fn name_of<'a>(friends: &'a [friends::Friend], id: &str) -> Option<&'a str> {
+    friends.iter().find(|f| f.id.as_str() == id).map(|f| f.name.as_str())
+}
+
 /// What changed of where players are since `before`.
-fn players_changed(players: &Players, before: &[Marker], after: &[Marker]) -> Vec<u8> {
+#[unconfined]
+fn players_changed(players: &Players, dir: &Store, before: &[Marker], after: &[Marker]) -> Vec<u8> {
     let mut out = Vec::new();
+    let friends = friends::list(dir);
     for m in after {
         let moved = match before.iter().find(|o| o.friend == m.friend) {
             Some(o) => o.server != m.server || o.place.dimension != m.place.dimension || o.place.x != m.place.x || o.place.y != m.place.y || o.place.z != m.place.z || o.place.yaw != m.place.yaw,
             None => true,
         };
         if moved {
-            player(&mut out, players.id_of(m.friend.as_str()).as_str(), m, None);
+            player(&mut out, players.id_of(m.friend.as_str()).as_str(), m, name_of(&friends, m.friend.as_str()));
         }
     }
     for o in before {
@@ -133,7 +141,7 @@ pub fn run(map: Map, coords: PathBuf, areas: PathBuf, net: Arc<Net>, players: Ar
         let news = map.take_news();
         // Kept up to date while nobody watches, so that a new stream starts from what is so now.
         let now_markers = on_the_map(&players, &dir);
-        let moved = players_changed(&players, &markers, &now_markers);
+        let moved = players_changed(&players, &dir, &markers, &now_markers);
         markers = now_markers;
         if net.streams.load(Ordering::SeqCst) == 0 {
             let server = crate::friends::settings(&dir).shown;

@@ -8,7 +8,7 @@ A live web map of a Minecraft server or Realm, drawn from what its players see. 
 - One dimension laid over the other, at the Nether's 1:8 scale
 - Biome names on hover, in the caves too, and a search for the nearest one
 - Places logged from screenshots, and waypoints that friends set on the page
-- Where players are, moving smoothly, without names
+- Where players are, by name and face, moving smoothly
 - Updates by itself while someone plays, and works on phones
 
 ## How it works

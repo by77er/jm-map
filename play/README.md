@@ -63,9 +63,15 @@ the same, so run `jm-map servers fresh NAME` then.
 
 ### Players and waypoints
 
-A friend whose mod shares their location shows on the map as a dot, without a name, for as long as
-they keep sending it: it goes 20 seconds after the last. Nothing of it is written down.
-`jm-map players list` shows who is where.
+A friend whose mod shares their location shows on the map with their name from the friends list and
+the face of their Minecraft skin, for as long as they keep sending it: it goes 20 seconds after the
+last. Nothing of it is written down. `jm-map players list` shows who is where.
+
+So a friend's name on the list should be their Minecraft name. `play/faces.py` fetches the faces
+from Mojang into `faces` in the folder below; the map never sends visitors there. `always-on.sh`
+runs it every hour, and it fetches a face again after a day. `play/faces.py check NAME` says whether
+a name is a Minecraft player's, and `play/faces.py set NAME UUID` fixes whose face it is. A friend's
+UUID is looked up once and kept, so their face stays theirs if the name is later someone else's.
 
 Friends add, change and delete waypoints on the page, after signing in with a link that their mod
 opens. Anyone can see the waypoints; any friend who is signed in may change any of them. Who did
@@ -87,8 +93,9 @@ The server writes only to its own folder, `~/.local/share/jm-map` (or `DATA_DIR`
 
 | Folder | |
 | --- | --- |
-| `uploads` | friends' keys, sign-ins, what they sent, and the waypoints; nothing in it is served. Back this one up |
+| `uploads` | friends' keys and Minecraft UUIDs, sign-ins, what they sent, and the waypoints; nothing in it is served. Back this one up |
 | `drawn`, `thumbs` | the tiles, and their thumbnails |
+| `faces` | friends' faces, which `play/faces.py` fetches |
 | `biomes` | the biome index |
 
 All but `uploads` is made again if deleted. Only `src/store.rt` may write (`dev/only_store_writes.sh`

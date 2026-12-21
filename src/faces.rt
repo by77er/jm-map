@@ -1,0 +1,27 @@
+//! Friends' faces, for the map's player markers: /api/face/<name>.png. play/faces.py fetches them
+//! from Mojang and leaves them in DATA_DIR/faces/<friend id>.png, as 8x8 pictures; the server only
+//! serves them, by the name on the friends list. Visitors of the map never contact Mojang.
+
+use std::fs;
+
+use crate::friends;
+use crate::store::Store;
+
+/// A face is far smaller than this.
+const MOST: usize = 4096;
+
+/// The face of the friend of this name (a Minecraft name, then ".png"), if there is one.
+#[unconfined]
+pub fn face(dir: &Store, file: &[u8]) -> Option<Vec<u8>> {
+    let name = file.strip_suffix(b".png")?;
+    if name.is_empty() || name.len() > 16 || !name.iter().all(|&c| c.is_ascii_alphanumeric() || c == b'_') {
+        return None;
+    }
+    let friend = friends::list(dir).into_iter().find(|f| f.active && f.name.as_bytes() == name)?;
+    let path = dir.root().join("faces").join(format!("{}.png", friend.id).as_str());
+    let bytes = fs::read(path).ok()?;
+    if bytes.len() > MOST || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return None;
+    }
+    Some(bytes)
+}

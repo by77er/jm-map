@@ -37,6 +37,7 @@
 //!   /tiles/<folders…>/<x>,<z>.png    one tile
 //!   /thumbs/<level>/<folders…>/<x>,<z>.png   a tile of 2^level × 2^level tiles, shrunk to one
 //!   /api/waypoints                   the waypoints of the server on the map
+//!   /api/face/<name>.png             a friend's face, for their marker (see faces.rt)
 //!   /sign-in                         where a sign-in link from the mod leads
 //!   /api/account/…, changes to /api/waypoints/…   what the page may change, when a friend is
 //!                                    signed in there (see web.rt)
@@ -58,6 +59,7 @@ mod clock;
 mod colors;
 mod coords;
 mod draw;
+mod faces;
 mod friends;
 mod gzip;
 mod have;
@@ -288,6 +290,12 @@ fn route(config: &Config, path: &[u8]) -> Response {
     }
     if path == b"/api/layers" {
         return json_response(model::layers_json(&config.map.layers()));
+    }
+    if let Some(name) = after(path, b"/api/face/") {
+        return match faces::face(&config.store, name) {
+            Some(body) => Response { status: "200 OK", content_type: "image/png", cache: "public, max-age=3600", body },
+            None => text("404 Not Found", "not found"),
+        };
     }
     if path == b"/api/waypoints" {
         let server = friends::settings(&config.store).shown;
