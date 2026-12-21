@@ -81,7 +81,8 @@ public final class SharedMapMod implements ClientModInitializer {
    * land from the next world must not get the last one's name.
    */
   private Optional<WorldCode> recording() {
-    return courier.status().collecting().filter(c -> world.isPresent() && c.equals(world.get()));
+    Optional<WorldCode> collecting = courier.status().collecting();
+    return collecting.equals(world) ? collecting : Optional.empty();
   }
 
   /** Looked at every tick, as there is no event that comes both on time and always. */

@@ -1,0 +1,61 @@
+load("@rules_fabric//:defs.bzl", "fabric_mod")
+load("//mod:java.bzl", "JAVACOPTS", "PLUGINS")
+load("//mod:version.bzl", "VERSION")
+load(":games.bzl", "game_test")
+
+# A second mod, only for the tests, that plays the game and checks what arrives.
+fabric_mod(
+    name = "tests",
+    testonly = True,
+    srcs = glob(["java/**/*.java"]),
+    embed = ["//mod:testkit"],
+    game = "@minecraft_oldest",
+    javacopts = JAVACOPTS,
+    manifest = "resources/fabric.mod.json",
+    plugins = PLUGINS,
+    resource_strip_prefix = "resources",
+    resources = ["resources/sharedmap-tests.mixins.json"],
+    version = VERSION,
+    deps = [
+        "//mod:core",
+        "//mod:game",
+        "//mod:mod_menu_api",
+        "@jspecify//jar",
+        "@minecraft_oldest//:gametest",
+    ],
+)
+
+filegroup(
+    name = "java",
+    srcs = glob(["java/**/*.java"]),
+    visibility = ["//mod:__pkg__"],
+)
+
+GAMES = {
+    "newest": "@minecraft_newest",
+    "oldest": "@minecraft_oldest",
+}
+
+SCENARIOS = [
+    "basics",
+    "caves",
+    "leaving",
+    "worlds",
+]
+
+[game_test(
+    name = scenario + "_on_" + version,
+    game = game,
+    scenario = scenario,
+) for version, game in GAMES.items() for scenario in SCENARIOS]
+
+# A weak computer: two cores, and 2 GB for the game.
+game_test(
+    name = "worlds_on_a_weak_computer",
+    game = "@minecraft_newest",
+    jvm_flags = [
+        "-Xmx2G",
+        "-XX:ActiveProcessorCount=2",
+    ],
+    scenario = "worlds",
+)

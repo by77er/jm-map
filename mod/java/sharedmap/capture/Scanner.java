@@ -81,16 +81,19 @@ public final class Scanner implements AutoCloseable {
   }
 
   /**
-   * Has the classes that the game thread uses ready, so that the first copy doesn't cost a frame.
+   * Has the classes that the game thread uses ready. Fabric takes a millisecond or so to load each,
+   * and the first copy would otherwise wait for all of them in the middle of a frame.
    */
   private static void loadClasses() {
-    for (Class<?> c : List.of(Snapshot.class, Job.Surface.class, Job.Caves.class)) {
+    for (Class<?> c :
+        List.of(Snapshot.class, CaveCopies.class, Job.Surface.class, Job.Caves.class)) {
       try {
         Class.forName(c.getName());
       } catch (ClassNotFoundException e) {
         throw new IllegalStateException("it is right here", e);
       }
     }
+    Capture.loadCollections();
   }
 
   /** One chunk that can't be recorded never stops the rest. */

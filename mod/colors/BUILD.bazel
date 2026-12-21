@@ -1,0 +1,45 @@
+load("@rules_java//java:java_binary.bzl", "java_binary")
+load("//mod:java.bzl", "junit_test", "strict_java_library")
+
+# The colours the map draws with, worked out from the game's own files:
+#   bazel build //mod/colors:table
+strict_java_library(
+    name = "colors",
+    srcs = glob(["java/**/*.java"]),
+    deps = [
+        "@minecraft_newest//:minecraft",
+        "@minecraft_newest//lib:gson",
+    ],
+)
+
+java_binary(
+    name = "make_table",
+    main_class = "sharedmap.colors.ColorTable",
+    runtime_deps = [":colors"],
+)
+
+genrule(
+    name = "table",
+    outs = ["colors.json"],
+    cmd = "$(execpath :make_table) $@ > $@.log 2>&1 || (cat $@.log >&2; exit 1)",
+    message = "Averaging the game's colours",
+    tools = [":make_table"],
+    visibility = ["//visibility:public"],
+)
+
+junit_test(
+    name = "color_table_test",
+    srcs = ["javatests/sharedmap/colors/ColorTableTest.java"],
+    data = [":colors.json"],
+    jvm_flags = ["-Dcolors=$(rootpath :colors.json)"],
+    deps = [
+        ":colors",
+        "@minecraft_newest//lib:gson",
+    ],
+)
+
+filegroup(
+    name = "java",
+    srcs = glob(["**/*.java"]),
+    visibility = ["//mod:__pkg__"],
+)

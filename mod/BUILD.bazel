@@ -8,6 +8,7 @@ package(default_visibility = ["//visibility:private"])
 # The format, the queue and the uploads. Knows nothing of Minecraft or Fabric.
 strict_java_library(
     name = "core",
+    visibility = ["//mod:__subpackages__"],
     srcs = glob([
         "java/sharedmap/format/*.java",
         "java/sharedmap/threads/*.java",
@@ -21,11 +22,15 @@ strict_java_library(
 
 formatted(
     name = "formatted",
-    srcs = glob(["**/*.java"]),
+    srcs = glob(["**/*.java"]) + [
+        "//mod/colors:java",
+        "//mod/gametests:java",
+    ],
 )
 
 strict_java_library(
     name = "testkit",
+    visibility = ["//mod:__subpackages__"],
     testonly = True,
     srcs = glob(["javatests/sharedmap/testkit/*.java"]) + ["javatests/sharedmap/upload/QuickTiming.java"],
     deps = [":core"],
@@ -50,6 +55,7 @@ strict_java_library(
 # What reads the game. Compiled against the oldest version that works.
 strict_java_library(
     name = "game",
+    visibility = ["//mod:__subpackages__"],
     srcs = glob([
         "java/sharedmap/capture/*.java",
         "java/sharedmap/mixin/*.java",
@@ -68,9 +74,16 @@ strict_java_library(
 # Mod Menu is optional. These two interfaces are all the mod uses of it, and aren't in the jar.
 java_library(
     name = "mod_menu_api",
+    visibility = ["//mod:__subpackages__"],
     srcs = glob(["stubs/**/*.java"]),
     neverlink = True,
     deps = ["@minecraft_oldest//:minecraft"],
+)
+
+junit_test(
+    name = "flood_test",
+    srcs = ["javatests/sharedmap/capture/FloodTest.java"],
+    deps = [":game"],
 )
 
 # The mod: one jar for the mods folder.

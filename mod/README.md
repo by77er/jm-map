@@ -1,0 +1,42 @@
+# Shared Map, a Fabric mod
+
+It sends the land you see in Minecraft to a map that you share with friends. Nothing is recorded or sent
+until you paste a key, and only in worlds that are on that map.
+
+## What you need
+
+- Minecraft Java 26.4 or 26.4.1
+- [Fabric Loader](https://fabricmc.net/use/installer/) 0.20.0 or newer
+- [Fabric API](https://modrinth.com/mod/fabric-api) for your version, 0.169.2 or newer
+- `shared-map-1.0.0.jar`, and a key, from the person who runs the map
+
+Java comes with Minecraft. Mod Menu, JourneyMap, Sodium and Iris are fine to have and aren't needed.
+
+## Setting it up
+
+1. Put the two jars, this one and Fabric API, in your `mods` folder and start the game.
+2. Open the settings: type `/sharedmap` in chat, or use Mod Menu.
+3. Paste your key and press **Test connection**.
+4. Play. `/sharedmap status` says how it's going.
+
+If it says that this world isn't on the map, press **Copy world code** and give that to the person who
+runs the map.
+
+On slow or metered internet, set an **upload limit**. Everything that is kept on your computer is in the
+`sharedmap` folder beside `mods`. You can delete that folder whenever the game is closed; you only lose
+land that wasn't sent yet.
+
+## Building it
+
+```sh
+bazel build //mod:shared_map    # the jar, in bazel-bin/mod
+bazel test //mod/...            # its tests
+bazel run //mod:play            # the game with the mod in it, with a made-up player
+bazel build //mod/colors:table  # the colours the map draws with
+```
+
+Bazel gets the game, Fabric and the libraries from Mojang, Fabric and Maven Central, and checks each file
+against a fixed SHA-256. None of them are in this repository or in our jar. The rules for that are in
+[bazel/rules_fabric](../bazel/rules_fabric). The version number is in [version.bzl](version.bzl).
+
+How the code is written: [STYLE.md](STYLE.md).

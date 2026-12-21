@@ -2,6 +2,7 @@ package sharedmap.capture;
 
 import it.unimi.dsi.fastutil.longs.Long2LongLinkedOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2LongMap;
+import it.unimi.dsi.fastutil.longs.LongIterator;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import it.unimi.dsi.fastutil.longs.LongSet;
 import it.unimi.dsi.fastutil.objects.ObjectIterator;
@@ -21,6 +22,9 @@ import sharedmap.format.WorldCode;
  * Decides what to copy and when. Runs on the game thread, so it only ever copies parts of a few
  * chunks each tick, within a budget. What doesn't fit waits for a later tick, as a position rather
  * than as data. The scanner does the rest.
+ *
+ * <p>There are no lambdas here on purpose: Java links each of them the first time it runs, which
+ * takes a millisecond or more, in the middle of a frame.
  */
 public final class Capture {
   /** Ticks to wait after a chunk arrives, for its light and neighbours. */
@@ -42,7 +46,8 @@ public final class Capture {
   private Optional<WorldCode> recording = Optional.empty();
 
   /** The level the player is in, and what is known about it. */
-  private record Place(ClientLevel level, Optional<Dimension> dimension) {
+  private record Place(ClientLevel level, Optional<Dimension> dimension)
+      implements CaveCopies.Chunks {
     static Place of(ClientLevel level) {
       return new Place(level, Dimension.of(level.dimension().identifier().toString()));
     }
@@ -56,7 +61,8 @@ public final class Capture {
       return dimension.isPresent() && dimension.get() != Dimension.END;
     }
 
-    @Nullable LevelChunk chunk(long key) {
+    @Override
+    public @Nullable LevelChunk chunk(long key) {
       LevelChunk c = level.getChunkSource().getChunk(cx(key), cz(key), ChunkStatus.FULL, false);
       return c == null || c.isEmpty() ? null : c;
     }
@@ -77,6 +83,17 @@ public final class Capture {
     this.scanner = scanner;
     due.defaultReturnValue(NEVER);
     lastLook.defaultReturnValue(-AT_LEAST_BETWEEN);
+  }
+
+  /** Uses the collections here once, so that their classes are loaded. See {@link Scanner}. */
+  static void loadCollections() {
+    var map = new Long2LongLinkedOpenHashMap(new long[] {1}, new long[] {1});
+    ObjectIterator<Long2LongMap.Entry> entries = map.long2LongEntrySet().iterator();
+    entries.next();
+    entries.remove();
+    var set = new LongOpenHashSet(new long[] {1});
+    LongIterator all = set.iterator();
+    all.nextLong();
   }
 
   static long key(int cx, int cz) {
@@ -113,7 +130,9 @@ public final class Capture {
     loaded.remove(key);
     lastLook.remove(key);
     if (due.remove(key) != NEVER && budget.isLeft() && scanner.hasRoom() && !chunk.isEmpty()) {
-      budget.run(() -> look(chunk));
+      budget.startStep();
+      look(chunk);
+      budget.endStep();
     }
   }
 
@@ -189,7 +208,10 @@ public final class Capture {
       recording = world;
       stopLooking();
       if (world.isPresent() && here.hasSurface()) {
-        loaded.forEach(key -> due.put(key, tick));
+        LongIterator all = loaded.iterator();
+        while (all.hasNext()) {
+          due.put(all.nextLong(), tick);
+        }
       }
     }
     if (world.isPresent()) {
@@ -214,7 +236,9 @@ public final class Capture {
       if (next.getLongValue() <= dueBy) {
         long key = next.getLongKey();
         all.remove();
-        budget.run(() -> look(here, key));
+        budget.startStep();
+        look(here, key);
+        budget.endStep();
       }
     }
   }
@@ -228,14 +252,18 @@ public final class Capture {
   }
 
   private void look(LevelChunk chunk) {
-    scene().ifPresent(s -> scanner.offer(new Job.Surface(s, Snapshot.surface(chunk))));
+    Optional<Job.Scene> scene = scene();
+    if (scene.isPresent()) {
+      scanner.offer(new Job.Surface(scene.get(), Snapshot.surface(chunk)));
+    }
   }
 
   private Optional<Job.Scene> scene() {
-    return recording.flatMap(world ->
-        place
-            .flatMap(Place::dimension)
-            .map(d -> new Job.Scene(world, d, System.currentTimeMillis())));
+    if (recording.isEmpty() || place.isEmpty() || place.get().dimension.isEmpty()) {
+      return Optional.empty();
+    }
+    return Optional.of(
+        new Job.Scene(recording.get(), place.get().dimension.get(), System.currentTimeMillis()));
   }
 
   private void caves(Place here, LocalPlayer player) {
@@ -251,10 +279,15 @@ public final class Capture {
     }
     CaveCopies copies = caves.get();
     while (!copies.isComplete() && budget.isLeft()) {
-      budget.run(() -> copies.next(here::chunk));
+      budget.startStep();
+      copies.next(here);
+      budget.endStep();
     }
     if (copies.isComplete() && scanner.hasRoom()) {
-      scene().ifPresent(s -> scanner.offer(new Job.Caves(s, copies.copies(), copies.from())));
+      Optional<Job.Scene> scene = scene();
+      if (scene.isPresent()) {
+        scanner.offer(new Job.Caves(scene.get(), copies.copies(), copies.from()));
+      }
       caves = Optional.empty();
     }
   }

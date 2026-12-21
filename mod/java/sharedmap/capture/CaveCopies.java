@@ -4,7 +4,6 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
 import java.util.List;
-import java.util.function.LongFunction;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.level.chunk.LevelChunk;
 import org.jspecify.annotations.Nullable;
@@ -22,6 +21,12 @@ final class CaveCopies {
 
   /** In ticks. */
   static final int AT_MOST_BETWEEN = 1200;
+
+  /** Where to get them. */
+  interface Chunks {
+    /** Null if it isn't loaded. */
+    @Nullable LevelChunk chunk(long key);
+  }
 
   private final BlockPos from;
   private final Deque<Long> left = new ArrayDeque<>();
@@ -52,8 +57,8 @@ final class CaveCopies {
     return left.isEmpty();
   }
 
-  void next(LongFunction<@Nullable LevelChunk> chunks) {
-    LevelChunk chunk = chunks.apply(left.remove());
+  void next(Chunks chunks) {
+    LevelChunk chunk = chunks.chunk(left.remove());
     if (chunk != null) {
       int r = Flood.RADIUS + 1;
       copies.add(Snapshot.between(chunk, from.getY() - r, from.getY() + r));

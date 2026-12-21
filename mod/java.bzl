@@ -49,15 +49,17 @@ JAVACOPTS = [
     "WaitNotInLoop",
 ]]
 
+PLUGINS = ["//mod/tools:nullaway"]
+
 STRICT = dict(
     javacopts = JAVACOPTS,
-    plugins = ["//mod/tools:nullaway"],
+    plugins = PLUGINS,
 )
 
 def strict_java_library(name, deps = [], **kwargs):
     java_library(name = name, deps = deps + ["@jspecify//jar"], **(STRICT | kwargs))
 
-def junit_test(name, srcs, deps, size = "small", **kwargs):
+def junit_test(name, srcs, deps, size = "small", data = [], jvm_flags = [], **kwargs):
     """Runs every JUnit test in srcs."""
     code = name + "_code"
     strict_java_library(
@@ -77,8 +79,8 @@ def junit_test(name, srcs, deps, size = "small", **kwargs):
             "--disable-banner",
             "--details=tree",
         ],
-        data = [":lib%s.jar" % code],
-        jvm_flags = ["-ea"],
+        data = [":lib%s.jar" % code] + data,
+        jvm_flags = ["-ea"] + jvm_flags,
         main_class = "org.junit.platform.console.ConsoleLauncher",
         runtime_deps = [code],
         use_testrunner = False,
