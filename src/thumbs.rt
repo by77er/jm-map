@@ -1,24 +1,48 @@
 //! The thumbnail pyramid. Level 0 is the map mod's own tiles. A tile at level L covers the 2×2 tiles
 //! of level L - 1 below it, shrunk to the same 512×512, so one level-L tile spans 2^L regions.
 //!
-//! Thumbnails are made when first asked for and kept in the cache folder. One is made again when
-//! any tile below it is newer, so the map catches up as the mod saves more.
+//! Thumbnails are made when first asked for, and kept in the data folder. Those with only the map
+//! mod's tiles in them are in `thumbs`, and one is made again when a tile below it is newer. Those
+//! with a drawn tile in them are apart, in `drawn-thumbs`, each with a note of what it was made
+//! from, so that taking drawn tiles away leaves nothing of them behind.
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
 
 use crate::map::Map;
 use crate::png;
+use crate::store::Store;
 
 const SIDE: usize = 512;
 
-fn tile_file(dir: &Path, x: i64, z: i64) -> PathBuf {
-    dir.join(format!("{},{}.png", x, z).as_str())
+#[derive(Drop)]
+pub struct Thumbs {
+    store: Store,
+    /// Held while thumbnails are made, so that several requests at once don't make the same ones.
+    making: Mutex<()>,
 }
 
-fn level_dir(cache: &Path, level: u32) -> PathBuf {
-    cache.join(format!("{}", level).as_str())
+/// A tile of the pyramid.
+#[derive(Drop)]
+struct Made {
+    file: PathBuf,
+    when: u64,
+    /// Stands for the tiles it was made from.
+    mark: u64,
+    /// Whether one of them is a drawn one.
+    drawn: bool,
+}
+
+/// One step of an FNV-1a hash, a number at a time.
+fn mix(mark: u64, n: u64) -> u64 {
+    let h = (mark ^ n).wrapping_mul(0x100000001b3);
+    h ^ h.wrapping_shr(29)
+}
+
+fn tile_file(dir: &Path, x: i64, z: i64) -> PathBuf {
+    dir.join(format!("{},{}.png", x, z).as_str())
 }
 
 /// Milliseconds since 1970 that the file was last changed, if it exists.
@@ -35,68 +59,122 @@ fn any_below(tiles: &[(i64, i64)], level: u32, x: i64, z: i64) -> bool {
     tiles.iter().any(|&(tx, tz)| tx.wrapping_shr(level) == x && tz.wrapping_shr(level) == z)
 }
 
-/// Makes sure the tile exists and is current, and gives its file and when it changed.
-/// `tiles` are the layer's, listed once a request, so the pyramid visits only the quarters that have
-/// tiles below them rather than asking the file system about each of 4^level places.
-#[unconfined]
-fn ensure(map: &Map, layer: &[String], tiles: &[(i64, i64)], cache: &Path, level: u32, x: i64, z: i64) -> Option<(PathBuf, u64)> {
-    if !any_below(tiles, level, x, z) {
-        return None;
-    }
-    if level == 0 {
-        let path = map.tile_file(layer, x, z);
-        let when = changed(&path)?;
-        return Some((path, when));
-    }
-    let below = level.wrapping_sub(1);
-    let mut children: Vec<Option<PathBuf>> = Vec::new();
-    let mut newest: Option<u64> = None;
-    for (dx, dz) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-        let (cx, cz) = (x.wrapping_mul(2).wrapping_add(dx), z.wrapping_mul(2).wrapping_add(dz));
-        match ensure(map, layer, tiles, cache, below, cx, cz) {
-            Some((path, when)) => {
-                newest = Some(match newest {
-                    Some(n) if n >= when => n,
-                    _ => when,
-                });
-                children.push(Some(path));
-            }
-            None => children.push(None),
-        }
-    }
-    let newest = newest?;
-    let dir = level_dir(cache, level);
-    let path = tile_file(&dir, x, z);
-    if let Some(when) = changed(&path) {
-        if when >= newest {
-            return Some((path, when));
-        }
-    }
-
-    let mut quads: Vec<Option<png::Image>> = Vec::new();
-    for child in children {
-        quads.push(match child {
-            Some(file) => match fs::read(&file) {
-                Ok(bytes) => png::decode(&bytes),
-                Err(_) => None,
-            },
-            None => None,
-        });
-    }
-    let image = png::shrink(SIDE, &quads)?;
-    let bytes = png::encode(&image)?;
-    fs::create_dir_all(&dir).ok()?;
-    // Write a temporary file and rename it, so a reader never sees half a tile.
-    let temporary = dir.join(format!("{},{}.png.part", x, z).as_str());
-    fs::write(&temporary, &bytes).ok()?;
-    fs::rename(&temporary, &path).ok()?;
-    let when = changed(&path)?;
-    Some((path, when))
+#[derive(Drop)]
+enum Found {
+    /// There is nothing at that place.
+    Nothing,
+    Tile(Made),
+    /// It has to be made first, and this look wasn't to make any.
+    Missing,
 }
 
-#[unconfined]
-pub fn get(map: &Map, layer: &[String], cache: &Path, level: u32, x: i64, z: i64) -> Option<Vec<u8>> {
-    let tiles = map.tiles(layer);
-    let (path, _) = ensure(map, layer, &tiles, cache, level, x, z)?;
-    fs::read(&path).ok()
+impl Thumbs {
+    pub fn new(store: Store) -> Thumbs {
+        Thumbs { store, making: Mutex::new(()) }
+    }
+
+    /// Finds a tile that is current, and with `make` makes it if there is none. `tiles` are the
+    /// layer's, listed once a request, so the pyramid visits only the quarters that have tiles below
+    /// them rather than asking the file system about each of 4^level places.
+    #[unconfined]
+    fn find(&self, map: &Map, layer: &[String], tiles: &[(i64, i64)], level: u32, x: i64, z: i64, make: bool) -> Found {
+        if !any_below(tiles, level, x, z) {
+            return Found::Nothing;
+        }
+        if level == 0 {
+            let file = map.tile_file(layer, x, z);
+            let Some(when) = changed(&file) else {
+                return Found::Nothing;
+            };
+            let drawn = map.is_drawn(layer, x, z);
+            return Found::Tile(Made { file, when, mark: mix(if drawn { 1 } else { 2 }, when), drawn });
+        }
+        let below = level.wrapping_sub(1);
+        let mut children: Vec<Option<PathBuf>> = Vec::new();
+        let mut newest: u64 = 0;
+        let mut mark: u64 = 0xcbf29ce484222325;
+        let mut drawn = false;
+        for (dx, dz) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+            let (cx, cz) = (x.wrapping_mul(2).wrapping_add(dx), z.wrapping_mul(2).wrapping_add(dz));
+            match self.find(map, layer, tiles, below, cx, cz, make) {
+                Found::Tile(child) => {
+                    newest = std::cmp::max(newest, child.when);
+                    mark = mix(mark, child.mark);
+                    drawn = drawn || child.drawn;
+                    children.push(Some(child.file));
+                }
+                Found::Nothing => {
+                    mark = mix(mark, 0);
+                    children.push(None);
+                }
+                Found::Missing => return Found::Missing,
+            }
+        }
+        if children.iter().all(|c| c.is_none()) {
+            return Found::Nothing;
+        }
+        let mut dir = self.store.root().join(if drawn { "drawn-thumbs" } else { "thumbs" });
+        for folder in layer.iter() {
+            dir.push(folder.as_str());
+        }
+        let file = tile_file(&dir.join(format!("{}", level).as_str()), x, z);
+        let note = file.with_extension("from");
+        let from = format!("{}", mark);
+        if let Some(when) = changed(&file) {
+            let current = if drawn {
+                match fs::read_to_string(&note) {
+                    Ok(old) => old == from,
+                    Err(_) => false,
+                }
+            } else {
+                when >= newest
+            };
+            if current {
+                return Found::Tile(Made { file, when, mark, drawn });
+            }
+        }
+        if !make {
+            return Found::Missing;
+        }
+        let mut quads: Vec<Option<png::Image>> = Vec::new();
+        for child in children {
+            quads.push(match child {
+                Some(file) => match fs::read(&file) {
+                    Ok(bytes) => png::decode(&bytes),
+                    Err(_) => None,
+                },
+                None => None,
+            });
+        }
+        let Some(bytes) = png::shrink(SIDE, &quads).and_then(|image| png::encode(&image)) else {
+            return Found::Nothing;
+        };
+        // The note goes last, so one that is there is of a whole thumbnail.
+        if drawn && !self.store.remove(&note) {
+            return Found::Nothing;
+        }
+        if !self.store.put(&file, &bytes) || (drawn && !self.store.put(&note, from.as_bytes())) {
+            return Found::Nothing;
+        }
+        match changed(&file) {
+            Some(when) => Found::Tile(Made { file, when, mark, drawn }),
+            None => Found::Nothing,
+        }
+    }
+
+    #[unconfined]
+    pub fn get(&self, map: &Map, layer: &[String], level: u32, x: i64, z: i64) -> Option<Vec<u8>> {
+        let tiles = map.tiles(layer);
+        let found = match self.find(map, layer, &tiles, level, x, z, false) {
+            Found::Missing => {
+                let _making = self.making.lock();
+                self.find(map, layer, &tiles, level, x, z, true)
+            }
+            other => other,
+        };
+        match found {
+            Found::Tile(made) => fs::read(&made.file).ok(),
+            _ => None,
+        }
+    }
 }

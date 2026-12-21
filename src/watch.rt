@@ -1,0 +1,141 @@
+//! Live updates: a stream of server-sent events that tells open maps which tiles changed since
+//! they connected, so they can fetch those again without a reload.
+//!
+//!   event: tile    data: {<which layer, as in /api/layers>,"x":X,"z":Z,"v":<when it changed, ms since 1970>}
+//!   event: places  data: {}          the waypoints or the screenshot log changed
+//!   event: biomes  data: {}          the biome index changed
+//!
+//! One thread, here, looks at the map mod's files for everyone: every two seconds while a map is
+//! open, and every half minute while none is. (Windows doesn't tell Linux when they change.) What
+//! the drawers do it needn't look for, as they tell the map. net.rt sends the events.
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::UNIX_EPOCH;
+
+use crate::agenda::Agenda;
+use crate::clock;
+use crate::draw;
+use crate::journeymap::Source;
+use crate::json;
+use crate::map::Map;
+use crate::model;
+use crate::net::{Net, Order};
+
+/// When the file last changed, in milliseconds since 1970, or 0 if that can't be told.
+#[unconfined]
+fn changed(path: &Path) -> u64 {
+    let Ok(meta) = fs::metadata(path) else {
+        return 0;
+    };
+    let Ok(time) = meta.modified() else {
+        return 0;
+    };
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(since) => u64::try_from(since.as_millis()).unwrap_or(0),
+        Err(_) => 0,
+    }
+}
+
+type Tile = (Vec<String>, i64, i64);
+
+#[derive(Drop)]
+struct Seen {
+    /// The map mod's tiles, and when each changed.
+    tiles: HashMap<Tile, u64>,
+    /// The waypoints, as JSON, and when the screenshot log changed.
+    places: Vec<u8>,
+    /// When the biome index changed.
+    biomes: u64,
+}
+
+#[unconfined]
+fn look(map: &Map, coords: &Path, areas: &Path) -> Seen {
+    let mut tiles = HashMap::new();
+    for layer in map.under.layers() {
+        for &(x, z) in layer.tiles.iter() {
+            let when = changed(&map.under.tile_file(&layer.path, x, z));
+            tiles.insert((layer.path.clone(), x, z), when);
+        }
+    }
+    let mut places = model::waypoints_json(&map.waypoints());
+    json::int(&mut places, i64::try_from(changed(coords)).unwrap_or(0));
+    Seen { tiles, places, biomes: changed(areas) }
+}
+
+fn event(out: &mut Vec<u8>, tile: &Tile, when: u64) {
+    json::raw(out, "event: tile\ndata: {");
+    model::layer_fields(out, &Source::named(&tile.0));
+    json::raw(out, ",\"x\":");
+    json::int(out, tile.1);
+    json::raw(out, ",\"z\":");
+    json::int(out, tile.2);
+    json::raw(out, ",\"v\":");
+    json::int(out, i64::try_from(when).unwrap_or(0));
+    json::raw(out, "}\n\n");
+}
+
+/// A drawn tile has the map mod's in it, so one that changed is due to be drawn again.
+#[unconfined]
+fn due(map: &Map, agenda: &Agenda, tile: &Tile, now: i64) {
+    let (path, x, z) = tile;
+    if !map.drawn.tile_file(path, *x, *z).exists() || path.len() != 4 {
+        return;
+    }
+    let (Some(dimension), Some(view)) = (path.get(2), path.get(3)) else {
+        return;
+    };
+    let place = draw::place_of(dimension.as_str(), view.as_str());
+    agenda.mark((dimension.clone(), place, *x, *z), now, false);
+}
+
+/// Watches for as long as the server runs.
+#[unconfined]
+pub fn run(map: Map, coords: PathBuf, areas: PathBuf, net: Arc<Net>, agenda: Arc<Agenda>) {
+    let mut seen = look(&map, &coords, &areas);
+    let mut waited: u32 = 0;
+    loop {
+        clock::sleep(2000);
+        let mut out: Vec<u8> = Vec::new();
+        for tile in map.take_news() {
+            let there = map.tile_file(&tile.0, tile.1, tile.2);
+            // The page only asks for a tile again if this number is new to it.
+            let when = std::cmp::max(changed(&there), u64::try_from(clock::now()).unwrap_or(0));
+            event(&mut out, &tile, when);
+        }
+        waited = waited.saturating_add(1);
+        if net.streams.load(Ordering::SeqCst) > 0 || waited >= 15 {
+            waited = 0;
+            let now = look(&map, &coords, &areas);
+            for (tile, &when) in now.tiles.iter() {
+                if seen.tiles.get(tile) == Some(&when) {
+                    continue;
+                }
+                due(&map, &agenda, tile, clock::steady());
+                // Where a drawn tile covers it, that one is new once it is drawn.
+                if !map.is_drawn(&tile.0, tile.1, tile.2) {
+                    event(&mut out, tile, when);
+                }
+            }
+            for (tile, &when) in seen.tiles.iter() {
+                if !now.tiles.contains_key(tile) {
+                    due(&map, &agenda, tile, clock::steady());
+                    event(&mut out, tile, when.saturating_add(1));
+                }
+            }
+            if now.places != seen.places {
+                json::raw(&mut out, "event: places\ndata: {}\n\n");
+            }
+            if now.biomes != seen.biomes {
+                json::raw(&mut out, "event: biomes\ndata: {}\n\n");
+            }
+            seen = now;
+        }
+        if !out.is_empty() && net.streams.load(Ordering::SeqCst) > 0 {
+            net.order(Order::Event(out));
+        }
+    }
+}

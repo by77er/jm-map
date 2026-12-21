@@ -1,6 +1,6 @@
 //! The biome index: which biome each explored spot has, and where each patch of a biome is. A thread
-//! of its own looks at the map mod's files every ten seconds, reads the ones that changed, and writes
-//! to the cache folder:
+//! of its own looks at the map mod's files, every ten seconds while someone has the map open and
+//! once a minute otherwise, reads the ones that changed, and writes to the data folder:
 //!
 //!   biomes/<world…>/<dimension>/<x>,<z>.json   {"names":["",…],"runs":[id,count,…]}: the surface
 //!       biome of each 4×4-block cell of the region, row by row, as runs of an index into names;
@@ -11,10 +11,15 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::thread;
-use std::time::{Duration, UNIX_EPOCH};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::UNIX_EPOCH;
 
+use crate::clock;
+use crate::log;
 use crate::map::Map;
+use crate::net::Net;
+use crate::store::{shown, Store};
 use crate::draw;
 use crate::json;
 use crate::model;
@@ -184,10 +189,25 @@ fn unfinished(d: &Dimension, done: &mut Vec<(usize, usize)>) -> Vec<(Area, bool)
     out
 }
 
+/// Only the names in the region are written, in the order that they come in it. So the file says
+/// nothing of what is elsewhere, such as in caves, and is the same however it came about.
 fn region_json(cells: &[u8], names: &Names) -> Vec<u8> {
+    let mut own = Names::new();
+    let mut numbers = [0u8; 256];
+    let mut last: u8 = 0;
+    for &c in cells {
+        if c != last {
+            last = c;
+            if let Some(n) = numbers.get_mut(usize::from(c)) {
+                if *n == 0 && c != 0 {
+                    *n = own.number(names.name(c).as_bytes());
+                }
+            }
+        }
+    }
     let mut out = Vec::new();
     json::raw(&mut out, "{\"names\":");
-    model::strings_json(&mut out, names.all());
+    model::strings_json(&mut out, own.all());
     json::raw(&mut out, ",\"runs\":[");
     let mut run: Option<(u8, i64)> = None;
     let mut first = true;
@@ -201,7 +221,7 @@ fn region_json(cells: &[u8], names: &Names) -> Vec<u8> {
                         out.push(b',');
                     }
                     first = false;
-                    json::int(&mut out, i64::from(id));
+                    json::int(&mut out, i64::from(numbers.get(usize::from(id)).copied().unwrap_or(0)));
                     out.push(b',');
                     json::int(&mut out, n);
                 }
@@ -241,25 +261,16 @@ fn areas_json(dimensions: &mut Vec<Dimension>, names: &Names) -> Vec<u8> {
     out
 }
 
-/// Where the areas are kept, in the cache folder.
+/// Where the areas are kept, in the data folder.
 pub fn areas_file(cache: &Path) -> PathBuf {
     cache.join("biomes").join("areas.json")
 }
 
 /// Writes the file whole, or not at all, and only if that changes it.
 #[unconfined]
-fn save(file: &Path, body: &[u8]) {
-    if let Ok(old) = fs::read(file) {
-        if old.as_slice() == body {
-            return;
-        }
-    }
-    let Some(dir) = file.parent() else {
-        return;
-    };
-    let part = file.with_extension("part");
-    if fs::create_dir_all(dir).is_err() || fs::write(&part, body).is_err() || fs::rename(&part, file).is_err() {
-        eprintln!("biomes: can't write {}", file.display());
+fn save(store: &Store, file: &Path, body: &[u8]) {
+    if !store.keep(file, body) {
+        log::note(format!("biomes: can't write {}", shown(file)).as_str());
     }
 }
 
@@ -271,7 +282,7 @@ fn changed(path: &Path) -> Option<u64> {
 
 /// Reads one region if one of its files changed, and says whether it did.
 #[unconfined]
-fn update(d: &mut Dimension, region: &BiomeRegion, map: &Map, out: &Path, names: &mut Names, buffer: &mut Vec<u8>) -> bool {
+fn update(d: &mut Dimension, region: &BiomeRegion, map: &Map, store: &Store, out: &Path, names: &mut Names, buffer: &mut Vec<u8>) -> bool {
     let (x, z) = (region.x, region.z);
     // Taken before the files are read, so a change during the reading shows up next time.
     let when = region.file.as_ref().and_then(|f| changed(f)).unwrap_or(0);
@@ -305,8 +316,8 @@ fn update(d: &mut Dimension, region: &BiomeRegion, map: &Map, out: &Path, names:
         };
         if tries == TRIES {
             match reading {
-                Reading::Unknown(format) => eprintln!("biomes: {} is in a format this doesn't know ({}), so its new areas get no biomes", file.display(), format),
-                _ => eprintln!("biomes: some chunks of {} can't be read", file.display()),
+                Reading::Unknown(format) => log::note(format!("biomes: {} is in a format this doesn't know ({}), so its new areas get no biomes", shown(&file), format).as_str()),
+                _ => log::note(format!("biomes: some chunks of {} can't be read", shown(&file)).as_str()),
             }
         }
     }
@@ -316,7 +327,7 @@ fn update(d: &mut Dimension, region: &BiomeRegion, map: &Map, out: &Path, names:
             draw::read_biome_cells(&bytes, &mut cells, names);
         }
     }
-    save(&out.join(format!("{},{}.json", x, z).as_str()), &region_json(&cells, names));
+    save(store, &out.join(format!("{},{}.json", x, z).as_str()), &region_json(&cells, names));
     // A biome never changes, but which one is on the surface can, say where someone digs down
     // to a cave. Then no patch can be taken as finished.
     if old.iter().zip(cells.iter()).any(|(&a, &b)| a != 0 && a != b) {
@@ -340,7 +351,8 @@ fn update(d: &mut Dimension, region: &BiomeRegion, map: &Map, out: &Path, names:
 
 /// Keeps the index current for as long as the server runs.
 #[unconfined]
-pub fn keep(map: Map, cache: PathBuf) {
+pub fn keep(map: Map, store: Store, net: Arc<Net>) {
+    let cache = store.root();
     let mut names = Names::new();
     let mut dimensions: Vec<Dimension> = Vec::new();
     let mut buffer = vec![0u8; MAX_CHUNK];
@@ -368,12 +380,20 @@ pub fn keep(map: Map, cache: PathBuf) {
                 }
             };
             if let Some(d) = dimensions.get_mut(at) {
-                fresh = update(d, region, &map, &out, &mut names, &mut buffer) || fresh;
+                fresh = update(d, region, &map, &store, &out, &mut names, &mut buffer) || fresh;
             }
         }
         if fresh {
-            save(&areas_file(&cache), &areas_json(&mut dimensions, &names));
+            save(&store, &areas_file(cache), &areas_json(&mut dimensions, &names));
         }
-        thread::sleep(Duration::from_secs(10));
+        // The map being switched between with and without uploads counts as well.
+        let shows = map.shows();
+        for waited in 0..60u32 {
+            clock::sleep(1000);
+            let watched = net.streams.load(Ordering::SeqCst) > 0;
+            if map.shows() != shows || (watched && waited >= 9) {
+                break;
+            }
+        }
     }
 }

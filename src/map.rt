@@ -1,8 +1,11 @@
 //! The whole map: the map mod's own tiles, and over them the tiles that draw.rt makes where friends
 //! sent something. A drawn tile already has the mod's tile underneath in it, so one of the two is
-//! served, never both. Without uploads this is the mod's map and nothing else.
+//! served, never both. While uploads are off or there are none, this is the mod's map and nothing
+//! else, as the mod's tiles are never changed.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::journeymap::Source;
 use crate::model::{BiomeRegion, Layer, Names, Reading, Waypoint};
@@ -12,16 +15,60 @@ pub struct Map {
     pub under: Source,
     /// The drawn tiles, in folders like the mod's.
     pub drawn: Source,
+    /// Whether the drawn tiles are shown.
+    shows: Arc<AtomicBool>,
+    /// Drawn tiles that changed since the live updates last looked: folders, x and z.
+    news: Arc<Mutex<Vec<(Vec<String>, i64, i64)>>>,
 }
 
 impl Map {
-    pub fn new(data: PathBuf, cache: &Path) -> Map {
-        Map { under: Source::new(data), drawn: Source::new(cache.join("drawn")) }
+    pub fn new(data: PathBuf, own: &Path) -> Map {
+        Map {
+            under: Source::new(data),
+            drawn: Source::new(own.join("drawn")),
+            shows: Arc::new(AtomicBool::new(false)),
+            news: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    pub fn shows(&self) -> bool {
+        self.shows.load(Ordering::SeqCst)
+    }
+
+    /// Shows the drawn tiles or leaves them out.
+    #[unconfined]
+    pub fn show(&self, shows: bool) {
+        if self.shows.swap(shows, Ordering::SeqCst) == shows {
+            return;
+        }
+        for layer in self.drawn.layers() {
+            for &(x, z) in layer.tiles.iter() {
+                self.changed(&layer.path, x, z);
+            }
+        }
+    }
+
+    /// Notes that a drawn tile is new, or gone.
+    pub fn changed(&self, layer: &[String], x: i64, z: i64) {
+        self.news.lock().push((layer.to_vec(), x, z));
+    }
+
+    pub fn take_news(&self) -> Vec<(Vec<String>, i64, i64)> {
+        std::mem::replace(&mut *self.news.lock(), Vec::new())
+    }
+
+    /// Whether a layer's tile is a drawn one.
+    #[unconfined]
+    pub fn is_drawn(&self, layer: &[String], x: i64, z: i64) -> bool {
+        self.shows() && self.drawn.tile_file(layer, x, z).exists()
     }
 
     #[unconfined]
     pub fn layers(&self) -> Vec<Layer> {
         let mut out = self.under.layers();
+        if !self.shows() {
+            return out;
+        }
         for layer in self.drawn.layers() {
             match out.iter().position(|l| l.path == layer.path) {
                 Some(i) => {
@@ -44,21 +91,25 @@ impl Map {
     #[unconfined]
     pub fn tiles(&self, layer: &[String]) -> Vec<(i64, i64)> {
         let mut out = self.under.tiles(layer);
-        add(&mut out, &self.drawn.tiles(layer));
+        if self.shows() {
+            add(&mut out, &self.drawn.tiles(layer));
+        }
         out
     }
 
     /// Where a layer's tile is, if it exists.
     #[unconfined]
     pub fn tile_file(&self, layer: &[String], x: i64, z: i64) -> PathBuf {
-        let drawn = self.drawn.tile_file(layer, x, z);
-        if drawn.exists() { drawn } else { self.under.tile_file(layer, x, z) }
+        if self.is_drawn(layer, x, z) { self.drawn.tile_file(layer, x, z) } else { self.under.tile_file(layer, x, z) }
     }
 
     /// Every region whose biomes the mod has kept or friends have sent.
     #[unconfined]
     pub fn biome_regions(&self) -> Vec<BiomeRegion> {
         let mut out = self.under.biome_regions();
+        if !self.shows() {
+            return out;
+        }
         for region in self.drawn.drawn_biomes() {
             match out.iter().position(|r| r.x == region.x && r.z == region.z && r.path == region.path) {
                 Some(i) => {

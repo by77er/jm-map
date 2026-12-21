@@ -69,3 +69,25 @@ sh_binary(
         "//web:index.html",
     ],
 )
+
+# Tests of what Rattle doesn't prove of the queue: `bazel run //:queue_test`.
+[genrule(
+    name = "queue_test_" + to,
+    srcs = [f],
+    outs = ["queue_test_src/" + to + ".rt"],
+    cmd = "cp $< $@",
+) for f, to in [
+    ("dev/queue_test.rt", "main"),
+    ("src/queue.rt", "queue"),
+]]
+
+rattle_binary(
+    name = "queue_test",
+    testonly = True,
+    root = "queue_test_src/main.rt",
+    srcs = [
+        "queue_test_src/main.rt",
+        "queue_test_src/queue.rt",
+    ],
+    deps = ["@rattle//library/std"],
+)

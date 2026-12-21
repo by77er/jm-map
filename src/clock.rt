@@ -1,0 +1,37 @@
+//! The time, and waiting. Unlike `SystemTime::now` and `thread::sleep`, these can't panic.
+
+use std::os::linux;
+use std::time::Duration;
+
+#[unconfined]
+fn read(clock: u32) -> i64 {
+    let mut time = [0u8; 16];
+    if clock > 1 || linux::clock_gettime(clock, &mut time) != 0 {
+        return 0;
+    }
+    let mut parts = [0i64; 2];
+    for (slot, bytes) in parts.iter_mut().zip(time.chunks(8)) {
+        for &b in bytes.iter().rev() {
+            *slot = slot.wrapping_shl(8) | i64::from(b);
+        }
+    }
+    let [seconds, nanos] = parts;
+    seconds.wrapping_mul(1000).wrapping_add(nanos / 1_000_000)
+}
+
+/// Milliseconds since 1970.
+#[unconfined]
+pub fn now() -> i64 {
+    read(0)
+}
+
+/// Milliseconds on a clock that never jumps, for measuring how long something takes.
+#[unconfined]
+pub fn steady() -> i64 {
+    read(1)
+}
+
+#[unconfined]
+pub fn sleep(milliseconds: u64) {
+    let _ = std::thread::try_sleep(Duration::from_millis(milliseconds));
+}

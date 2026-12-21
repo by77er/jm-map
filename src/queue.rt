@@ -1,0 +1,77 @@
+//! A bounded queue that any number of threads put into and take from: a deque under a mutex, with
+//! a condition variable for those who wait.
+//!
+//! Rattle proves that it never holds more than its limit (`within`). That nothing in it is handed
+//! out twice follows from ownership: items are moved in and out, and nothing here can copy one.
+//! That nothing is lost and nobody waits for ever is only tested.
+
+use std::collections::VecDeque;
+use std::sync::{Condvar, Mutex};
+
+#[derive(Drop)]
+struct Inside<T> {
+    items: VecDeque<T>,
+    closed: bool,
+    most: usize,
+    ghost within: { length items ≤ most },
+}
+
+#[derive(Drop)]
+pub struct Queue<T> {
+    inside: Mutex<Inside<T>>,
+    /// Something came in, or the queue was closed.
+    changed: Condvar,
+}
+
+impl<T: Drop> Queue<T> {
+    pub fn new(most: usize) -> Queue<T> {
+        Queue { inside: Mutex::new(Inside { items: VecDeque::new(), closed: false, most }), changed: Condvar::new() }
+    }
+
+    /// Puts an item in, or gives it back at once if the queue is full or closed.
+    pub fn offer(&self, item: T) -> Result<(), T> {
+        {
+            let mut inside = self.inside.lock();
+            if inside.closed || inside.items.len() >= inside.most {
+                return Err(item);
+            }
+            inside.items.push_back(item);
+        }
+        self.changed.notify_one();
+        Ok(())
+    }
+
+    /// Takes the oldest item, and waits for one if there is none. `None` means that the queue is
+    /// closed and empty.
+    pub fn take(&self) -> Option<T> {
+        loop {
+            // From before the look inside, so what comes in after it isn't missed.
+            let news = self.changed.listen();
+            {
+                let mut inside = self.inside.lock();
+                if let Some(item) = inside.items.pop_front() {
+                    return Some(item);
+                }
+                if inside.closed {
+                    return None;
+                }
+            }
+            news.wait();
+        }
+    }
+
+    /// The same without waiting.
+    pub fn take_now(&self) -> Option<T> {
+        self.inside.lock().items.pop_front()
+    }
+
+    pub fn len(&self) -> usize {
+        self.inside.lock().items.len()
+    }
+
+    /// Lets nothing more in. What is in it can still be taken.
+    pub fn close(&self) {
+        self.inside.lock().closed = true;
+        self.changed.notify_all();
+    }
+}

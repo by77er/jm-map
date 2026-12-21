@@ -1,0 +1,260 @@
+//! The server's own data folder (DATA_DIR). Everything the server writes goes through here, and
+//! nothing here touches a path outside that folder, whatever a caller asks for:
+//!
+//!   uploads/        friends, worlds and what they sent (friends.rt, uploads.rt)
+//!   drawn/          tiles drawn from that (draw.rt)
+//!   drawn-thumbs/   thumbnails with such tiles in them, and thumbs/ those with only the map mod's
+//!   biomes/         the biome index (biomes.rt)
+//!
+//! The map mod's folder is only ever read. The server refuses to start if one of the two folders
+//! is inside the other. No other file of the server's source may use the functions that write;
+//! dev/only_store_writes.sh checks that.
+
+use std::fs;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+#[derive(Drop, Clone)]
+pub struct Store {
+    /// With every link in it followed.
+    root: PathBuf,
+    /// Counts the unfinished files, so that two threads never write the same one.
+    parts: Arc<AtomicU64>,
+}
+
+/// A path with its links followed, as far as it exists.
+#[unconfined]
+fn real(path: &Path) -> Option<PathBuf> {
+    let mut there = path.to_path_buf();
+    let mut rest: Vec<PathBuf> = Vec::new();
+    for _ in 0..64 {
+        if let Ok(found) = fs::canonicalize(&there) {
+            let mut out = found;
+            for part in rest.iter().rev() {
+                out.push(part);
+            }
+            return Some(out);
+        }
+        // Something that is there but leads nowhere, such as a broken link.
+        if fs::symlink_metadata(&there).is_ok() {
+            return None;
+        }
+        match (there.file_name().map(|n| PathBuf::from(n)), there.parent().map(|p| p.to_path_buf())) {
+            (Some(name), Some(parent)) => {
+                rest.push(name);
+                there = if parent.as_os_str().is_empty() { PathBuf::from(".") } else { parent };
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// A path as text, for a message.
+pub fn shown(path: &Path) -> String {
+    match path.to_str() {
+        Some(text) => String::from(text),
+        None => String::from("a path that isn't text"),
+    }
+}
+
+/// What the system knows a folder by, however its path is written.
+#[unconfined]
+fn identity(path: &Path) -> Option<(u64, u64)> {
+    let meta = fs::metadata(path).ok()?;
+    Some((meta.dev(), meta.ino()))
+}
+
+/// Whether `inner` is `outer` or something inside it. Both are real paths.
+#[unconfined]
+fn holds(outer: &Path, inner: &Path) -> bool {
+    if inner.starts_with(outer) {
+        return true;
+    }
+    let Some(own) = identity(outer) else {
+        return false;
+    };
+    inner.ancestors().any(|a| identity(a) == Some(own))
+}
+
+impl Store {
+    /// Opens the folder, making it if need be. `theirs` is the map mod's.
+    #[unconfined]
+    pub fn open(folder: &Path, theirs: &Path) -> Result<Store, String> {
+        let Some(root) = real(folder) else {
+            return Err(format!("can't follow the path of the data folder, {}", shown(folder)));
+        };
+        let Some(other) = real(theirs) else {
+            return Err(format!("can't follow the path of the map mod's folder, {}", shown(theirs)));
+        };
+        // Before anything is made, as making it would already be writing.
+        if holds(&other, &root) || holds(&root, &other) {
+            return Err(format!(
+                "the data folder ({}) and the map mod's folder ({}) must be apart, and one is inside the other",
+                shown(&root),
+                shown(&other)
+            ));
+        }
+        if fs::create_dir_all(&root).is_err() || fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).is_err() {
+            return Err(format!("can't make the data folder, {}", shown(&root)));
+        }
+        Ok(Store { root, parts: Arc::new(AtomicU64::new(0)) })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// A path in the uploads folder.
+    pub fn join(&self, name: &str) -> PathBuf {
+        self.root.join("uploads").join(name)
+    }
+
+    /// Whether a path is inside the folder, both as it is written and with its links followed.
+    #[unconfined]
+    fn ours(&self, path: &Path) -> bool {
+        let Ok(rest) = path.strip_prefix(&self.root) else {
+            return false;
+        };
+        let mut any = false;
+        for part in rest.components() {
+            match part {
+                Component::Normal(_) => any = true,
+                _ => return false,
+            }
+        }
+        let inside = match path.parent().and_then(|p| real(p)) {
+            Some(parent) => parent.starts_with(&self.root),
+            None => false,
+        };
+        if !any || !inside {
+            crate::log::note(format!("store: refused to touch {}, which isn't in the data folder", shown(path)).as_str());
+        }
+        any && inside
+    }
+
+    /// Makes a folder that only this user can open.
+    #[unconfined]
+    pub fn folder(&self, dir: &Path) -> bool {
+        if !self.ours(dir) || fs::create_dir_all(dir).is_err() {
+            return false;
+        }
+        // Those between the root and this one too.
+        for above in dir.ancestors() {
+            if !above.starts_with(&self.root) {
+                break;
+            }
+            if fs::set_permissions(above, fs::Permissions::from_mode(0o700)).is_err() {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[unconfined]
+    fn write(&self, file: &Path, body: &[u8], sure: bool) -> bool {
+        let (Some(dir), Some(name)) = (file.parent(), file.file_name().and_then(|n| n.to_str())) else {
+            return false;
+        };
+        if !self.ours(file) || (!dir.is_dir() && !self.folder(dir)) {
+            return false;
+        }
+        let n = self.parts.fetch_add(1, Ordering::Relaxed);
+        let part = file.with_file_name(format!(".{}.{}.{}.part", name, std::process::id(), n).as_str());
+        let Ok(mut out) = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&part) else {
+            return false;
+        };
+        let written = out.write_all(body).is_ok() && (!sure || out.sync_all().is_ok());
+        drop(out);
+        if !written || fs::rename(&part, file).is_err() {
+            let _ = fs::remove_file(&part);
+            return false;
+        }
+        true
+    }
+
+    /// Writes a file that only this user can read, whole or not at all: it is written beside its
+    /// place, flushed to the disk, and renamed.
+    #[unconfined]
+    pub fn save(&self, file: &Path, body: &[u8]) -> bool {
+        self.write(file, body, true)
+    }
+
+    /// The same for something that can be made again, so it isn't flushed; and it isn't written if
+    /// that is what the file already holds.
+    #[unconfined]
+    pub fn keep(&self, file: &Path, body: &[u8]) -> bool {
+        if let Ok(old) = fs::read(file) {
+            if old.as_slice() == body {
+                return true;
+            }
+        }
+        self.write(file, body, false)
+    }
+
+    /// The same, but always written, for a file whose time counts.
+    #[unconfined]
+    pub fn put(&self, file: &Path, body: &[u8]) -> bool {
+        self.write(file, body, false)
+    }
+
+    #[unconfined]
+    pub fn rename(&self, from: &Path, to: &Path) -> bool {
+        self.ours(from) && self.ours(to) && fs::rename(from, to).is_ok()
+    }
+
+    /// Whether the file is gone.
+    #[unconfined]
+    pub fn remove(&self, file: &Path) -> bool {
+        if fs::symlink_metadata(file).is_err() {
+            return true;
+        }
+        self.ours(file) && fs::remove_file(file).is_ok()
+    }
+
+    /// Removes a folder and all in it.
+    #[unconfined]
+    pub fn remove_all(&self, dir: &Path) -> bool {
+        match fs::symlink_metadata(dir) {
+            Ok(meta) if meta.is_dir() => self.ours(dir) && fs::remove_dir_all(dir).is_ok(),
+            Ok(_) => false,
+            Err(_) => true,
+        }
+    }
+
+    /// Clears away files that were being written when the server last stopped.
+    #[unconfined]
+    pub fn sweep(&self) {
+        let mut folders = vec![self.root.clone()];
+        while let Some(dir) = folders.pop() {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries {
+                let Ok(entry) = entry else {
+                    continue;
+                };
+                let path = entry.path();
+                let is_dir = match entry.file_type() {
+                    Ok(t) => t.is_dir(),
+                    Err(_) => false,
+                };
+                if is_dir {
+                    folders.push(path);
+                    continue;
+                }
+                let unfinished = match path.file_name().and_then(|n| n.to_str()) {
+                    Some(name) => name.starts_with(".") && name.ends_with(".part"),
+                    None => false,
+                };
+                if unfinished {
+                    self.remove(&path);
+                }
+            }
+        }
+    }
+}

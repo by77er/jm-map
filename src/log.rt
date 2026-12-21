@@ -1,0 +1,18 @@
+//! What the server says: its log on standard error, and a command's answer on standard output.
+//! Unlike `eprintln!` and `println!`, these can't panic when nobody is there to read.
+
+use std::io::Write;
+
+#[unconfined]
+pub fn note(text: &str) {
+    let mut line = String::from(text);
+    line.push_str("\n");
+    let _ = std::io::stderr().write_all(line.as_bytes());
+}
+
+#[unconfined]
+pub fn tell(text: &str) {
+    let mut line = String::from(text);
+    line.push_str("\n");
+    let _ = std::io::stdout().write_all(line.as_bytes());
+}

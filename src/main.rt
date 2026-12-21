@@ -5,11 +5,28 @@
 //! Settings come from the environment:
 //!   JM_DATA      JourneyMap's data folder (…/minecraft/journeymap/data)
 //!   COORDS_FILE  the screenshot log, minecraft-coordinates.json
-//!   CACHE_DIR    where thumbnails are kept (default ~/.cache/jm-map)
+//!   DATA_DIR     the server's own folder, for all that it writes (default ~/.local/share/jm-map);
+//!                store.rt says what is in it. It and JM_DATA must be apart
 //!   PORT         the port to listen on at 127.0.0.1 (default 8095)
-//!   UPLOADS_DIR  friends' keys and what they sent (default ~/.local/share/jm-map/uploads)
+//!   REQUEST_THREADS, DRAW_THREADS   how many answer requests, and draw (default: by the cores)
+//!   DRAW_QUIET, DRAW_LONGEST        a region is drawn once nothing new has come for it for the
+//!                first, but waits no longer than the second, in milliseconds (default 3000, 15000)
+//!   AFTER_CRASH   `yes` if the server crashed when it last ran (play/start.sh sees to that)
+//!
+//! Its threads:
+//!   accept       takes new connections and passes them on (this file)
+//!   network      reads requests and sends answers, for all connections at once (net.rt)
+//!   workers      answer requests, each one at a time, from one bounded queue (this file)
+//!   merger       puts what was uploaded with what is kept (uploads.rt)
+//!   drawers      draw the regions that are due, from a queue of their own (agenda.rt, draw.rt)
+//!   keeper       releases what is due, and notices when a command changed the settings
+//!   watcher      looks for changes of the map mod's files, for all open maps (watch.rt)
+//!   biomes       keeps the biome index (biomes.rt)
 //!
 //! With arguments it doesn't serve, but manages the friends who may upload (see friends.rt).
+//!
+//! A panic would end the whole server, so Rattle proves that nothing in it can panic. What is left
+//! is running out of memory or stack.
 //!
 //! Routes (GET and HEAD only, but for the last):
 //!   /, /style.css, /pkg/viewer.js, /pkg/viewer_bg.wasm   the viewer, built into the binary
@@ -18,17 +35,20 @@
 //!   /api/coords                      rows of the screenshot log
 //!   /api/biomes                      each patch of each explored biome (see biomes.rt)
 //!   /biomes/<folders…>/<x>,<z>.json  a region's biomes, cell by cell
-//!   /api/events                      server-sent events as tiles and places change (see live.rt)
+//!   /api/events                      server-sent events as tiles and places change (see watch.rt)
 //!   /tiles/<folders…>/<x>,<z>.png    one tile
 //!   /thumbs/<level>/<folders…>/<x>,<z>.png   a tile of 2^level × 2^level tiles, shrunk to one
 //!   /api/contribute/v1/…             where friends' mods send what they saw (see receive.rt)
 
 #![targets("x86_64-linux")]
+#![never_panics]
 
 /// Generated at build time by tools/embed.sh: the page and the viewer, as byte arrays.
+mod agenda;
 mod assets;
 mod batch;
 mod biomes;
+mod clock;
 mod colors;
 mod coords;
 mod draw;
@@ -37,31 +57,44 @@ mod gzip;
 mod journeymap;
 mod journeymap_cache;
 mod json;
-mod live;
+mod log;
 mod map;
 mod model;
 mod nbt;
+mod net;
 mod png;
+mod queue;
 mod receive;
 mod sha256;
+mod store;
 mod thumbs;
 mod uploads;
+mod watch;
 
 use std::env;
 use std::fs;
-use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::signal::{Signal, Signals};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread::Builder;
 
+use agenda::Agenda;
+use draw::{Outcome, Painter};
 use map::Map;
+use net::{Job, Net, Order, Then};
+use queue::Queue;
+use store::Store;
 
 #[derive(Drop)]
 struct Config {
     map: Map,
     coords_file: PathBuf,
-    cache_dir: PathBuf,
-    uploads_dir: PathBuf,
+    store: Store,
+    thumbs: thumbs::Thumbs,
+    limits: receive::Limits,
 }
 
 #[derive(Drop)]
@@ -189,12 +222,10 @@ fn thumb(config: &Config, rest: &[u8]) -> Response {
         None => return text("400 Bad Request", "bad path"),
     };
     let mut layer: Vec<String> = Vec::new();
-    let mut cache = config.cache_dir.clone();
     for part in parts.iter().skip(1).take(parts.len().saturating_sub(2)) {
         let Some(folder) = segment(part) else {
             return text("400 Bad Request", "bad path");
         };
-        cache.push(folder.as_str());
         layer.push(folder);
     }
     let Some(name) = segment(last) else {
@@ -203,16 +234,16 @@ fn thumb(config: &Config, rest: &[u8]) -> Response {
     let Some((x, z)) = model::tile_name(name.as_str()) else {
         return text("404 Not Found", "no such tile");
     };
-    match thumbs::get(&config.map, &layer, &cache, level, x, z) {
+    match config.thumbs.get(&config.map, &layer, level, x, z) {
         Some(body) => file_response(body),
         None => text("404 Not Found", "no such tile"),
     }
 }
 
-/// /biomes/<folders…>/<x>,<z>.json, which the biome index keeps in the cache folder
+/// /biomes/<folders…>/<x>,<z>.json, which the biome index keeps in the data folder
 #[unconfined]
 fn region(config: &Config, rest: &[u8]) -> Response {
-    let mut path = config.cache_dir.join("biomes");
+    let mut path = config.store.root().join("biomes");
     let parts: Vec<&[u8]> = rest.split(|&c| c == b'/').collect();
     if parts.len() < 2 || parts.len() > 8 {
         return text("404 Not Found", "no such region");
@@ -257,7 +288,7 @@ fn route(config: &Config, path: &[u8]) -> Response {
         return json_response(coords::to_json(&spots));
     }
     if path == b"/api/biomes" {
-        return json_response(match fs::read(biomes::areas_file(&config.cache_dir)) {
+        return json_response(match fs::read(biomes::areas_file(config.store.root())) {
             Ok(body) => body,
             Err(_) => b"[]".to_vec(),
         });
@@ -350,47 +381,8 @@ fn matches(if_none_match: &[u8], tag: &[u8]) -> bool {
     false
 }
 
-/// Where the request's head ends: the first blank line.
-fn find_end(buf: &[u8]) -> Option<usize> {
-    for i in 0..buf.len() {
-        if let Some(rest) = buf.get(i..) {
-            if rest.starts_with(b"\r\n\r\n") {
-                return Some(i);
-            }
-        }
-    }
-    None
-}
-
-/// Reads the request's head, at most 16 KiB of it, and gives it with what came after it.
 #[unconfined]
-fn read_head(stream: &mut TcpStream) -> Option<(Vec<u8>, Vec<u8>)> {
-    let mut buf: Vec<u8> = Vec::new();
-    let mut chunk = [0u8; 2048];
-    loop {
-        let n = match stream.read(&mut chunk) {
-            Ok(0) | Err(_) => return None,
-            Ok(n) => n,
-        };
-        buf.extend_from_slice(chunk.get(..n)?);
-        if let Some(end) = find_end(&buf) {
-            let rest = buf.get(end.saturating_add(4)..)?.to_vec();
-            buf.truncate(end);
-            return Some((buf, rest));
-        }
-        if buf.len() > 16 * 1024 {
-            return None;
-        }
-    }
-}
-
-#[unconfined]
-fn handle(config: &Config, limits: &mut receive::Limits, mut stream: TcpStream) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
-    let Some((head, rest)) = read_head(&mut stream) else {
-        return;
-    };
+fn handle(config: &Config, stream: TcpStream, head: Vec<u8>, rest: Vec<u8>) -> Order {
     // The request line: METHOD SP PATH SP VERSION
     let line = match head.split(|&c| c == b'\r').next() {
         Some(l) => l,
@@ -411,25 +403,17 @@ fn handle(config: &Config, limits: &mut receive::Limits, mut stream: TcpStream) 
             encoding: header(&head, b"content-encoding"),
             chunked: header(&head, b"transfer-encoding").is_some(),
         };
-        receive::handle(&config.uploads_dir, limits, &request, rest, stream);
-        return;
+        return receive::handle(&config.store, &config.limits, &request, rest, stream);
     }
-    // The live stream keeps its connection, on a thread of its own.
+    // The live stream keeps its connection.
     let bare = match target.split(|&c| c == b'?').next() {
         Some(p) => p,
         None => target,
     };
     if words.len() == 3 && method == b"GET" && bare == b"/api/events" {
         let start = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store, no-transform\r\nX-Accel-Buffering: no\r\nX-Content-Type-Options: nosniff\r\n\r\nretry: 5000\n\n";
-        if stream.write_all(start.as_bytes()).is_err() || stream.flush().is_err() {
-            return;
-        }
-        eprintln!("200 /api/events (open)");
-        let map = config.map.clone();
-        let coords = config.coords_file.clone();
-        let areas = biomes::areas_file(&config.cache_dir);
-        std::thread::spawn_detached(move || live::serve(stream, map, coords, areas));
-        return;
+        log::note("200 /api/events (open)");
+        return Order::Send(stream, start.as_bytes().to_vec(), Then::Follow);
     }
     let (response, is_head) = if words.len() != 3 {
         (text("400 Bad Request", "bad request"), false)
@@ -468,51 +452,296 @@ fn handle(config: &Config, limits: &mut receive::Limits, mut stream: TcpStream) 
     if !is_head && !not_modified {
         out.extend_from_slice(&response.body);
     }
-    let _ = stream.write_all(&out);
-    let _ = stream.flush();
     if let Ok(p) = String::from_utf8(target.to_vec()) {
-        eprintln!("{} {} {}", status, p, if not_modified { 0 } else { response.body.len() });
+        log::note(format!("{} {} {}", status, p, if not_modified { 0 } else { response.body.len() }).as_str());
+    }
+    Order::Send(stream, out, Then::Close)
+}
+
+/// Something that a thread waits for, and others ring.
+#[derive(Drop)]
+struct Bell {
+    rung: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl Bell {
+    fn new() -> Bell {
+        Bell { rung: Mutex::new(true), changed: Condvar::new() }
+    }
+
+    fn ring(&self) {
+        *self.rung.lock() = true;
+        self.changed.notify_all();
+    }
+
+    fn wait(&self) {
+        loop {
+            let news = self.changed.listen();
+            {
+                let mut rung = self.rung.lock();
+                if *rung {
+                    *rung = false;
+                    return;
+                }
+            }
+            news.wait();
+        }
+    }
+}
+
+/// What the threads share.
+#[derive(Drop)]
+struct Server {
+    config: Config,
+    net: Arc<Net>,
+    jobs: Arc<Queue<Job>>,
+    agenda: Arc<Agenda>,
+    painter: Painter,
+    /// Rings when something was uploaded.
+    inbox: Bell,
+    /// How many threads are at work on something that a clean stop waits for.
+    working: AtomicUsize,
+}
+
+/// Answers requests, one at a time, for as long as the server runs.
+#[unconfined]
+fn work(server: &Server) {
+    while let Some(job) = server.jobs.take() {
+        server.working.fetch_add(1, Ordering::SeqCst);
+        let order = match job {
+            Job::Request(stream, head, rest) => handle(&server.config, stream, head, rest),
+            Job::Upload(stream, upload, body) => {
+                let (order, new) = receive::arrive(&server.config.store, &upload, body, stream);
+                if new {
+                    server.inbox.ring();
+                }
+                order
+            }
+        };
+        server.net.order(order);
+        server.working.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Merges uploads as they come, one at a time and in their order.
+#[unconfined]
+fn merge(server: &Server) {
+    let crashed = setting("AFTER_CRASH", "") == "yes";
+    loop {
+        server.inbox.wait();
+        loop {
+            server.working.fetch_add(1, Ordering::SeqCst);
+            let mut changes = Vec::new();
+            let more = !server.net.stopping.load(Ordering::SeqCst)
+                && uploads::merge_some(&server.config.store, crashed, &server.painter.lock, &mut changes);
+            let now = clock::steady();
+            for change in changes.iter() {
+                for spot in server.painter.touched(change) {
+                    server.agenda.mark(spot, now, false);
+                }
+            }
+            server.working.fetch_sub(1, Ordering::SeqCst);
+            if !more {
+                break;
+            }
+        }
+    }
+}
+
+/// Draws the regions that are due, one at a time.
+#[unconfined]
+fn draw(server: &Server) {
+    while let Some(spot) = server.agenda.ready.take() {
+        server.working.fetch_add(1, Ordering::SeqCst);
+        server.agenda.begin(&spot);
+        let start = clock::steady();
+        let outcome = if server.net.stopping.load(Ordering::SeqCst) { Outcome::Later } else { server.painter.draw(&spot) };
+        let end = clock::steady();
+        if let Outcome::Done(n) = outcome {
+            if n > 0 {
+                let place = match spot.1 {
+                    Some(batch::Place::Surface) => String::from("surface"),
+                    Some(batch::Place::Slice(n)) => format!("slice {}", n),
+                    None => String::from("biomes"),
+                };
+                log::note(format!("drew {} of {} {} {},{} in {} ms", n, spot.0, place, spot.2, spot.3, end.saturating_sub(start)).as_str());
+            }
+        }
+        server.agenda.end(&spot, end, outcome == Outcome::Later);
+        server.working.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// When the files that commands write last changed.
+#[unconfined]
+fn commanded(store: &Store) -> Vec<(i64, i64, u64)> {
+    let mut out = Vec::new();
+    for name in ["settings", "worlds", "friends"] {
+        out.push(match fs::metadata(store.join(name)) {
+            Ok(meta) => (meta.mtime(), meta.mtime_nsec(), meta.ino()),
+            Err(_) => (0, 0, 0),
+        });
+    }
+    out
+}
+
+/// Releases what is due to be drawn, and goes over everything once a command changed the settings.
+#[unconfined]
+fn keep(server: &Server) {
+    let mut before: Vec<(i64, i64, u64)> = Vec::new();
+    let mut rounds: u32 = 0;
+    loop {
+        let now = commanded(&server.config.store);
+        if now != before {
+            before = now;
+            server.config.map.show(friends::settings(&server.config.store).shows);
+            server.painter.tidy();
+            for spot in server.painter.all() {
+                server.agenda.mark(spot, clock::steady(), true);
+            }
+            server.inbox.ring();
+        }
+        server.agenda.release(clock::steady());
+        clock::sleep(if server.agenda.is_empty() { 1000 } else { 250 });
+        // Something other than this server may have put a body in an inbox.
+        rounds = rounds.wrapping_add(1);
+        if rounds % 60 == 0 {
+            server.inbox.ring();
+        }
+    }
+}
+
+/// Waits for the signal to stop, lets what was begun be finished, and ends the server.
+#[unconfined]
+fn stop(server: &Server, signals: &Signals) {
+    let _ = signals.wait();
+    log::note("jm-map: stopping");
+    server.net.stopping.store(true, Ordering::SeqCst);
+    let until = clock::steady().saturating_add(8000);
+    let mut calm: u32 = 0;
+    // Quiet for a moment, as work can be on its way from one thread to the next.
+    while clock::steady() < until && calm < 3 {
+        clock::sleep(50);
+        let quiet = server.working.load(Ordering::SeqCst) == 0 && server.jobs.len() == 0 && server.net.busy.load(Ordering::SeqCst) == 0;
+        calm = if quiet { calm.saturating_add(1) } else { 0 };
+    }
+    log::note("jm-map: stopped");
+    std::process::exit(0);
+}
+
+/// A setting that is a number, kept within bounds.
+#[unconfined]
+fn number(name: &str, default: i64, least: i64, most: i64) -> i64 {
+    let given = match setting(name, "").parse::<i64>() {
+        Ok(n) => n,
+        Err(_) => default,
+    };
+    std::cmp::min(std::cmp::max(given, least), most)
+}
+
+/// Ends the server if Linux refused to start a thread of it.
+#[unconfined]
+fn need(started: bool) {
+    if !started {
+        log::note("jm-map: can't start a thread");
+        std::process::exit(1);
     }
 }
 
 #[unconfined]
 fn main() {
-    let cache_dir = PathBuf::from(setting("CACHE_DIR", format!("{}/.cache/jm-map", setting("HOME", ".")).as_str()));
-    let config = Config {
-        map: Map::new(PathBuf::from(setting("JM_DATA", "./journeymap/data")), &cache_dir),
-        coords_file: PathBuf::from(setting("COORDS_FILE", "./minecraft-coordinates.json")),
-        cache_dir,
-        uploads_dir: PathBuf::from(setting("UPLOADS_DIR", format!("{}/.local/share/jm-map/uploads", setting("HOME", ".")).as_str())),
+    let words: Vec<String> = match env::try_args() {
+        Ok(words) => words.skip(1).collect(),
+        Err(_) => Vec::new(),
     };
-    if let Ok(words) = env::try_args() {
-        let words: Vec<String> = words.skip(1).collect();
-        if !words.is_empty() {
-            std::process::exit(friends::command(&config.uploads_dir, &words));
+    let theirs = PathBuf::from(setting("JM_DATA", "./journeymap/data"));
+    let own = PathBuf::from(setting("DATA_DIR", format!("{}/.local/share/jm-map", setting("HOME", ".")).as_str()));
+    let store = match Store::open(&own, &theirs) {
+        Ok(store) => store,
+        Err(why) => {
+            log::note(format!("jm-map: {}", why).as_str());
+            std::process::exit(1);
         }
+    };
+    if !words.is_empty() {
+        std::process::exit(friends::command(&store, &words));
     }
-    let address = format!("127.0.0.1:{}", setting("PORT", "8095"));
-    let Ok(listener) = TcpListener::bind(address.as_str()) else {
-        eprintln!("jm-map: can't listen on {}", address);
+    // Before any thread starts, as each has to leave these signals to the one that waits for them.
+    let Ok(signals) = Signals::new(&[Signal::Terminate, Signal::Interrupt]) else {
+        log::note("jm-map: can't wait for signals");
         std::process::exit(1);
     };
-    eprintln!("jm-map: listening on http://{}", address);
-    let (map, cache) = (config.map.clone(), config.cache_dir.clone());
-    std::thread::spawn_detached(move || biomes::keep(map, cache));
+    let address = format!("127.0.0.1:{}", setting("PORT", "8095"));
+    let Ok(listener) = TcpListener::bind(address.as_str()) else {
+        log::note(format!("jm-map: can't listen on {}", address).as_str());
+        std::process::exit(1);
+    };
+    let Some((net, ear)) = Net::new() else {
+        log::note("jm-map: can't make a socket");
+        std::process::exit(1);
+    };
+    store.sweep();
     let paint = match assets::find(b"colors.txt") {
         Some((text, _)) => String::from_utf8(text).unwrap_or(String::new()),
         None => String::new(),
     };
-    let uploads = config.uploads_dir.clone();
-    let mut drawer = draw::Drawer::new(config.map.clone(), config.cache_dir.clone(), uploads.clone(), colors::Colors::read(paint.as_str()));
-    std::thread::spawn_detached(move || loop {
-        uploads::merge_some(&uploads);
-        drawer.round();
-        std::thread::sleep(Duration::from_secs(1));
+    let map = Map::new(theirs, store.root());
+    map.show(friends::settings(&store).shows);
+    let net = Arc::new(net);
+    let jobs = Arc::new(Queue::new(256));
+    let agenda = Arc::new(Agenda::new(number("DRAW_QUIET", 3000, 0, 600_000), number("DRAW_LONGEST", 15_000, 0, 600_000)));
+    let server = Arc::new(Server {
+        config: Config {
+            map: map.clone(),
+            coords_file: PathBuf::from(setting("COORDS_FILE", "./minecraft-coordinates.json")),
+            store: store.clone(),
+            thumbs: thumbs::Thumbs::new(store.clone()),
+            limits: receive::Limits::new(),
+        },
+        net: net.clone(),
+        jobs: jobs.clone(),
+        agenda: agenda.clone(),
+        painter: Painter { map: map.clone(), store: store.clone(), colors: colors::Colors::read(paint.as_str()), lock: Arc::new(RwLock::new(())) },
+        inbox: Bell::new(),
+        working: AtomicUsize::new(0),
     });
-    let mut limits = receive::Limits::new();
-    for stream in listener.incoming() {
-        if let Ok(stream) = stream {
-            handle(&config, &mut limits, stream);
+    let cores = match std::thread::available_parallelism() {
+        Ok(n) => i64::try_from(n.get()).unwrap_or(4),
+        Err(_) => 4,
+    };
+    // Always more workers than there can be uploads at once.
+    let least = i64::try_from(receive::MAX_ARRIVING).unwrap_or(3).saturating_add(1);
+    let workers = number("REQUEST_THREADS", std::cmp::min(std::cmp::max(cores, 8), 16), least, 64);
+    let drawers = number("DRAW_THREADS", std::cmp::min(std::cmp::max(cores / 4, 1), 4), 1, 32);
+
+    let (n, j) = (net.clone(), jobs);
+    need(Builder::new().spawn(move || net::run(n, ear, j)).is_ok());
+    for _ in 0..workers {
+        let s = server.clone();
+        need(Builder::new().spawn(move || work(&s)).is_ok());
+    }
+    for _ in 0..drawers {
+        let s = server.clone();
+        need(Builder::new().spawn(move || draw(&s)).is_ok());
+    }
+    let s = server.clone();
+    need(Builder::new().spawn(move || merge(&s)).is_ok());
+    let s = server.clone();
+    need(Builder::new().spawn(move || keep(&s)).is_ok());
+    let (m, s, n) = (map.clone(), store.clone(), net.clone());
+    need(Builder::new().spawn(move || biomes::keep(m, s, n)).is_ok());
+    let (c, a, n) = (server.config.coords_file.clone(), biomes::areas_file(store.root()), net.clone());
+    need(Builder::new().spawn(move || watch::run(map, c, a, n, agenda)).is_ok());
+    let s = server.clone();
+    need(Builder::new().spawn(move || stop(&s, &signals)).is_ok());
+    log::note(format!("jm-map: listening on http://{} with {} workers and {} drawers", address, workers, drawers).as_str());
+
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => net.arrive(stream),
+            // Such as too many open files. That passes.
+            Err(_) => clock::sleep(20),
         }
     }
 }

@@ -111,7 +111,12 @@ impl Source {
         journeymap_cache::read(file, cells, names, buffer)
     }
 
-    fn folder(&self, path: &[String]) -> PathBuf {
+    /// What a layer of these folders shows, without its tiles.
+    pub fn named(path: &[String]) -> Layer {
+        layer(path, Vec::new())
+    }
+
+    pub fn folder(&self, path: &[String]) -> PathBuf {
         let mut out = self.root.clone();
         for part in path.iter() {
             out.push(part.as_str());

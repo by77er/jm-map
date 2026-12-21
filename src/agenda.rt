@@ -1,0 +1,113 @@
+//! Which regions are due to be drawn again. A region waits until nothing new has come for it for
+//! `quiet` milliseconds, so that someone walking through it doesn't have it drawn every second, but
+//! no longer than `longest`. Each is here once, and one drawer at a time has it: what comes while
+//! it is being drawn makes it due once more afterwards.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+use crate::batch::Place;
+use crate::queue::Queue;
+
+/// A region of a layer: its dimension, place, x and z. Without a place it is the Nether's biome
+/// map, which is made from all of its caves.
+pub type Spot = (String, Option<Place>, i64, i64);
+
+#[derive(Drop, Clone, Copy, PartialEq)]
+enum State {
+    Waiting,
+    /// In the drawers' queue, or being drawn.
+    Taken,
+}
+
+#[derive(Drop, Clone, Copy)]
+struct Item {
+    state: State,
+    /// When it became due, and when something last came for it.
+    first: i64,
+    last: i64,
+    /// Whether a drawer has begun, and something came since.
+    begun: bool,
+    again: bool,
+}
+
+#[derive(Drop)]
+pub struct Agenda {
+    items: Mutex<HashMap<Spot, Item>>,
+    pub ready: Queue<Spot>,
+    quiet: i64,
+    longest: i64,
+}
+
+impl Agenda {
+    pub fn new(quiet: i64, longest: i64) -> Agenda {
+        Agenda { items: Mutex::new(HashMap::new()), ready: Queue::new(4096), quiet, longest }
+    }
+
+    /// Something came for a region. With `at_once` it doesn't wait for quiet.
+    pub fn mark(&self, spot: Spot, now: i64, at_once: bool) {
+        let first = if at_once { now.saturating_sub(self.longest) } else { now };
+        let mut items = self.items.lock();
+        if let Some(item) = items.get_mut(&spot) {
+            item.last = now;
+            item.first = std::cmp::min(item.first, first);
+            if item.begun && !item.again {
+                item.again = true;
+                item.first = first;
+            }
+            return;
+        }
+        items.insert(spot, Item { state: State::Waiting, first, last: now, begun: false, again: false });
+    }
+
+    /// Gives the drawers what has waited long enough, the longest first.
+    pub fn release(&self, now: i64) {
+        let mut items = self.items.lock();
+        let mut ripe: Vec<(i64, Spot)> = Vec::new();
+        for (spot, item) in items.iter() {
+            let waited = now.saturating_sub(item.first) >= self.longest || now.saturating_sub(item.last) >= self.quiet;
+            if item.state == State::Waiting && waited {
+                ripe.push((item.first, spot.clone()));
+            }
+        }
+        ripe.sort_by_key(|r| r.0);
+        for (_, spot) in ripe {
+            if self.ready.offer(spot.clone()).is_err() {
+                return;
+            }
+            if let Some(item) = items.get_mut(&spot) {
+                item.state = State::Taken;
+            }
+        }
+    }
+
+    /// A drawer begins with a region it took from `ready`.
+    pub fn begin(&self, spot: &Spot) {
+        if let Some(item) = self.items.lock().get_mut(spot) {
+            item.begun = true;
+        }
+    }
+
+    /// It is done with it, and if `retry`, it couldn't draw it now.
+    pub fn end(&self, spot: &Spot, now: i64, retry: bool) {
+        let mut items = self.items.lock();
+        let Some(item) = items.get_mut(spot) else {
+            return;
+        };
+        if !item.again && !retry {
+            items.remove(spot);
+            return;
+        }
+        let (first, last) = if item.again { (item.first, item.last) } else { (now, now) };
+        *item = Item { state: State::Waiting, first, last, begun: false, again: false };
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.lock().is_empty()
+    }
+
+    /// How many regions a drawer is at work on.
+    pub fn at_work(&self) -> usize {
+        self.items.lock().values().filter(|i| i.begun).count()
+    }
+}

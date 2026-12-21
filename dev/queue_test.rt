@@ -1,0 +1,109 @@
+//! Tests what Rattle doesn't prove of src/queue.rt: many threads put into and take from one queue,
+//! with random pauses, while it is closed with things in it, and closed empty. Everything that was
+//! let in must come out exactly once, and every thread must end.
+//!
+//!   bazel run //:queue_test
+
+#![targets("x86_64-linux")]
+
+mod queue;
+
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use queue::Queue;
+
+fn next(seed: &mut u64) -> u64 {
+    *seed = *seed ^ seed.wrapping_shl(13);
+    *seed = *seed ^ seed.wrapping_shr(7);
+    *seed = *seed ^ seed.wrapping_shl(17);
+    *seed
+}
+
+#[unconfined]
+fn pause(seed: &mut u64) {
+    match next(seed) % 64 {
+        0 => thread::sleep(Duration::from_micros(next(seed) % 300)),
+        1..=8 => thread::yield_now(),
+        _ => {}
+    }
+}
+
+/// One round: `givers` threads put in, `takers` take, and it is closed after `open` microseconds.
+#[unconfined]
+fn round(seed: u64, givers: u64, takers: u64, most: usize, open: u64) -> bool {
+    let queue: Arc<Queue<u64>> = Arc::new(Queue::new(most));
+    let let_in: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
+    let came_out: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
+    let ended = Arc::new(AtomicU64::new(0));
+    for g in 0..givers {
+        let (queue, all, ended) = (queue.clone(), let_in.clone(), ended.clone());
+        thread::spawn_detached(move || {
+            let mut seed = seed.wrapping_mul(31).wrapping_add(g).wrapping_mul(0x9E3779B97F4A7C15) | 1;
+            let mut mine = Vec::new();
+            for i in 0..400u64 {
+                let item = g.wrapping_mul(1_000_000).wrapping_add(i);
+                if queue.offer(item).is_ok() {
+                    mine.push(item);
+                }
+                pause(&mut seed);
+            }
+            all.lock().extend_from_slice(&mine);
+            ended.fetch_add(1, Ordering::SeqCst);
+        });
+    }
+    for t in 0..takers {
+        let (queue, all, ended) = (queue.clone(), came_out.clone(), ended.clone());
+        thread::spawn_detached(move || {
+            let mut seed = seed.wrapping_mul(37).wrapping_add(t).wrapping_mul(0xD1B54A32D192ED03) | 1;
+            let mut mine = Vec::new();
+            while let Some(item) = queue.take() {
+                mine.push(item);
+                pause(&mut seed);
+            }
+            all.lock().extend_from_slice(&mine);
+            ended.fetch_add(1, Ordering::SeqCst);
+        });
+    }
+    thread::sleep(Duration::from_micros(open));
+    queue.close();
+    let start = Instant::now();
+    while ended.load(Ordering::SeqCst) != givers.wrapping_add(takers) {
+        if start.elapsed() > Duration::from_secs(20) {
+            println!("a thread never ended (seed {})", seed);
+            return false;
+        }
+        thread::sleep(Duration::from_micros(100));
+    }
+    let mut a = let_in.lock().clone();
+    let mut b = came_out.lock().clone();
+    a.sort();
+    b.sort();
+    if a != b {
+        println!("{} went in and {} came out (seed {})", a.len(), b.len(), seed);
+        return false;
+    }
+    true
+}
+
+#[unconfined]
+fn main() {
+    let mut seed: u64 = 88172645463325252;
+    let mut bad: u32 = 0;
+    let rounds: u32 = 3000;
+    for _ in 0..rounds {
+        let s = next(&mut seed);
+        let givers = next(&mut seed) % 12;
+        let takers = (next(&mut seed) % 12).wrapping_add(1);
+        let most = usize::try_from(next(&mut seed) % 40).unwrap_or(1);
+        // Often before anything came, and often after all of it.
+        let open = (next(&mut seed) % 8).wrapping_mul(next(&mut seed) % 800);
+        if !round(s, givers, takers, most, open) {
+            bad = bad.saturating_add(1);
+        }
+    }
+    println!("{} rounds, {} bad", rounds, bad);
+    std::process::exit(if bad == 0 { 0 } else { 1 });
+}

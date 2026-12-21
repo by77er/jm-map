@@ -59,8 +59,28 @@ a new world, the code stays the same, so run
 | `jm-map worlds remove NAME` | refuse a world from now on; what was sent of it stays |
 | `jm-map worlds erase NAME` | and what was sent of it is deleted too |
 | `jm-map worlds fresh NAME` | take what was sent of it off the map, into `archive` in the folder below |
-| `jm-map uploads status` / `on` / `off` | off refuses all uploads; what was sent stays on the map |
+| `jm-map uploads status` / `on` | |
+| `jm-map uploads off` | refuses all uploads and takes what was sent off the map, so it shows only JourneyMap's tiles; `on` brings it back |
+| `jm-map uploads pause` | refuses all uploads, but what was sent stays on the map |
 
-None of these needs a restart. Everything is in `~/.local/share/jm-map/uploads`, or `UPLOADS_DIR`;
-nothing in it is served. The drawn tiles are in the cache folder's `drawn`, and are made again if
-deleted. `tools/colors.py` makes the blocks' colours from the mod's export of the game's textures.
+None of these needs a restart. To put land from `archive` back, move its `kept` folder back into
+`land/CODE` and run `jm-map uploads on`.
+
+The server writes only to its own folder, `~/.local/share/jm-map` (or `DATA_DIR`):
+
+| Folder | |
+| --- | --- |
+| `uploads` | friends' keys and what they sent; nothing in it is served. Back this one up |
+| `drawn`, `drawn-thumbs` | tiles with friends' land in them, and their thumbnails |
+| `thumbs`, `biomes` | thumbnails of JourneyMap's own tiles, and the biome index |
+
+All but `uploads` is made again if deleted. JourneyMap's folder is only ever read: the server won't
+start if either folder is inside the other, only `src/store.rt` may write (`dev/only_store_writes.sh`
+checks that), and `start.sh` mounts JourneyMap's folder read-only for it.
+
+A region is drawn again once nothing new has come for it for 3 seconds, or after 15 seconds if it
+keeps coming (`DRAW_QUIET` and `DRAW_LONGEST`, in milliseconds). An upload that was being merged when
+the server stopped is tried again by itself; if the server crashes at that too, it is moved to
+`land/CODE/aside` and left alone.
+
+`tools/colors.py` makes the blocks' colours from the mod's export of the game's textures.

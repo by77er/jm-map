@@ -99,7 +99,7 @@ pub fn hex(bytes: &[u8]) -> String {
 
 /// A short name for a file, which doesn't tell where it is.
 pub fn short(file: &std::path::Path) -> String {
-    let hash = hash(format!("{}", file.display()).as_bytes());
+    let hash = hash(crate::store::shown(file).as_bytes());
     hex(hash.get(..8).unwrap_or(&[]))
 }
 

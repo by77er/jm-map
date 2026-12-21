@@ -1,27 +1,28 @@
 //! Takes uploads over HTTP: /api/contribute/v1, as map-mod's PROTOCOL.md has it. This is the only
 //! part of the server that takes anything in, and all it does with a body is check it and hand it
 //! to uploads.rt. A key is checked before the body is read, and every limit before memory is used.
+//! The bytes themselves are read and written by net.rt.
 
 use std::collections::HashMap;
-use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::AtomicUsize;
 
 use crate::batch;
 use crate::batch::Refusal;
+use crate::clock;
 use crate::friends;
 use crate::json;
+use crate::log;
+use crate::net::{Order, Seat, Then, Upload};
+use crate::store::Store;
 use crate::uploads;
 use crate::uploads::Taken;
 
-/// How many uploads may arrive at once. Each may take MAX_BODY + MAX_UNPACKED of memory, and
-/// about as much again for what it unpacks to.
-const MAX_ARRIVING: usize = 4;
-/// How many refused requests may have what is left of them read at once.
-const MAX_LEAVING: usize = 16;
+/// How many uploads may be on their way at once, until they are answered. Each may take MAX_BODY +
+/// MAX_UNPACKED of memory, and about as much again for what it unpacks to. It is also less than the
+/// workers there are, so that uploads never hold up the map.
+pub const MAX_ARRIVING: usize = 3;
 
 /// Something that refills with time: `most` at once, then one every `every` milliseconds.
 #[derive(Drop, Clone, Copy)]
@@ -52,21 +53,40 @@ impl Bucket {
 
 /// How much has been asked lately. It holds an entry a friend, never one for a wrong key.
 #[derive(Drop)]
-pub struct Limits {
+struct Asked {
     keys: HashMap<String, Bucket>,
     failed: Bucket,
+}
+
+#[derive(Drop)]
+pub struct Limits {
+    asked: Mutex<Asked>,
     arriving: Arc<AtomicUsize>,
-    leaving: Arc<AtomicUsize>,
 }
 
 impl Limits {
     pub fn new() -> Limits {
         Limits {
-            keys: HashMap::new(),
-            failed: Bucket { left: 0, filled: 0 },
+            asked: Mutex::new(Asked { keys: HashMap::new(), failed: Bucket { left: 0, filled: 0 } }),
             arriving: Arc::new(AtomicUsize::new(0)),
-            leaving: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    /// Takes one of a friend's requests, or gives how many seconds to wait.
+    fn ask(&self, friend: &str, now: i64) -> Option<i64> {
+        let mut asked = self.asked.lock();
+        let mut bucket = match asked.keys.get(friend) {
+            Some(&b) => b,
+            None => Bucket { left: 20, filled: now },
+        };
+        let wait = bucket.take(now, 20, 1000);
+        asked.keys.insert(String::from(friend), bucket);
+        wait
+    }
+
+    /// One small limit for all wrong keys together. Right ones never touch it.
+    fn fail(&self, now: i64) -> Option<i64> {
+        self.asked.lock().failed.take(now, 20, 3000)
     }
 }
 
@@ -88,8 +108,7 @@ fn refuse(status: &'static str, code: &str, message: &str, wait: i64) -> Answer 
     Answer { status, wait, body }
 }
 
-#[unconfined]
-fn send(stream: &mut TcpStream, answer: &Answer) {
+fn written(answer: &Answer) -> Vec<u8> {
     let mut out = Vec::new();
     json::raw(&mut out, "HTTP/1.1 ");
     json::raw(&mut out, answer.status);
@@ -101,10 +120,14 @@ fn send(stream: &mut TcpStream, answer: &Answer) {
     }
     json::raw(&mut out, "\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n");
     out.extend_from_slice(&answer.body);
-    let _ = stream.write_all(&out);
-    let _ = stream.flush();
+    out
+}
+
+#[unconfined]
+fn send(stream: TcpStream, answer: &Answer, then: Then) -> Order {
     // Never the key, the world or the friend.
-    eprintln!("{} (upload)", answer.status);
+    log::note(format!("{} (upload)", answer.status).as_str());
+    Order::Send(stream, written(answer), then)
 }
 
 /// The request, as main.rt read it.
@@ -127,65 +150,23 @@ enum Next {
     Body(String, String, usize),
 }
 
-/// Answers a request, on a thread of its own if there is a body to read. `start` is what of the
-/// body came with the head.
+/// Answers a request, or has its body read. `start` is what of the body came with the head.
 #[unconfined]
-pub fn handle(dir: &Path, limits: &mut Limits, request: &Request, start: Vec<u8>, mut stream: TcpStream) {
+pub fn handle(dir: &Store, limits: &Limits, request: &Request, start: Vec<u8>, stream: TcpStream) -> Order {
     let has_body = request.chunked
         || match request.length {
             Some(l) => l != b"0",
             None => false,
         };
     match decide(dir, limits, request) {
-        Next::Answer(answer) => {
-            if !has_body {
-                send(&mut stream, &answer);
-                return;
+        Next::Answer(answer) => send(stream, &answer, if has_body { Then::Leave } else { Then::Close }),
+        Next::Body(friend, world, length) => match Seat::take(&limits.arriving, MAX_ARRIVING) {
+            Some(seat) => Order::Read(stream, Upload { friend, world, seat }, start, length),
+            None => {
+                let answer = refuse("429 Too Many Requests", "slow_down", "The server is busy with other uploads.", 2);
+                send(stream, &answer, Then::Leave)
             }
-            // Closing with unread data can lose the answer on its way, so read on for a moment.
-            let counter = limits.leaving.clone();
-            if counter.fetch_add(1, Ordering::SeqCst) >= MAX_LEAVING {
-                counter.fetch_sub(1, Ordering::SeqCst);
-                send(&mut stream, &answer);
-                return;
-            }
-            std::thread::spawn_detached(move || {
-                send(&mut stream, &answer);
-                leave(&mut stream);
-                counter.fetch_sub(1, Ordering::SeqCst);
-            });
-        }
-        Next::Body(friend, world, length) => {
-            let counter = limits.arriving.clone();
-            if counter.fetch_add(1, Ordering::SeqCst) >= MAX_ARRIVING {
-                counter.fetch_sub(1, Ordering::SeqCst);
-                send(&mut stream, &refuse("429 Too Many Requests", "slow_down", "The server is busy with other uploads.", 2));
-                return;
-            }
-            let dir = dir.to_path_buf();
-            std::thread::spawn_detached(move || {
-                arrive(&dir, friend.as_str(), world.as_str(), length, start, stream);
-                counter.fetch_sub(1, Ordering::SeqCst);
-            });
-        }
-    }
-}
-
-/// Reads and drops what is still coming, for at most three seconds and 4 MiB.
-#[unconfined]
-fn leave(stream: &mut TcpStream) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
-    let until = friends::now().saturating_add(3000);
-    let mut buffer = [0u8; 8192];
-    let mut left: usize = 4 * 1024 * 1024;
-    while friends::now() < until {
-        match stream.read(&mut buffer) {
-            Ok(0) | Err(_) => return,
-            Ok(n) => match left.checked_sub(n) {
-                Some(l) => left = l,
-                None => return,
-            },
-        }
+        },
     }
 }
 
@@ -205,7 +186,7 @@ fn digits(b: &[u8]) -> Option<usize> {
 
 /// Everything that is settled before any of the body is read.
 #[unconfined]
-fn decide(dir: &Path, limits: &mut Limits, request: &Request) -> Next {
+fn decide(dir: &Store, limits: &Limits, request: &Request) -> Next {
     let settings = friends::settings(dir);
     let friend = match request.authorization {
         Some(a) => friends::check(dir, a),
@@ -222,21 +203,14 @@ fn decide(dir: &Path, limits: &mut Limits, request: &Request) -> Next {
         return Next::Answer(refuse("426 Upgrade Required", "old_protocol", "This server speaks version 1. Please update the mod.", 0));
     }
     let path = path.get(3..).unwrap_or(b"");
-    let now = friends::now();
+    let now = clock::now();
     let Some(friend) = friend else {
-        // One small limit for all wrong keys together. Right ones never touch it.
-        return Next::Answer(match limits.failed.take(now, 20, 3000) {
+        return Next::Answer(match limits.fail(now) {
             None => refuse("401 Unauthorized", "bad_key", "This key doesn't work.", 0),
             Some(wait) => refuse("429 Too Many Requests", "slow_down", "Too many wrong keys. Please wait.", wait),
         });
     };
-    let mut bucket = match limits.keys.get(&friend.id) {
-        Some(&b) => b,
-        None => Bucket { left: 20, filled: now },
-    };
-    let wait = bucket.take(now, 20, 1000);
-    limits.keys.insert(friend.id.clone(), bucket);
-    if let Some(wait) = wait {
+    if let Some(wait) = limits.ask(friend.id.as_str(), now) {
         return Next::Answer(refuse("429 Too Many Requests", "slow_down", "Too many requests. Please wait.", wait));
     }
     // `hello` may leave the world out, and look for it in the answer.
@@ -306,43 +280,26 @@ fn decide(dir: &Path, limits: &mut Limits, request: &Request) -> Next {
     Next::Body(friend.id, world, length)
 }
 
-/// Reads a body of `length` bytes, or gives up after 30 seconds.
+/// Takes an upload whose body has come, or hasn't in time, and says whether something waits to be
+/// merged now.
 #[unconfined]
-fn read_all(stream: &mut TcpStream, start: Vec<u8>, length: usize) -> Option<Vec<u8>> {
-    let until = friends::now().saturating_add(30_000);
-    let mut body = start;
-    let mut buffer = vec![0u8; 65536];
-    while body.len() < length {
-        if friends::now() > until {
-            return None;
-        }
-        let n = match stream.read(&mut buffer) {
-            Ok(0) | Err(_) => return None,
-            Ok(n) => n,
-        };
-        body.extend_from_slice(buffer.get(..n)?);
-    }
-    body.truncate(length);
-    Some(body)
-}
-
-#[unconfined]
-fn arrive(dir: &Path, friend: &str, world: &str, length: usize, start: Vec<u8>, mut stream: TcpStream) {
-    let answer = match read_all(&mut stream, start, length) {
-        Some(body) => store(dir, friend, world, &body),
-        None => refuse("503 Service Unavailable", "incomplete", "The body didn't come whole. Please send it again.", 0),
+pub fn arrive(dir: &Store, upload: &Upload, body: Option<Vec<u8>>, stream: TcpStream) -> (Order, bool) {
+    let (answer, whole) = match body {
+        Some(body) => (store(dir, upload.friend.as_str(), upload.world.as_str(), &body), true),
+        None => (refuse("503 Service Unavailable", "incomplete", "The body didn't come whole. Please send it again.", 0), false),
     };
-    send(&mut stream, &answer);
+    let new = whole && answer.status == "200 OK";
+    (send(stream, &answer, if whole { Then::Close } else { Then::Leave }), new)
 }
 
 /// Whether a friend may still upload.
 #[unconfined]
-fn welcome(dir: &Path, friend: &str) -> bool {
+fn welcome(dir: &Store, friend: &str) -> bool {
     friends::settings(dir).open && friends::list(dir).iter().any(|f| f.active && f.id.as_str() == friend)
 }
 
 #[unconfined]
-fn store(dir: &Path, friend: &str, world: &str, body: &[u8]) -> Answer {
+fn store(dir: &Store, friend: &str, world: &str, body: &[u8]) -> Answer {
     let count = match uploads::read_body(body) {
         Ok(batch) => batch.chunks.len(),
         Err(Refusal::Bad(why)) => return refuse("400 Bad Request", "bad_body", why, 0),

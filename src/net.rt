@@ -1,0 +1,615 @@
+//! All waiting on the network happens on one thread, here. It reads requests, writes answers and
+//! keeps the live streams, for every connection at once, and never waits for a single one: a slow
+//! or stuck client holds a socket and a little memory, and nothing else. What takes time, such as
+//! reading files or checking an upload, is done by a pool of workers (main.rt):
+//!
+//!   accept thread -> arrivals -> this thread -> jobs -> a worker -> orders -> this thread
+//!
+//! Every step has a deadline that counts from its start, so sending a byte now and then doesn't
+//! keep a connection open.
+
+use std::collections::HashMap;
+use std::io::{ErrorKind, Read, Write};
+use std::net::{Shutdown, TcpStream};
+use std::os::fd::AsRawFd;
+use std::os::linux;
+use std::os::unix::net::UnixStream;
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use crate::clock;
+use crate::json;
+use crate::log;
+use crate::queue::Queue;
+
+/// How long a request's head, an upload's body, and an answer may take, in milliseconds.
+const HEAD_TIME: i64 = 10_000;
+const BODY_TIME: i64 = 30_000;
+const ANSWER_TIME: i64 = 60_000;
+/// How long to read on after an answer that came before the whole request had, and how much.
+const LEAVE_TIME: i64 = 3_000;
+const LEAVE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_HEAD: usize = 16 * 1024;
+/// How many connections may be open at once, and how many of them may be live streams.
+const MAX_OPEN: usize = 600;
+const MAX_STREAMS: usize = 300;
+/// What a live stream may have waiting before it is taken to be stuck.
+const MAX_BEHIND: usize = 256 * 1024;
+/// How long a live stream may be silent. Cloudflare closes idle ones.
+const QUIET: i64 = 20_000;
+
+const IN: u32 = 1;
+const OUT: u32 = 4;
+/// What each wait can report: 64 events of 12 bytes.
+const EVENTS: usize = 768;
+const BELL: u64 = 1;
+
+/// One of a limited number of seats. It is free again when this is dropped.
+#[derive(Drop, Clone)]
+pub struct Seat(Arc<Held>);
+
+struct Held(Arc<AtomicUsize>);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl Seat {
+    pub fn take(taken: &Arc<AtomicUsize>, most: usize) -> Option<Seat> {
+        let held = Held(taken.clone());
+        if taken.fetch_add(1, Ordering::SeqCst) >= most {
+            return None;
+        }
+        Some(Seat(Arc::new(held)))
+    }
+}
+
+/// An upload whose sender has been let in.
+#[derive(Drop)]
+pub struct Upload {
+    pub friend: String,
+    pub world: String,
+    /// It has one of the few seats for uploads until it is answered.
+    pub seat: Seat,
+}
+
+/// What a worker is asked.
+#[derive(Drop)]
+pub enum Job {
+    /// Answer a request, given its head and what came after it.
+    Request(TcpStream, Vec<u8>, Vec<u8>),
+    /// Take an upload, given its body, or nothing if it didn't come whole.
+    Upload(TcpStream, Upload, Option<Vec<u8>>),
+}
+
+#[derive(Drop, Clone, Copy, PartialEq)]
+pub enum Then {
+    Close,
+    /// Read and drop what is still coming first. Closing at once could lose the answer.
+    Leave,
+    /// Keep it open as a live stream.
+    Follow,
+}
+
+/// What a worker answers.
+#[derive(Drop)]
+pub enum Order {
+    Send(TcpStream, Vec<u8>, Then),
+    /// Read a body of this many bytes. Some of it may have come already.
+    Read(TcpStream, Upload, Vec<u8>, usize),
+    /// Send this to every live stream.
+    Event(Vec<u8>),
+}
+
+/// The other threads' side.
+#[derive(Drop)]
+pub struct Net {
+    arrivals: Queue<TcpStream>,
+    orders: Mutex<Vec<Order>>,
+    bell: UnixStream,
+    /// How many live streams are open.
+    pub streams: AtomicUsize,
+    /// How many connections have an answer or an upload on its way.
+    pub busy: AtomicUsize,
+    pub stopping: AtomicBool,
+}
+
+impl Net {
+    /// The second is for `run`.
+    #[unconfined]
+    pub fn new() -> Option<(Net, UnixStream)> {
+        let (bell, ear) = UnixStream::pair().ok()?;
+        bell.set_nonblocking(true).ok()?;
+        ear.set_nonblocking(true).ok()?;
+        let net = Net {
+            arrivals: Queue::new(256),
+            orders: Mutex::new(Vec::new()),
+            bell,
+            streams: AtomicUsize::new(0),
+            busy: AtomicUsize::new(0),
+            stopping: AtomicBool::new(false),
+        };
+        Some((net, ear))
+    }
+
+    #[unconfined]
+    fn ring(&self) {
+        // If this would block, the thread has enough to wake it.
+        let _ = (&self.bell).write(&[1]);
+    }
+
+    #[unconfined]
+    pub fn order(&self, order: Order) {
+        self.orders.lock().push(order);
+        self.ring();
+    }
+
+    /// Hands over a new connection. This is all that the accept thread does.
+    #[unconfined]
+    pub fn arrive(&self, stream: TcpStream) {
+        if stream.set_nonblocking(true).is_err() {
+            return;
+        }
+        match self.arrivals.offer(stream) {
+            Ok(()) => self.ring(),
+            Err(mut stream) => {
+                // It doesn't block, and so short an answer fits in a new socket's buffer.
+                let _ = stream.write(&busy_answer());
+                let _ = stream.shutdown(Shutdown::Write);
+            }
+        }
+    }
+}
+
+pub fn busy_answer() -> Vec<u8> {
+    let mut out = Vec::new();
+    json::raw(&mut out, "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 5\r\n");
+    json::raw(&mut out, "Retry-After: 2\r\nCache-Control: no-store\r\nConnection: close\r\n\r\nbusy\n");
+    out
+}
+
+#[derive(Drop)]
+enum Phase {
+    /// What has come of the request's head.
+    Head(Vec<u8>),
+    Body(Upload, Vec<u8>, usize),
+    /// An answer, and how much of it is sent.
+    Answer(Vec<u8>, usize, Then),
+    /// How much may still come before it is closed anyway.
+    Leaving(usize),
+    /// What a live stream still has to be sent, how much of that is, and when it last got anything.
+    Stream(Vec<u8>, usize, i64),
+}
+
+#[derive(Drop)]
+struct Conn {
+    stream: TcpStream,
+    phase: Phase,
+    /// When to give up on it.
+    until: i64,
+}
+
+/// What to do with a connection after a look at it.
+#[derive(Drop)]
+enum Next {
+    /// Wait until it can be read, or written if this says so, or either.
+    Wait(u32),
+    Close,
+    Hand(Job),
+}
+
+/// Where the request's head ends: the first blank line. `from` skips what was looked at before.
+fn find_end(buf: &[u8], from: usize) -> Option<usize> {
+    let mut at = from.saturating_sub(3);
+    while let Some(rest) = buf.get(at..) {
+        if rest.len() < 4 {
+            return None;
+        }
+        if rest.starts_with(b"\r\n\r\n") {
+            return Some(at);
+        }
+        at = at.checked_add(1)?;
+    }
+    None
+}
+
+#[derive(Drop, PartialEq)]
+enum Got {
+    Some,
+    Nothing,
+    End,
+}
+
+/// Reads what is there, but no more than `most` bytes in one go.
+#[unconfined]
+fn read_some(stream: &mut TcpStream, into: &mut Vec<u8>, most: usize) -> Got {
+    let mut buffer = [0u8; 16384];
+    let mut got = Got::Nothing;
+    let mut left = most;
+    while left > 0 {
+        let size = std::cmp::min(left, buffer.len());
+        let Some(space) = buffer.get_mut(..size) else {
+            break;
+        };
+        match stream.read(space) {
+            Ok(0) => return Got::End,
+            Ok(n) => {
+                into.extend_from_slice(buffer.get(..n).unwrap_or(&[]));
+                left = left.saturating_sub(n);
+                got = Got::Some;
+            }
+            Err(e) => {
+                return match e.kind() {
+                    ErrorKind::WouldBlock => got,
+                    ErrorKind::Interrupted => got,
+                    _ => Got::End,
+                };
+            }
+        }
+    }
+    got
+}
+
+/// Writes what fits, from `at` on. `None` means that the connection is gone.
+#[unconfined]
+fn write_some(stream: &mut TcpStream, bytes: &[u8], mut at: usize) -> Option<usize> {
+    while let Some(rest) = bytes.get(at..) {
+        if rest.is_empty() {
+            break;
+        }
+        match stream.write(rest) {
+            Ok(0) => return None,
+            Ok(n) => at = at.saturating_add(n),
+            Err(e) => {
+                return match e.kind() {
+                    ErrorKind::WouldBlock | ErrorKind::Interrupted => Some(at),
+                    _ => None,
+                };
+            }
+        }
+    }
+    Some(at)
+}
+
+impl Conn {
+    /// Goes on with a connection that may have become ready.
+    #[unconfined]
+    fn go_on(self, now: i64) -> (Option<Conn>, Next) {
+        let Conn { mut stream, phase, until } = self;
+        match phase {
+            Phase::Head(mut buf) => {
+                let before = buf.len();
+                let got = read_some(&mut stream, &mut buf, MAX_HEAD);
+                if let Some(end) = find_end(&buf, before) {
+                    let rest = buf.get(end.saturating_add(4)..).unwrap_or(&[]).to_vec();
+                    buf.truncate(end);
+                    return (None, Next::Hand(Job::Request(stream, buf, rest)));
+                }
+                if got == Got::End || buf.len() > MAX_HEAD {
+                    return (None, Next::Close);
+                }
+                (Some(Conn { stream, phase: Phase::Head(buf), until }), Next::Wait(IN))
+            }
+            Phase::Body(upload, mut buf, length) => {
+                let left = length.saturating_sub(buf.len());
+                let got = if left == 0 { Got::Some } else { read_some(&mut stream, &mut buf, std::cmp::min(left, 256 * 1024)) };
+                if buf.len() >= length {
+                    buf.truncate(length);
+                    return (None, Next::Hand(Job::Upload(stream, upload, Some(buf))));
+                }
+                if got == Got::End {
+                    return (None, Next::Hand(Job::Upload(stream, upload, None)));
+                }
+                (Some(Conn { stream, phase: Phase::Body(upload, buf, length), until }), Next::Wait(IN))
+            }
+            Phase::Answer(bytes, at, then) => {
+                let Some(at) = write_some(&mut stream, &bytes, at) else {
+                    return (None, Next::Close);
+                };
+                if at < bytes.len() {
+                    return (Some(Conn { stream, phase: Phase::Answer(bytes, at, then), until }), Next::Wait(OUT));
+                }
+                match then {
+                    Then::Close => (None, Next::Close),
+                    Then::Leave => {
+                        let _ = stream.shutdown(Shutdown::Write);
+                        let until = now.saturating_add(LEAVE_TIME);
+                        (Some(Conn { stream, phase: Phase::Leaving(LEAVE_BYTES), until }), Next::Wait(IN))
+                    }
+                    Then::Follow => {
+                        (Some(Conn { stream, phase: Phase::Stream(Vec::new(), 0, now), until: i64::MAX }), Next::Wait(IN))
+                    }
+                }
+            }
+            Phase::Leaving(left) => {
+                let mut dropped = Vec::new();
+                let got = read_some(&mut stream, &mut dropped, 256 * 1024);
+                match left.checked_sub(dropped.len()) {
+                    Some(left) if got != Got::End => (Some(Conn { stream, phase: Phase::Leaving(left), until }), Next::Wait(IN)),
+                    _ => (None, Next::Close),
+                }
+            }
+            Phase::Stream(mut out, at, last) => {
+                // A map has nothing more to say, so this only notices when it goes away.
+                let mut ignored = Vec::new();
+                if read_some(&mut stream, &mut ignored, 1024) == Got::End {
+                    return (None, Next::Close);
+                }
+                let Some(mut at) = write_some(&mut stream, &out, at) else {
+                    return (None, Next::Close);
+                };
+                let mut wait = IN | OUT;
+                if at >= out.len() {
+                    out = Vec::new();
+                    at = 0;
+                    wait = IN;
+                } else if out.len().saturating_sub(at) > MAX_BEHIND {
+                    // It fell too far behind. The page connects again by itself.
+                    return (None, Next::Close);
+                }
+                (Some(Conn { stream, phase: Phase::Stream(out, at, last), until }), Next::Wait(wait))
+            }
+        }
+    }
+}
+
+/// The kernel's list of what to wait for.
+#[derive(Drop)]
+struct Watch {
+    epoll: u32,
+}
+
+impl Watch {
+    #[unconfined]
+    fn new() -> Option<Watch> {
+        // Close on exec.
+        let epoll = u32::try_from(linux::epoll_create1(0x80000)).ok()?;
+        Some(Watch { epoll })
+    }
+
+    fn entry(id: u64, events: u32) -> [u8; 12] {
+        let [a, b, c, d] = events.to_le_bytes();
+        let [e, f, g, h, i, j, k, l] = id.to_le_bytes();
+        [a, b, c, d, e, f, g, h, i, j, k, l]
+    }
+
+    #[unconfined]
+    fn add(&self, fd: u32, id: u64, events: u32) -> bool {
+        linux::epoll_ctl_add(self.epoll, 1, fd, Some(&Watch::entry(id, events))) == 0
+    }
+
+    #[unconfined]
+    fn change(&self, fd: u32, id: u64, events: u32) -> bool {
+        linux::epoll_ctl_mod(self.epoll, 3, fd, Some(&Watch::entry(id, events))) == 0
+    }
+
+    #[unconfined]
+    fn forget(&self, fd: u32) {
+        let _ = linux::epoll_ctl_del(self.epoll, 2, fd);
+    }
+
+    /// Whose turn it is, after at most `timeout` milliseconds.
+    #[unconfined]
+    fn wait(&self, timeout: i64) -> Vec<u64> {
+        let mut buffer = [0u8; EVENTS];
+        let timeout = u32::try_from(std::cmp::min(std::cmp::max(timeout, 0), 60_000)).unwrap_or(0);
+        let count = usize::try_from(linux::epoll_wait(self.epoll, &mut buffer, 64, timeout)).unwrap_or(0);
+        let mut out = Vec::new();
+        for event in buffer.chunks(12).take(count) {
+            let mut id: u64 = 0;
+            for &b in event.iter().skip(4).rev() {
+                id = id.wrapping_shl(8) | u64::from(b);
+            }
+            out.push(id);
+        }
+        out
+    }
+}
+
+fn descriptor(stream: &TcpStream) -> u32 {
+    u32::try_from(stream.as_raw_fd()).unwrap_or(u32::MAX)
+}
+
+#[derive(Drop)]
+struct Loop {
+    net: Arc<Net>,
+    jobs: Arc<Queue<Job>>,
+    watch: Watch,
+    /// Each connection, and what it is being waited for.
+    conns: HashMap<u64, (Conn, u32)>,
+    next: u64,
+}
+
+impl Loop {
+    /// Goes on with a connection. `waited` is what the kernel already watches it for, or 0.
+    #[unconfined]
+    fn step(&mut self, id: u64, conn: Conn, waited: u32, now: i64) {
+        let fd = descriptor(&conn.stream);
+        let (kept, next) = conn.go_on(now);
+        match (kept, next) {
+            (Some(conn), Next::Wait(events)) => {
+                let fine = if waited == 0 {
+                    self.watch.add(fd, id, events)
+                } else if waited != events {
+                    self.watch.change(fd, id, events)
+                } else {
+                    true
+                };
+                if fine {
+                    self.conns.insert(id, (conn, events));
+                }
+            }
+            (_, Next::Hand(job)) => {
+                if waited != 0 {
+                    self.watch.forget(fd);
+                }
+                if let Err(job) = self.jobs.offer(job) {
+                    let stream = match job {
+                        Job::Request(stream, _, _) => stream,
+                        Job::Upload(stream, _, _) => stream,
+                    };
+                    self.start(stream, Phase::Answer(busy_answer(), 0, Then::Leave), ANSWER_TIME, now);
+                }
+            }
+            // Dropping it closed it.
+            _ => {}
+        }
+    }
+
+    #[unconfined]
+    fn start(&mut self, stream: TcpStream, phase: Phase, time: i64, now: i64) {
+        let id = self.next;
+        self.next = self.next.wrapping_add(1);
+        self.step(id, Conn { stream, phase, until: now.saturating_add(time) }, 0, now);
+    }
+
+    #[unconfined]
+    fn turn(&mut self, id: u64, now: i64) {
+        if let Some((conn, waited)) = self.conns.remove(&id) {
+            self.step(id, conn, waited, now);
+        }
+    }
+
+    fn streams(&self) -> Vec<u64> {
+        let mut out = Vec::new();
+        for (&id, (conn, _)) in self.conns.iter() {
+            if let Phase::Stream(_, _, _) = conn.phase {
+                out.push(id);
+            }
+        }
+        out
+    }
+
+    /// Sends something to a live stream.
+    #[unconfined]
+    fn tell(&mut self, id: u64, bytes: &[u8], now: i64) {
+        if let Some((conn, _)) = self.conns.get_mut(&id) {
+            if let Phase::Stream(out, _, last) = &mut conn.phase {
+                out.extend_from_slice(bytes);
+                *last = now;
+            }
+        }
+        self.turn(id, now);
+    }
+
+    #[unconfined]
+    fn follow(&mut self, order: Order, now: i64) {
+        match order {
+            Order::Send(stream, bytes, then) => {
+                let full = then == Then::Follow && self.streams().len() >= MAX_STREAMS;
+                let (bytes, then) = if full { (busy_answer(), Then::Close) } else { (bytes, then) };
+                self.start(stream, Phase::Answer(bytes, 0, then), ANSWER_TIME, now);
+            }
+            Order::Read(stream, upload, start, length) => {
+                self.start(stream, Phase::Body(upload, start, length), BODY_TIME, now);
+            }
+            Order::Event(bytes) => {
+                for id in self.streams() {
+                    self.tell(id, &bytes, now);
+                }
+            }
+        }
+    }
+
+    /// Closes what took too long, and keeps quiet streams alive.
+    #[unconfined]
+    fn expire(&mut self, now: i64) {
+        let mut late = Vec::new();
+        let mut quiet = Vec::new();
+        for (&id, (conn, _)) in self.conns.iter() {
+            if conn.until <= now {
+                late.push(id);
+            } else if let Phase::Stream(_, _, last) = conn.phase {
+                if last.saturating_add(QUIET) <= now {
+                    quiet.push(id);
+                }
+            }
+        }
+        for id in late {
+            let Some((conn, _)) = self.conns.remove(&id) else {
+                continue;
+            };
+            // An upload that didn't come whole gets an answer; the others are just closed.
+            if let Conn { stream, phase: Phase::Body(upload, _, _), until: _ } = conn {
+                self.watch.forget(descriptor(&stream));
+                let _ = self.jobs.offer(Job::Upload(stream, upload, None));
+            }
+        }
+        for id in quiet {
+            self.tell(id, b": still here\n\n", now);
+        }
+    }
+
+    /// How long until the next deadline, and the counts that others look at.
+    fn sleep(&self, now: i64) -> i64 {
+        let mut next = now.saturating_add(60_000);
+        let mut streams: usize = 0;
+        let mut busy: usize = 0;
+        for (conn, _) in self.conns.values() {
+            let until = match conn.phase {
+                Phase::Stream(_, _, last) => {
+                    streams = streams.saturating_add(1);
+                    last.saturating_add(QUIET)
+                }
+                Phase::Head(_) | Phase::Leaving(_) => conn.until,
+                _ => {
+                    busy = busy.saturating_add(1);
+                    conn.until
+                }
+            };
+            next = std::cmp::min(next, until);
+        }
+        self.net.streams.store(streams, Ordering::SeqCst);
+        self.net.busy.store(busy, Ordering::SeqCst);
+        next.saturating_sub(now).saturating_add(1)
+    }
+}
+
+/// Serves every connection for as long as the server runs.
+#[unconfined]
+pub fn run(net: Arc<Net>, ear: UnixStream, jobs: Arc<Queue<Job>>) {
+    let Some(watch) = Watch::new() else {
+        log::note("net: can't make an epoll");
+        std::process::exit(1);
+    };
+    if !watch.add(u32::try_from(ear.as_raw_fd()).unwrap_or(u32::MAX), BELL, IN) {
+        log::note("net: can't watch the bell");
+        std::process::exit(1);
+    }
+    let mut all = Loop { net: net.clone(), jobs, watch, conns: HashMap::new(), next: 2 };
+    let mut ear = ear;
+    let mut rings = [0u8; 256];
+    loop {
+        let timeout = all.sleep(clock::steady());
+        let ready = all.watch.wait(timeout);
+        let now = clock::steady();
+        for id in ready {
+            if id != BELL {
+                all.turn(id, now);
+            }
+        }
+        // Before the look at what it rang for, so nothing is missed.
+        while let Ok(n) = ear.read(&mut rings) {
+            if n < rings.len() {
+                break;
+            }
+        }
+        while let Some(stream) = net.arrivals.take_now() {
+            if net.stopping.load(Ordering::SeqCst) {
+                continue;
+            }
+            if all.conns.len() >= MAX_OPEN {
+                all.start(stream, Phase::Answer(busy_answer(), 0, Then::Close), 1000, now);
+            } else {
+                all.start(stream, Phase::Head(Vec::new()), HEAD_TIME, now);
+            }
+        }
+        let orders = std::mem::replace(&mut *net.orders.lock(), Vec::new());
+        for order in orders {
+            all.follow(order, now);
+        }
+        all.expire(now);
+    }
+}

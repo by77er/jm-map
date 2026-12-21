@@ -2,22 +2,30 @@
 //! Each world has a folder of its own, land/<code>, with these in it:
 //!
 //!   inbox/<friend>/<received>-<n>.smc    a body as it came, checked, until it is merged. A Worker
-//!       that receives uploads elsewhere would only have to leave its bodies here.
+//!       that receives uploads elsewhere would only have to leave its bodies here. While it is
+//!       being merged its name ends in .try
+//!   aside/       bodies that couldn't be merged; nothing reads them again
 //!   kept/<friend>/<dimension>/<surface or slice>/<x>,<z>.smr    a friend's newest look at each
 //!       column of a region, with when they saw it
 //!
 //! Every file is written beside its place and renamed. A body leaves the inbox only after all it
 //! holds has been kept, and merging one twice changes nothing, so stopping at any moment is safe.
+//! A body that was being merged when the server stopped is tried again by itself, as .last1. If the
+//! server crashed during that, the body is to blame, and it goes to aside/. If something else ended
+//! the server, or nobody knows (AFTER_CRASH, see play/start.sh), it gets five such tries.
 
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::RwLock;
 
 use crate::batch;
 use crate::batch::{Batch, Chunk, Place};
 use crate::friends;
 use crate::gzip;
 use crate::gzip::Unpacked;
+use crate::log;
+use crate::store::{shown, Store};
 
 /// What one friend may take on the disk. Every file counts for at least MIN_FILE.
 const MAX_USED: u64 = 512 * 1024 * 1024;
@@ -79,11 +87,12 @@ impl Sheet {
         Sheet { blocks: Vec::new(), biomes: Vec::new(), chunks }
     }
 
-    /// Puts columns over those here that are older. `blocks` and `biomes` are what they index.
-    pub fn lay(&mut self, at: usize, blocks: &[String], biomes: &[String], columns: &[Column]) {
+    /// Puts columns over those here that are older, and says whether there were any. `blocks` and
+    /// `biomes` are what they index.
+    pub fn lay(&mut self, at: usize, blocks: &[String], biomes: &[String], columns: &[Column]) -> bool {
         let block_numbers: Vec<Option<usize>> = blocks.iter().map(|b| number(&mut self.blocks, b.as_str())).collect();
         let biome_numbers: Vec<Option<usize>> = biomes.iter().map(|b| number(&mut self.biomes, b.as_str())).collect();
-        self.lay_numbered(at, &block_numbers, &biome_numbers, columns);
+        self.lay_numbered(at, &block_numbers, &biome_numbers, columns)
     }
 
     /// Lays all of another sheet over this one.
@@ -97,16 +106,17 @@ impl Sheet {
         }
     }
 
-    fn lay_numbered(&mut self, at: usize, blocks: &[Option<usize>], biomes: &[Option<usize>], columns: &[Column]) {
+    fn lay_numbered(&mut self, at: usize, blocks: &[Option<usize>], biomes: &[Option<usize>], columns: &[Column]) -> bool {
         let Some(slot) = self.chunks.get_mut(at) else {
-            return;
+            return false;
         };
         if slot.is_none() {
             *slot = Some(vec![Column::NONE; 256]);
         }
         let Some(mine) = slot else {
-            return;
+            return false;
         };
+        let mut any = false;
         for (here, new) in mine.iter_mut().zip(columns.iter()) {
             if new.time <= here.time {
                 continue;
@@ -122,7 +132,9 @@ impl Sheet {
             column.block = block;
             column.biome = biome;
             *here = column;
+            any = true;
         }
+        any
     }
 
     pub fn write(&self) -> Option<Vec<u8>> {
@@ -307,14 +319,14 @@ fn weight(file: &Path) -> u64 {
 
 /// Deletes what a friend sent of a world.
 #[unconfined]
-pub fn erase(land: &Path, friend: &str) {
-    let _ = fs::remove_dir_all(land.join("inbox").join(friend));
-    let _ = fs::remove_dir_all(land.join("kept").join(friend));
+pub fn erase(dir: &Store, land: &Path, friend: &str) {
+    dir.remove_all(&land.join("inbox").join(friend));
+    dir.remove_all(&land.join("kept").join(friend));
 }
 
 /// How much of their space a friend has used, with all worlds together.
 #[unconfined]
-pub fn used(dir: &Path, friend: &str) -> u64 {
+pub fn used(dir: &Store, friend: &str) -> u64 {
     let mut sum: u64 = 0;
     for world in friends::worlds(dir) {
         sum = sum.saturating_add(used_in(&friends::land(dir, world.code.as_str()), friend));
@@ -346,7 +358,7 @@ pub enum Taken {
 
 /// Puts a checked body in the inbox. It is on the disk when this returns `Yes`.
 #[unconfined]
-pub fn take(dir: &Path, world: &str, friend: &str, body: &[u8]) -> Taken {
+pub fn take(dir: &Store, world: &str, friend: &str, body: &[u8]) -> Taken {
     let land = friends::land(dir, world);
     let inbox = land.join("inbox");
     let mine = inbox.join(friend);
@@ -356,20 +368,28 @@ pub fn take(dir: &Path, world: &str, friend: &str, body: &[u8]) -> Taken {
     if used(dir, friend) >= MAX_USED {
         return Taken::Full;
     }
-    if !friends::private_folder(&dir.join("land")) || !friends::private_folder(&land) || !friends::private_folder(&inbox) || !friends::private_folder(&mine) {
-        return Taken::Failed;
-    }
     // Uploads that arrive in the same millisecond get names of their own from the kernel.
     let Some(tail) = friends::random(5) else {
         return Taken::Failed;
     };
-    let name = format!("{}-{}.smc", friends::now(), crate::sha256::hex(&tail));
-    if friends::save_private(&mine.join(name.as_str()), body) { Taken::Yes } else { Taken::Failed }
+    let name = format!("{}-{}.smc", crate::clock::now(), crate::sha256::hex(&tail));
+    if dir.save(&mine.join(name.as_str()), body) { Taken::Yes } else { Taken::Failed }
+}
+
+/// An inbox file's name without .last1 to .last5, and which of them it had: how many times the
+/// server stopped while it merged that body alone.
+fn alone(name: &str) -> Option<(&str, u32)> {
+    for (end, n) in [(".last1", 1), (".last2", 2), (".last3", 3), (".last4", 4), (".last5", 5)] {
+        if let Some(stem) = name.strip_suffix(end) {
+            return Some((stem, n));
+        }
+    }
+    None
 }
 
 /// The time in an inbox file's name.
 fn received(name: &str) -> Option<i64> {
-    let stem = name.strip_suffix(".smc")?;
+    let stem = name.strip_suffix(".smc").or_else(|| name.strip_suffix(".try")).or_else(|| alone(name).map(|a| a.0))?;
     let digits = stem.as_bytes().split(|&c| c == b'-').next()?;
     if digits.is_empty() || digits.len() > 15 {
         return None;
@@ -393,7 +413,7 @@ pub fn read_body(body: &[u8]) -> Result<Batch, batch::Refusal> {
 }
 
 /// The file of a kept region in a friend's folder.
-fn sheet_file(root: &Path, dimension: &str, place: Place, x: i64, z: i64) -> PathBuf {
+pub fn sheet_file(root: &Path, dimension: &str, place: Place, x: i64, z: i64) -> PathBuf {
     root.join(dimension).join(folder_of(place).as_str()).join(format!("{},{}.smr", x, z).as_str())
 }
 
@@ -405,25 +425,53 @@ struct Open {
     x: i64,
     z: i64,
     sheet: Sheet,
+    /// Which of the 9 regions around, itself in the middle, show something new, as bits: a column
+    /// at the edge changes how the regions beside it are shaded. 0 if nothing here is new.
+    reach: u32,
+}
+
+/// A region that got something new, and maybe those beside it.
+#[derive(Drop)]
+pub struct Change {
+    pub world: String,
+    pub dimension: &'static str,
+    pub place: Place,
+    pub x: i64,
+    pub z: i64,
+    pub reach: u32,
+}
+
+/// Which regions see a chunk, as `Open::reach` has them.
+fn reach(x: i64, z: i64) -> u32 {
+    let columns: u32 = match x & 31 {
+        0 => 0b011,
+        31 => 0b110,
+        _ => 0b010,
+    };
+    match z & 31 {
+        0 => columns | columns.wrapping_shl(3),
+        31 => columns.wrapping_shl(3) | columns.wrapping_shl(6),
+        _ => columns.wrapping_shl(3),
+    }
 }
 
 #[unconfined]
-fn open_sheet(file: &Path) -> Sheet {
+fn open_sheet(dir: &Store, file: &Path) -> Sheet {
     let Ok(bytes) = fs::read(file) else {
         return Sheet::new();
     };
     match Sheet::read(&bytes) {
         Some(sheet) => sheet,
         None => {
-            eprintln!("uploads: {} can't be read; it is set aside", file.display());
-            let _ = fs::rename(file, file.with_extension("bad"));
+            log::note(format!("uploads: {} can't be read; it is set aside", shown(file)).as_str());
+            dir.rename(file, &file.with_extension("bad"));
             Sheet::new()
         }
     }
 }
 
 #[unconfined]
-fn lay_chunk(open: &mut Vec<Open>, root: &Path, dimension: &'static str, chunk: Chunk, received: i64) {
+fn lay_chunk(dir: &Store, open: &mut Vec<Open>, root: &Path, dimension: &'static str, chunk: Chunk, received: i64) {
     let time = std::cmp::max(std::cmp::min(chunk.seen, received), 1);
     let (x, z) = (chunk.x.wrapping_shr(5), chunk.z.wrapping_shr(5));
     let at = usize::try_from((chunk.z & 31).wrapping_mul(32) | (chunk.x & 31)).unwrap_or(0);
@@ -433,8 +481,8 @@ fn lay_chunk(open: &mut Vec<Open>, root: &Path, dimension: &'static str, chunk: 
         let i = match known {
             Some(i) => i,
             None => {
-                let sheet = open_sheet(&sheet_file(root, dimension, place, x, z));
-                open.push(Open { dimension, place, x, z, sheet });
+                let sheet = open_sheet(dir, &sheet_file(root, dimension, place, x, z));
+                open.push(Open { dimension, place, x, z, sheet, reach: 0 });
                 open.len().saturating_sub(1)
             }
         };
@@ -445,14 +493,19 @@ fn lay_chunk(open: &mut Vec<Open>, root: &Path, dimension: &'static str, chunk: 
             }
         }
         if let Some(o) = open.get_mut(i) {
-            o.sheet.lay(at, &layer.blocks, &layer.biomes, &columns);
+            if o.sheet.lay(at, &layer.blocks, &layer.biomes, &columns) {
+                o.reach = o.reach | reach(chunk.x, chunk.z);
+            }
         }
     }
 }
 
-/// Merges some of what waits in one friend's inbox of a world, and says whether there was anything.
+/// Merges some of what waits in one friend's inbox of a world, notes what is new, and says whether
+/// there was anything. `lock` is held while files change, so that who reads several sees them all
+/// from before or all from after.
 #[unconfined]
-fn merge(dir: &Path, land: &Path, friend: &str) -> bool {
+fn merge(dir: &Store, world: &str, friend: &str, crashed: bool, lock: &RwLock<()>, changes: &mut Vec<Change>) -> bool {
+    let land = friends::land(dir, world);
     let root = land.join("kept").join(friend);
     let mut open: Vec<Open> = Vec::new();
     let mut done: Vec<PathBuf> = Vec::new();
@@ -464,54 +517,110 @@ fn merge(dir: &Path, land: &Path, friend: &str) -> bool {
         if done.len() >= AT_ONCE || open.len() >= 128 {
             break;
         }
-        let Ok(body) = fs::read(&file) else {
+        let before = alone(name.as_str()).map(|a| a.1).unwrap_or(0);
+        if before >= 5 || (before > 0 && crashed) {
+            log::note("uploads: the server went down each time it merged a body; it is set aside");
+            let aside = land.join("aside");
+            if !dir.folder(&aside) || !dir.rename(&file, &aside.join(format!("{}-{}", friend, name).as_str())) {
+                dir.remove(&file);
+            }
+            continue;
+        }
+        // One that was being merged when the server stopped goes alone, so the others are safe.
+        let again = before > 0 || name.ends_with(".try");
+        if again && !done.is_empty() {
+            break;
+        }
+        let trying = match (again, before) {
+            (false, _) => file.with_extension("try"),
+            (true, 0) => file.with_extension("last1"),
+            (true, 1) => file.with_extension("last2"),
+            (true, 2) => file.with_extension("last3"),
+            (true, 3) => file.with_extension("last4"),
+            (true, _) => file.with_extension("last5"),
+        };
+        if !dir.rename(&file, &trying) {
+            continue;
+        }
+        let Ok(body) = fs::read(&trying) else {
             continue;
         };
         match read_body(&body) {
             Ok(batch) => {
                 let dimension = batch.dimension;
                 for chunk in batch.chunks {
-                    lay_chunk(&mut open, &root, dimension, chunk, received);
+                    lay_chunk(dir, &mut open, &root, dimension, chunk, received);
                 }
             }
-            Err(_) => eprintln!("uploads: a body in the inbox can't be read; it is dropped"),
+            Err(_) => log::note("uploads: a body in the inbox can't be read; it is dropped"),
         }
-        done.push(file);
+        done.push(trying);
+        if again {
+            break;
+        }
     }
     if done.is_empty() {
         return false;
     }
+    let mut files: Vec<(PathBuf, Vec<u8>)> = Vec::new();
     for o in open.iter() {
-        let file = sheet_file(&root, o.dimension, o.place, o.x, o.z);
-        let saved = match (file.parent(), o.sheet.write()) {
-            (Some(folder), Some(bytes)) => friends::private_folder(folder) && friends::save_private(&file, &bytes),
-            _ => false,
-        };
-        if !saved {
-            // The bodies stay in the inbox for the next try.
-            eprintln!("uploads: can't write {}", file.display());
-            return false;
+        // What was known already isn't written again, nor drawn.
+        if o.reach == 0 {
+            continue;
+        }
+        match o.sheet.write() {
+            Some(bytes) => files.push((sheet_file(&root, o.dimension, o.place, o.x, o.z), bytes)),
+            None => log::note("uploads: a region has too much in it to be kept"),
+        }
+        changes.push(Change { world: String::from(world), dimension: o.dimension, place: o.place, x: o.x, z: o.z, reach: o.reach });
+    }
+    let mut saved = true;
+    if !files.is_empty() {
+        let _writing = lock.write();
+        for (file, bytes) in files {
+            if !dir.save(&file, &bytes) {
+                log::note(format!("uploads: can't write {}", shown(&file)).as_str());
+                saved = false;
+                break;
+            }
         }
     }
     for file in done {
-        let _ = fs::remove_file(&file);
+        if saved {
+            dir.remove(&file);
+        } else {
+            // They wait in the inbox for the next try.
+            dir.rename(&file, &file.with_extension("smc"));
+        }
     }
     // Someone erased while this was merging leaves nothing behind.
     if !friends::list(dir).iter().any(|f| f.id.as_str() == friend) {
-        let _ = fs::remove_dir_all(&root);
+        dir.remove_all(&root);
     }
-    true
+    saved
 }
 
-/// Merges some of what waits, and says whether there was anything.
+/// Merges some of what waits, notes what is new, and says whether there was anything. `crashed` says
+/// that the server crashed when it last ran.
 #[unconfined]
-pub fn merge_some(dir: &Path) -> bool {
+pub fn merge_some(dir: &Store, crashed: bool, lock: &RwLock<()>, changes: &mut Vec<Change>) -> bool {
     let mut any = false;
     for world in friends::worlds(dir) {
-        let land = friends::land(dir, world.code.as_str());
         for friend in friends::list(dir) {
-            any = merge(dir, &land, friend.id.as_str()) || any;
+            any = merge(dir, world.code.as_str(), friend.id.as_str(), crashed, lock, changes) || any;
         }
     }
     any
+}
+
+/// Which cave slices of a dimension a friend has sent something of.
+#[unconfined]
+pub fn slices(land: &Path, friend: &str, dimension: &str) -> Vec<i64> {
+    let mut out = Vec::new();
+    for (name, _) in inside(&land.join("kept").join(friend).join(dimension)) {
+        if let Some(n) = crate::json::small_int(name.as_bytes()) {
+            out.push(n);
+        }
+    }
+    out
 }
