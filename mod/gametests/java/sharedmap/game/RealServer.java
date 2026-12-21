@@ -83,7 +83,8 @@ final class RealServer implements AutoCloseable {
     command.add(program.toString());
     command.addAll(words);
     var p = new ProcessBuilder(command).directory(folder.toFile()).inheritIO();
-    // Whatever isn't set below lands in this home too, and never where a map server of this computer's
+    // Whatever isn't set below lands in this home too, and never where a map server of this
+    // computer's
     // owner keeps its data.
     p.environment().put("HOME", folder.toString());
     p.environment().put("PORT", Integer.toString(PORT));
