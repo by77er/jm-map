@@ -13,7 +13,7 @@ fabric = use_extension("@rules_fabric//:extensions.bzl", "fabric")
 # The oldest versions that work. The mod is compiled against these, so it can't use anything newer.
 fabric.game(
     name = "minecraft_oldest",
-    api = "0.169.2+26.4",
+    api = "0.167.1+26.4",
     api_modules = [
         "fabric-api-base",
         "fabric-command-api-v2",
