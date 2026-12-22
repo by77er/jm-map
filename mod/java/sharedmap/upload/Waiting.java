@@ -14,7 +14,7 @@ import sharedmap.format.WorldCode;
 
 /** Chunks that wait a moment in memory, in case they change again, before they are sent. */
 final class Waiting {
-  private static final int MOST_REGIONS = 4;
+  static final int MOST_REGIONS = 4;
 
   /** Since when it waits, in the clock's milliseconds. */
   private record Entry(Chunk chunk, long since) {}

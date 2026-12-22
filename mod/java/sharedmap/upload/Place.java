@@ -21,6 +21,11 @@ record Place(WorldCode world, Dimension dimension, int cx, int cz) {
     static final int BITS = 3;
     static final int CHUNKS = 1 << (BITS * 2);
 
+    /** The region it is in, as {@link Place#region}. */
+    long region() {
+      return new Place(world, dimension, x << BITS, z << BITS).region();
+    }
+
     static int indexOf(Place p) {
       int side = 1 << BITS;
       return (p.cz & side - 1) * side + (p.cx & side - 1);

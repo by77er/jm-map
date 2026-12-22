@@ -12,10 +12,12 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.Predicate;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -205,19 +207,35 @@ final class DiskStore implements AutoCloseable {
     Files.delete(folder);
   }
 
-  /** The longest-kept chunks. */
+  /**
+   * The longest-kept chunks, from as many files of one world and dimension as fit in an upload. A
+   * file holds a group of eight by eight chunks, but often only a few of them.
+   */
   Optional<Batch> oldest(int most, Predicate<WorldCode> accepted) throws IOException {
+    Optional<Place.Group> first = Optional.empty();
+    Set<Long> regions = new HashSet<>();
+    List<Chunk> chunks = new ArrayList<>();
     for (Place.Group g : List.copyOf(files.keySet())) {
-      if (accepted.test(g.world())) {
-        List<Chunk> chunks = read(g);
-        if (!chunks.isEmpty()) {
-          return Optional.of(
-              new Batch(
-                  g.world(), g.dimension(), chunks.subList(0, Math.min(most, chunks.size()))));
-        }
+      if (chunks.size() >= most) {
+        break;
+      }
+      if (!accepted.test(g.world()) || (first.isPresent() && !fits(first.get(), regions, g))) {
+        continue;
+      }
+      List<Chunk> some = read(g);
+      if (!some.isEmpty()) {
+        first = first.or(() -> Optional.of(g));
+        regions.add(g.region());
+        chunks.addAll(some.subList(0, Math.min(most - chunks.size(), some.size())));
       }
     }
-    return Optional.empty();
+    return first.map(g -> new Batch(g.world(), g.dimension(), chunks));
+  }
+
+  /** Whether a group can go in one upload with the first: same world and dimension, few regions. */
+  private static boolean fits(Place.Group first, Set<Long> regions, Place.Group g) {
+    boolean roomForRegion = regions.contains(g.region()) || regions.size() < Waiting.MOST_REGIONS;
+    return first.world().equals(g.world()) && first.dimension() == g.dimension() && roomForRegion;
   }
 
   /** Deletes what was sent, unless something newer was saved in its place. */

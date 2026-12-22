@@ -159,10 +159,37 @@ public final class FakeMapServer implements AutoCloseable {
     return requests.get();
   }
 
+  /** One request: when it came, for what, and how long the answer took, in milliseconds. */
+  public record Call(long at, String path, int bytes, long took) {}
+
+  private final List<Call> calls = new CopyOnWriteArrayList<>();
+
+  public List<Call> calls() {
+    return calls;
+  }
+
   private void handle(HttpExchange x) throws IOException {
+    long start = System.nanoTime();
+    try {
+      handleTimed(x);
+    } finally {
+      long end = System.nanoTime();
+      calls.add(
+          new Call(
+              start / 1_000_000,
+              x.getRequestURI().getPath().replace("/api/contribute/v1/", ""),
+              lastBody,
+              (end - start) / 1_000_000));
+    }
+  }
+
+  private volatile int lastBody;
+
+  private void handleTimed(HttpExchange x) throws IOException {
     try (x) {
       requests.incrementAndGet();
       byte[] body = x.getRequestBody().readAllBytes();
+      lastBody = body.length;
       beforeAnswer.run();
       if (x.getRequestURI().getQuery() != null) {
         problems.add("something was put in the address");

@@ -751,7 +751,9 @@ public final class Courier implements AutoCloseable {
   private long nap(long now) {
     long tick = Math.min(timing.between().toMillis(), 1000);
     long untilAllowed = notBefore - now;
-    return Math.clamp(Math.max(tick, untilAllowed), 1, LONGEST_NAP.toMillis());
+    // Not a whole tick when the next upload is allowed sooner: woken by a message shortly before,
+    // it would otherwise sleep a second past it, and sending what waited took twice as long.
+    return Math.clamp(untilAllowed > 0 ? untilAllowed : tick, 1, LONGEST_NAP.toMillis());
   }
 
   /** Whether the map takes land from there and the player wants it sent. */

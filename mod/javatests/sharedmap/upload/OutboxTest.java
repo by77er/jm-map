@@ -96,6 +96,24 @@ class OutboxTest {
   }
 
   @Test
+  void whatWasKeptOnDiskGoesInFullUploads() throws IOException {
+    try (var o = new Outbox(folder)) {
+      for (int i = 0; i < 4; i++) {
+        o.add(seen(i * 8, 0, i), NOW); // four files in one region
+      }
+      for (int i = 1; i <= 4; i++) {
+        o.add(seen(i * 32, 0, i), NOW); // and four more regions
+      }
+      o.store();
+      assertEquals(8, o.chunks());
+      Batch b = next(o);
+      assertEquals(7, b.chunks().size(), "from several files, but at most four regions");
+      o.done(b);
+      assertEquals(1, next(o).chunks().size());
+    }
+  }
+
+  @Test
   void whatWasSentIsNotSentAgain() throws IOException {
     try (var o = new Outbox(folder)) {
       o.add(seen(1, 1, 1), NOW);

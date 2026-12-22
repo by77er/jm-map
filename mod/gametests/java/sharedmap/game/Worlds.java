@@ -144,6 +144,36 @@ final class Worlds {
     Player.check(lit > 5000 && dark == 0, "lit places are sent lit");
   }
 
+  /** Where the time went while what waited was sent. */
+  private static void timeline(List<FakeMapServer.Call> calls) {
+    if (calls.isEmpty()) {
+      return;
+    }
+    long first = calls.getFirst().at();
+    long last = calls.getLast().at();
+    long answering = calls.stream().mapToLong(FakeMapServer.Call::took).sum();
+    var kinds =
+        calls.stream()
+            .collect(
+                java.util.stream.Collectors.groupingBy(
+                    FakeMapServer.Call::path,
+                    java.util.TreeMap::new,
+                    java.util.stream.Collectors.counting()));
+    Player.LOG.info(
+        "MEASURED sending what waited: {} requests {} in {} ms, {} ms of it answering",
+        calls.size(),
+        kinds,
+        last - first,
+        answering);
+    var line = new StringBuilder();
+    long before = first;
+    for (var c : calls.subList(0, Math.min(60, calls.size()))) {
+      line.append(String.format(" +%d %s/%d/%dms", c.at() - before, c.path(), c.bytes(), c.took()));
+      before = c.at();
+    }
+    Player.LOG.info("MEASURED timeline:{}", line);
+  }
+
   /** As above with the map server away, so that everything goes to disk. */
   private static void awayFromTheMap(
       Player player, TestDedicatedServerContext server, FakeMapServer map, Received got) {
@@ -160,10 +190,17 @@ final class Worlds {
         "MEASURED {} chunks waiting, {} bytes on disk",
         Player.status().waiting(),
         Player.status().diskBytes());
+    int from = map.calls().size();
     Basics.comeBack(map);
     Player.mod().courier().askNow();
-    // Sending what waited on disk is slower than it should be on a busy machine; being looked into.
-    player.until("the last place arrives", () -> player.allArrived(got), 300_000_000_000L);
+    try {
+      player.until("the last place arrives", () -> player.allArrived(got));
+      player.until(
+          "everything that waited is sent",
+          () -> Player.status().waiting() == 0 && !Player.isStoredOnDisk());
+    } finally {
+      timeline(map.calls().subList(from, map.calls().size()));
+    }
   }
 
   /**
