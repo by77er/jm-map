@@ -203,7 +203,12 @@ fn blend(land: &Land, at: usize) -> Option<Tints> {
         let there = first.wrapping_add((i / 3).wrapping_mul(GRID)).wrapping_add(i % 3);
         *slot = land.biomes.get(there).copied().unwrap_or(NO_TINT);
     }
+    let alone = around.iter().all(|&i| i == own || i == NO_TINT);
     let own = *land.tints.get(usize::from(own))?;
+    // Most cells are amid one biome: nothing to average.
+    if alone {
+        return Some(own);
+    }
     let mut count: i64 = 0;
     let mut sum = [[0i64; 3]; 4];
     let mut last: Option<Tints> = None;

@@ -36,8 +36,10 @@ fn push32(out: &mut Vec<u8>, v: u32) {
     out.extend_from_slice(&v.to_be_bytes());
 }
 
+/// Four tables of 256, for taking four bytes at a time: the first is the usual one, and each of the
+/// others moves the one before it on by a byte.
 fn crc_table() -> Vec<u32> {
-    let mut table = Vec::with_capacity(256);
+    let mut table = Vec::with_capacity(1024);
     for n in 0u32..256 {
         let mut c = n;
         for _ in 0..8 {
@@ -45,7 +47,16 @@ fn crc_table() -> Vec<u32> {
         }
         table.push(c);
     }
+    for k in 256usize..1024 {
+        let before = table.get(k.wrapping_sub(256)).copied().unwrap_or(0);
+        let next = table.get(usize::from(before.to_le_bytes()[0])).copied().unwrap_or(0) ^ before.wrapping_shr(8);
+        table.push(next);
+    }
     table
+}
+
+fn entry(table: &[u32], which: usize, byte: u8) -> u32 {
+    table.get(which.wrapping_mul(256).wrapping_add(usize::from(byte))).copied().unwrap_or(0)
 }
 
 /// The CRC-32 that PNG and gzip share.
@@ -56,21 +67,31 @@ pub fn crc(data: &[u8]) -> u32 {
 fn crc32(table: &[u32], parts: &[&[u8]]) -> u32 {
     let mut c: u32 = 0xFFFFFFFF;
     for part in parts {
-        for &b in part.iter() {
-            let low = c.to_le_bytes().first().copied().unwrap_or(0);
-            let entry = table.get(usize::from(low ^ b)).copied().unwrap_or(0);
-            c = entry ^ c.wrapping_shr(8);
+        let mut fours = part.chunks_exact(4);
+        for four in fours.by_ref() {
+            let word = c ^ u32::from_le_bytes([at(four, 0), at(four, 1), at(four, 2), at(four, 3)]);
+            let [b0, b1, b2, b3] = word.to_le_bytes();
+            c = entry(table, 3, b0) ^ entry(table, 2, b1) ^ entry(table, 1, b2) ^ entry(table, 0, b3);
+        }
+        for &b in fours.remainder() {
+            let low = c.to_le_bytes()[0];
+            c = entry(table, 0, low ^ b) ^ c.wrapping_shr(8);
         }
     }
     c ^ 0xFFFFFFFF
 }
 
+/// Adler-32, reduced once in 5552 bytes: the most before `b` could pass 2^32.
 fn adler32(data: &[u8]) -> u32 {
     let mut a: u32 = 1;
     let mut b: u32 = 0;
-    for &x in data {
-        a = a.wrapping_add(u32::from(x)) % 65521;
-        b = b.wrapping_add(a) % 65521;
+    for block in data.chunks(5552) {
+        for &x in block {
+            a = a.wrapping_add(u32::from(x));
+            b = b.wrapping_add(a);
+        }
+        a %= 65521;
+        b %= 65521;
     }
     b.wrapping_shl(16) | a
 }
