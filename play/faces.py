@@ -6,7 +6,9 @@ this does, and leaves each face where the server serves it from: DATA_DIR/faces/
 8x8 face with the hat layer over it. Visitors of the map never contact Mojang, and only names of
 friends on the list are ever sent there.
 
-  faces.py refresh            fetch the faces that are missing or older than a day (play/ runs this)
+  faces.py refresh            fetch the faces that are missing or older than a day (play/ runs this hourly)
+  faces.py missing            fetch only the faces that are missing, as soon as a friend comes; run it often
+                              (play/ runs it every 30 s). A failure waits 1 minute, then 2, 4… up to a day
   faces.py set NAME UUID      fix whose skin a friend's face is, by the player's UUID
   faces.py check NAME         say whether NAME is a Minecraft name, and its UUID
 
@@ -171,21 +173,44 @@ def face_of(skin):
     return write_png(8, 8, out)
 
 
-def refresh(force=False):
+def waits(fid):
+    """Whether a friend whose face couldn't be had is still to wait (`missing`): 1 minute after the first
+    failure, twice that after each one more, at most a day."""
+    try:
+        path = os.path.join(FACES, f'{fid}.failed')
+        times = int(open(path).read() or '1')
+        return time.time() - os.path.getmtime(path) < min(60 * 2 ** min(times - 1, 20), DAY)
+    except (OSError, ValueError):
+        return False
+
+
+def failed(fid):
+    path = os.path.join(FACES, f'{fid}.failed')
+    try:
+        times = int(open(path).read() or '0')
+    except (OSError, ValueError):
+        times = 0
+    save(path, str(times + 1).encode())
+
+
+def refresh(force=False, missing=False):
     known = uuids()
     changed = False
     for fid, name in friends():
         path = os.path.join(FACES, f'{fid}.png')
+        if missing and (os.path.exists(path) or waits(fid)):
+            continue
         if not force and os.path.exists(path) and time.time() - os.path.getmtime(path) < DAY:
             continue
         if fid not in known:
             # A name that Mojang didn't know is asked about again only a day later.
             tried = os.path.join(FACES, f'{fid}.unknown')
-            if not force and os.path.exists(tried) and time.time() - os.path.getmtime(tried) < DAY:
+            if not force and not missing and os.path.exists(tried) and time.time() - os.path.getmtime(tried) < DAY:
                 continue
             u = uuid_of(name)
             if not u:
                 save(tried, b'')
+                failed(fid)
                 say(f'faces: {name} is no Minecraft name that Mojang knows; their marker stays plain. `faces.py set {name} UUID` fixes it')
                 continue
             known[fid] = u
@@ -198,7 +223,12 @@ def refresh(force=False):
             face = None
         if face:
             save(path, face)
+            try:
+                os.remove(os.path.join(FACES, f'{fid}.failed'))
+            except OSError:
+                pass
         else:
+            failed(fid)
             say(f'faces: no skin for {name} now; the last face stays, or the marker stays plain')
     if changed:
         save_uuids(known)
@@ -207,6 +237,8 @@ def refresh(force=False):
 def main(args):
     if args == ['refresh'] or args == ['refresh', '--all']:
         refresh(force=len(args) == 2)
+    elif args == ['missing']:
+        refresh(missing=True)
     elif len(args) == 3 and args[0] == 'set':
         name, u = args[1], args[2].replace('-', '').lower()
         fid = next((i for i, n in friends() if n == name), None)

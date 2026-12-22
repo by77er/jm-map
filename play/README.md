@@ -86,7 +86,8 @@ last. Nothing of it is written down. `jm-map players list` shows who is where.
 
 So a friend's name on the list should be their Minecraft name. `play/faces.py` fetches the faces
 from Mojang into `faces` in the folder below; the map never sends visitors there. `always-on.sh`
-runs it every hour, and it fetches a face again after a day. `play/faces.py check NAME` says whether
+runs it every hour, and it fetches a face again after a day; `faces.py missing`, every 30 s, fetches
+a face that isn't there yet, as soon as a friend comes. `play/faces.py check NAME` says whether
 a name is a Minecraft player's, and `play/faces.py set NAME UUID` fixes whose face it is. A friend's
 UUID is looked up once and kept, so their face stays theirs if the name is later someone else's.
 

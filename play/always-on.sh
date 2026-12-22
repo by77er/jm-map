@@ -12,11 +12,13 @@ export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
 running() { case $(systemctl --user is-active "$unit") in active | activating | reloading) ;; *) return 1 ;; esac; }
 running || systemd-run --user --quiet --collect --unit="$unit" --setenv=HOME="$HOME" \
     -p Restart=always -p RestartSec=5 "$(dirname "$(realpath "$0")")/start.sh"
-# Friends' faces, from Mojang: each is fetched again after a day, so an hourly look costs little.
+# Friends' faces, from Mojang: each is fetched again after a day, so an hourly look costs little; a
+# missing one, as of a friend who just came, is fetched within 30 s.
 here=$(dirname "$(realpath "$0")")
 n=0
 while running; do
-    [ $((n % 120)) = 0 ] && python3 "$here/faces.py" refresh >> "$HOME/.config/jm-map/play.log" 2>&1
+    if [ $((n % 120)) = 0 ]; then what=refresh; else what=missing; fi
+    python3 "$here/faces.py" $what >> "$HOME/.config/jm-map/play.log" 2>&1
     n=$((n + 1))
     sleep 30
 done
