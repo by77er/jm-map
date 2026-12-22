@@ -144,7 +144,12 @@ public final class Capture {
       cavesChanged = true;
     }
     long key = key(pos.getX() >> 4, pos.getZ() >> 4);
-    if (!due.containsKey(key) && loaded.contains(key) && mayBeSeenFromAbove(level, pos)) {
+    // The Nether has no surface to look at again: a change there shows only in its caves.
+    boolean hasSurface = place.map(Place::hasSurface).orElse(false);
+    if (hasSurface
+        && !due.containsKey(key)
+        && loaded.contains(key)
+        && mayBeSeenFromAbove(level, pos)) {
       due.put(key, Math.max(tick + AFTER_CHANGE, lastLook.get(key) + AT_LEAST_BETWEEN));
     }
   }
@@ -215,7 +220,9 @@ public final class Capture {
       }
     }
     if (world.isPresent()) {
-      surfaces(tick);
+      if (here.hasSurface()) {
+        surfaces(tick);
+      }
       if (here.hasCaves()) {
         caves(here, player);
       }

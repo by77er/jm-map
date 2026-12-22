@@ -106,6 +106,7 @@ final class BodyReader {
     check(ground >= LOWEST && ground <= height, "ground");
     check(light <= BRIGHTEST, "light");
     check(fluid != Fluid.NONE || depth == 0, "depth without fluid");
+    check(fluid == Fluid.NONE || depth > 0, "fluid without depth");
     switch (part) {
       case Part.Surface _ -> check(ground == height || fluid == Fluid.NONE, "ground of a bed");
       case Part.Cave(int slice) -> {

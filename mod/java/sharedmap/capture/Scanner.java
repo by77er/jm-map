@@ -113,6 +113,10 @@ public final class Scanner implements AutoCloseable {
   private void scan(Job job) throws InterruptedException {
     switch (job) {
       case Job.Surface(Job.Scene scene, Snapshot chunk) -> {
+        // The map refuses a Nether surface: from above it is only bedrock.
+        if (scene.dimension() == Dimension.NETHER) {
+          return;
+        }
         Layer surface = SurfaceScan.of(chunk, facts);
         if (!surface.columns().isEmpty()) {
           pass(scene, chunk.cx(), chunk.cz(), List.of(surface));

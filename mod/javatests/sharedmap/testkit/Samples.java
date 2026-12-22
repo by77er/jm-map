@@ -43,7 +43,7 @@ public final class Samples {
         "minecraft:biome_" + r.nextInt(5),
         r.nextInt(16),
         fluid,
-        fluid == Fluid.NONE ? 0 : r.nextInt(400));
+        fluid == Fluid.NONE ? 0 : r.nextInt(1, 400));
   }
 
   public static Layer surface(int seed) {
