@@ -89,7 +89,8 @@ Where they went is kept as a location history, a small file a day for each frien
 says how many days to keep. Anyone can see it in the History panel. Pick a player, and a
 timeline under the map shows when they played: zoomed out a bar a day, nearer each login, with
 the time offline squeezed between. Choose any stretch of it with its two handles, across as many
-logins as you like, and move the playhead freely; the map draws the path of that stretch, older
+logins as you like. Drag the playhead by its knob, or click anywhere on the timeline to put it
+there, in the stretch or not, and the map follows. The map draws the path of that stretch, older
 parts fainter, with Nether parts dashed where they would be in the Overworld (and the other way
 round). The panel lists its stops and trips: where they stayed, travelled, died, teleported,
 changed dimension, left and joined. While the player plays, the timeline grows live (`Live`

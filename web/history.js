@@ -270,6 +270,26 @@ async function choose(player) {
 
 // ---- What the map draws ---------------------------------------------------------------------------
 
+// What show() last drew, before the playhead: sendHead() starts from it.
+let baseTrack = { pieces: [], marks: [] };
+
+function piecesOf(m, alpha) {
+  const out = [];
+  for (const piece of m.pieces) {
+    if (piece.dim !== "the_end") out.push({ dim: `minecraft:${piece.dim}`, a: alpha, pts: piece.pts.map((p) => [p.t, p.x, p.z]) });
+  }
+  return out;
+}
+
+// With the playhead outside the stretch, the login it is in is drawn faintly too, so that its
+// place isn't a lone dot.
+function aroundHead() {
+  if (head == null || !range || (head >= range.a && head <= range.b)) return [];
+  const p = periods.find((q) => head >= q.a && head <= q.b);
+  if (!p) return [];
+  return piecesOf(model(p.a, p.b), 0.3);
+}
+
 function show(m) {
   const track = { pieces: [], marks: [], at: null };
   if (m && range) {
@@ -313,9 +333,13 @@ function show(m) {
         track.marks.push({ kind: "offline", dim: `minecraft:${from.dim}`, x: from.x, z: from.z, t: br.t, before: "leaving" });
       }
     }
-    const at = head != null ? placeAt(m.pieces, head) : null;
-    if (at) track.at = { dim: `minecraft:${at.dim}`, x: at.x, z: at.z };
   }
+  baseTrack = { pieces: track.pieces, marks: track.marks };
+  track.pieces = track.pieces.concat(aroundHead());
+  const at = head != null && periods.length ? headPlace(head) : null;
+  if (at) track.at = { dim: `minecraft:${at.dim}`, x: at.x, z: at.z };
+  // Live, the map follows the player.
+  track.follow = pinned && following;
   overlay.dataset.track = JSON.stringify(track);
   overlay.dataset.trackAt = head == null ? "" : String(head);
   overlay.dispatchEvent(new Event("track"));
@@ -455,16 +479,17 @@ function markEntries() {
   }
 }
 
-// An entry tapped: its span becomes the stretch (or, with shift or a long press, the stretch grows
-// to take it in), and the map goes there.
+// An entry tapped: the playhead goes to it, and the map. The stretch changes only on purpose: with
+// shift or a long press, it grows to take the entry in.
 function pick(item, extend) {
-  const a = item.a, b = Math.max(item.b, item.a + 1000);
-  range = extend && range ? { a: Math.min(range.a, a), b: Math.max(range.b, b) } : { a: item.a === item.b ? Math.max(item.a - 5 * MIN, firstTime()) : a, b: item.a === item.b ? Math.min(item.b + 5 * MIN, lastTime()) : b };
-  head = item.a;
   pinned = false;
   following = false;
-  bringIntoView(range.a, range.b);
-  render();
+  liveChip.classList.toggle("on", pinned);
+  if (extend && range) {
+    range = { a: Math.min(range.a, item.a), b: Math.max(range.b, item.b, item.a + 1000) };
+    render();
+  }
+  setHead(item.a, false);
   if (item.at) goto(item.at);
 }
 
@@ -634,12 +659,42 @@ function zoomAt(sx, factor) {
 let ticks = [];
 // Where the last time label drawn ends, so that none overlap.
 let labelEnd = -Infinity;
+// The playhead's knob as last drawn, a pill with its time, for grabbing it.
+let knob = null;
+// Where the pointer is over the strip, when it isn't pressed: a faint line says what a click does.
+let hoverX = null;
+
+// The strip's rows, in CSS pixels: day names and the knob on top, then the bars, then the hours.
+const BAR_TOP = 26;
+const BAR_BOTTOM = 56;
+
+function rounded(c, x, y, w, h, r) {
+  c.beginPath();
+  r = Math.max(0, Math.min(r, w / 2, h / 2));
+  if (c.roundRect) c.roundRect(x, y, w, h, r);
+  else c.rect(x, y, w, h);
+}
+
+function pill(c, text, x, y, fill, ink, w) {
+  c.font = "600 11px system-ui, sans-serif";
+  const tw = c.measureText(text).width;
+  const pw = tw + 16;
+  const px = Math.min(Math.max(x - pw / 2, 1), w - pw - 1);
+  rounded(c, px, y, pw, 19, 9.5);
+  c.fillStyle = fill;
+  c.fill();
+  c.fillStyle = ink;
+  c.textAlign = "left";
+  c.textBaseline = "middle";
+  c.fillText(text, px + 8, y + 10);
+  return { x0: px, x1: px + pw, y0: y, y1: y + 19 };
+}
 
 function drawStrip() {
   if (strip.hidden) return;
   const d = window.devicePixelRatio || 1;
   const w = width();
-  const h = canvas.clientHeight || 78;
+  const h = canvas.clientHeight || 86;
   if (canvas.width !== Math.round(w * d) || canvas.height !== Math.round(h * d)) {
     canvas.width = Math.round(w * d);
     canvas.height = Math.round(h * d);
@@ -648,75 +703,109 @@ function drawStrip() {
   c.setTransform(d, 0, 0, d, 0, 0);
   c.clearRect(0, 0, w, h);
   labelEnd = -Infinity;
-  c.fillStyle = "rgba(255,255,255,0.04)";
-  c.fillRect(0, 0, w, h);
-  const top = 16, bottom = h - 18;
+  const top = BAR_TOP, bottom = BAR_BOTTOM;
   const maxPlay = Math.max(...dayList.map((x) => x.play), 1);
-  c.font = "11px system-ui, sans-serif";
   c.textBaseline = "middle";
-  // The chosen stretch behind the bars.
+
+  // The track the bars sit in.
+  rounded(c, 0, top - 4, w, bottom - top + 8, 8);
+  c.fillStyle = "rgba(255,255,255,0.035)";
+  c.fill();
+
+  // The chosen stretch: a soft band, brighter bars inside it.
+  const xa = range ? timeToX(range.a) : null;
+  const xb = range ? timeToX(range.b) : null;
   if (range) {
-    const xa = timeToX(range.a), xb = timeToX(range.b);
-    c.fillStyle = "rgba(255,210,90,0.13)";
-    c.fillRect(xa, 0, Math.max(xb - xa, 1), h);
+    rounded(c, xa, top - 4, Math.max(xb - xa, 2), bottom - top + 8, 6);
+    c.fillStyle = "rgba(255,210,90,0.10)";
+    c.fill();
+    c.strokeStyle = "rgba(255,210,90,0.35)";
+    c.lineWidth = 1;
+    c.stroke();
   }
+
+  const bars = (color) => {
+    for (const it of layout) {
+      if (!it.day || it.x - scroll > w || it.x + it.w - scroll < 0) continue;
+      const x0 = it.x - scroll;
+      c.fillStyle = color;
+      if (!it.parts) {
+        const bh = Math.max(3, ((bottom - top) * it.day.play) / maxPlay);
+        rounded(c, x0 + 1, bottom - bh, Math.max(it.w - 2, 2), bh, 3);
+        c.fill();
+        continue;
+      }
+      for (const p of it.parts) {
+        const px = x0 + p.x;
+        if (px > w || px + p.w < 0) continue;
+        rounded(c, px, top + 3, Math.max(p.w, 3), bottom - top - 6, 4);
+        c.fill();
+      }
+    }
+  };
+  bars("rgba(111,211,122,0.38)");
+  if (range) {
+    c.save();
+    c.beginPath();
+    c.rect(xa, 0, Math.max(xb - xa, 1), h);
+    c.clip();
+    bars("#6fd37a");
+    c.restore();
+  }
+
+  // Day names, gaps between logins, days without play, and the hours.
   for (const it of layout) {
     if (it.x - scroll > w || it.x + it.w - scroll < 0) continue;
     const x0 = it.x - scroll;
     if (it.gap) {
-      c.fillStyle = "rgba(255,255,255,0.35)";
+      c.fillStyle = "rgba(255,255,255,0.4)";
       c.textAlign = "center";
-      c.fillText("\u22ef", x0 + it.w / 2, (top + bottom) / 2 - 6);
-      c.font = "9.5px system-ui, sans-serif";
-      c.fillText(it.text, x0 + it.w / 2, (top + bottom) / 2 + 8);
-      c.font = "11px system-ui, sans-serif";
+      c.font = "10px system-ui, sans-serif";
+      c.fillText(it.text, x0 + it.w / 2, (top + bottom) / 2);
       continue;
     }
-    // The day's name above it, where it fits.
     if (it.w >= 46) {
-      c.fillStyle = "rgba(238,241,247,0.75)";
+      c.font = "600 10.5px system-ui, sans-serif";
+      c.fillStyle = "rgba(238,241,247,0.7)";
       c.textAlign = "left";
       const label = it.w >= 90 ? dayName(it.day.m) : new Date(it.day.m).toLocaleDateString([], { day: "numeric", month: "short" });
-      // It stays in sight while the day is, but never runs into the next day.
       const lw = c.measureText(label).width;
-      const lx = Math.min(Math.max(x0, 0) + 2, x0 + it.w - lw - 4);
-      if (lx >= x0 + 1 && lx >= 0) c.fillText(label, lx, 8);
+      const lx = Math.min(Math.max(x0, 0) + 4, x0 + it.w - lw - 4);
+      if (lx >= x0 + 1 && lx >= 0) c.fillText(label, lx, 9);
     }
-    c.fillStyle = "rgba(255,255,255,0.08)";
-    c.fillRect(x0, top, 1, bottom - top);
-    if (!it.parts) {
-      // A bar as tall as the day's play.
-      const bh = Math.max(2, ((bottom - top) * it.day.play) / maxPlay);
-      c.fillStyle = "#6fd37a";
-      c.fillRect(x0 + 1, bottom - bh, Math.max(it.w - 2, 1), bh);
-      continue;
-    }
+    // Where a day begins.
+    c.fillStyle = "rgba(255,255,255,0.14)";
+    c.fillRect(x0, top - 4, 1, bottom - top + 8);
+    if (!it.parts) continue;
     for (const p of it.parts) {
       const px = x0 + p.x;
       if (px > w || px + p.w < 0) continue;
-      c.fillStyle = "#6fd37a";
-      c.fillRect(px, top + 8, Math.max(p.w, 2), bottom - top - 16);
-      hourTicks(c, p, px, top, bottom, w);
+      hourTicks(c, p, px, w);
       if (p.gapAfter && it.w >= 500) {
-        c.fillStyle = "rgba(255,255,255,0.45)";
+        c.fillStyle = "rgba(255,255,255,0.42)";
         c.textAlign = "center";
         c.font = "9.5px system-ui, sans-serif";
         const gap = short(p.gapAfter).replace(" ", "");
-        if (c.measureText(gap).width <= 24) c.fillText(gap, px + p.w + 13, (top + bottom) / 2);
-        c.font = "11px system-ui, sans-serif";
+        if (c.measureText(gap).width <= 22) c.fillText(gap, px + p.w + 13, (top + bottom) / 2);
       }
     }
   }
-  // Events: deaths, portals, teleports, as ticks across the bars.
+
+  // Events: a dot above the bars, and a thin line through them.
   ticks = [];
   const colors = { died: "#ff6b6b", dimension: "#b07cff", teleport: "#4fb3ff" };
   for (const r of allRows()) {
     if (r.k !== "B" || !colors[r.why]) continue;
     const x = timeToX(r.t);
     ticks.push(r.t);
-    if (x < -2 || x > w + 2) continue;
+    if (x < -4 || x > w + 4) continue;
     c.fillStyle = colors[r.why];
-    c.fillRect(x - 1, top + 2, 2, bottom - top - 4);
+    c.globalAlpha = 0.55;
+    c.fillRect(x - 0.75, top + 3, 1.5, bottom - top - 6);
+    c.globalAlpha = 1;
+    c.beginPath();
+    c.arc(x, top - 8, 3.5, 0, Math.PI * 2);
+    c.fill();
   }
   for (const p of periods) ticks.push(p.a, p.b);
   ticks.sort((a, b) => a - b);
@@ -724,57 +813,74 @@ function drawStrip() {
     const a = xToTime(0), b = xToTime(w);
     if (b - a < 14 * DAY) need(a, b);
   }
-  // The stretch's edges, as handles, and the playhead.
+
+  // The stretch's handles: grips to drag.
   if (range) {
-    for (const t of [range.a, range.b]) {
-      const x = timeToX(t);
+    for (const x of [xa, xb]) {
+      if (x < -6 || x > w + 6) continue;
+      rounded(c, x - 4, top - 6, 8, bottom - top + 12, 4);
       c.fillStyle = "#ffd25a";
-      c.fillRect(x - 1, 0, 2, h);
-      c.fillRect(x - 4, top + 6, 8, bottom - top - 12);
+      c.fill();
+      c.fillStyle = "rgba(60,44,6,0.55)";
+      c.fillRect(x - 1.5, (top + bottom) / 2 - 6, 1, 12);
+      c.fillRect(x + 0.5, (top + bottom) / 2 - 6, 1, 12);
     }
   }
+
+  // Where a click would go.
+  knob = null;
+  if (hoverX != null && !drag && periods.length) {
+    c.fillStyle = "rgba(255,255,255,0.45)";
+    c.fillRect(hoverX - 0.5, top - 4, 1, bottom - top + 8);
+  }
+
+  // The playhead: a line, and its time on a knob on top, to grab.
   if (head != null) {
     const x = timeToX(head);
-    c.fillStyle = "#ff9f1c";
-    c.fillRect(x - 1, 0, 2, bottom);
-    c.beginPath();
-    c.arc(x, bottom, 5, 0, Math.PI * 2);
-    c.fill();
-    const label = clock(head);
-    c.font = "600 11px system-ui, sans-serif";
-    const tw = c.measureText(label).width;
-    const lx = Math.min(Math.max(x - tw / 2 - 5, 0), w - tw - 10);
-    c.fillStyle = "rgba(16,18,25,0.92)";
-    c.fillRect(lx, h - 15, tw + 10, 15);
-    c.fillStyle = "#ffc46b";
-    c.textAlign = "left";
-    c.fillText(label, lx + 5, h - 7);
+    if (x >= -60 && x <= w + 60) {
+      c.fillStyle = "#ff9f1c";
+      c.fillRect(x - 1, 18, 2, bottom - 18 + 6);
+      c.beginPath();
+      c.arc(x, bottom + 6, 3, 0, Math.PI * 2);
+      c.fill();
+      c.save();
+      c.shadowColor = "rgba(0,0,0,0.45)";
+      c.shadowBlur = 6;
+      c.shadowOffsetY = 1;
+      knob = pill(c, clock(head), x, 0, "#ff9f1c", "#1a1306", w);
+      c.restore();
+      pill(c, clock(head), x, 0, "#ff9f1c", "#1a1306", w);
+    }
+  }
+  if (hoverX != null && !drag && periods.length) {
+    const t = xToTime(hoverX);
+    const shown = knob && hoverX > knob.x0 - 50 && hoverX < knob.x1 + 50;
+    if (!shown) pill(c, clock(t), hoverX, 0, "rgba(60,64,76,0.95)", "#eef1f7", w);
   }
 }
 
-// Hour marks inside a login, as many as fit.
-function hourTicks(c, p, px, top, bottom, w) {
+// Hour marks under a login, as many as fit.
+function hourTicks(c, p, px, w) {
   if (p.b <= p.a) return;
   const perMs = p.w / (p.b - p.a);
   const step = [5 * MIN, 15 * MIN, 30 * MIN, HOUR, 3 * HOUR, 6 * HOUR].find((s) => s * perMs >= 56);
   if (!step) return;
   const zone = new Date(p.a).getTimezoneOffset() * MIN;
   let t = Math.ceil((p.a - zone) / step) * step + zone;
-  c.font = "9.5px system-ui, sans-serif";
+  c.font = "10px system-ui, sans-serif";
   c.textAlign = "center";
   for (; t <= p.b; t += step) {
     const x = px + (t - p.a) * perMs;
     if (x < 0 || x > w) continue;
-    c.fillStyle = "rgba(12,14,19,0.55)";
-    c.fillRect(x, top + 8, 1, bottom - top - 16);
+    c.fillStyle = "rgba(255,255,255,0.25)";
+    c.fillRect(x - 0.5, BAR_BOTTOM + 4, 1, 4);
     const label = hourLabel(t);
     const lw = c.measureText(label).width;
-    if (x - lw / 2 < labelEnd + 6) continue;
+    if (x - lw / 2 < labelEnd + 8) continue;
     labelEnd = x + lw / 2;
-    c.fillStyle = "rgba(238,241,247,0.6)";
-    c.fillText(label, x, bottom - 3);
+    c.fillStyle = "rgba(238,241,247,0.55)";
+    c.fillText(label, x, BAR_BOTTOM + 17);
   }
-  c.font = "11px system-ui, sans-serif";
 }
 
 // ---- Putting it together ----------------------------------------------------------------------------
@@ -803,33 +909,61 @@ function render() {
   });
 }
 
+// Where the player was at a time, in the stretch or not: around a time outside it, from the
+// lines read of that day.
+function headPlace(t) {
+  if (current && range && t >= range.a && t <= range.b) return placeAt(current.pieces, t);
+  return placeAt(model(t - HOUR, t + HOUR).pieces, t);
+}
+
+// Tells the map where the playhead is; with `follow`, the map keeps that place in view.
+function sendHead(follow) {
+  const track = { pieces: baseTrack.pieces.concat(aroundHead()), marks: baseTrack.marks };
+  const at = head != null ? headPlace(head) : null;
+  track.at = at ? { dim: `minecraft:${at.dim}`, x: at.x, z: at.z } : null;
+  track.follow = !!follow;
+  overlay.dataset.track = JSON.stringify(track);
+  overlay.dataset.trackAt = head == null ? "" : String(head);
+  overlay.dispatchEvent(new Event("track"));
+}
+
+// Moves the playhead, anywhere the player played: in the stretch or outside it, which stays as it
+// is. Dragged, it snaps to an event within a few pixels; clicked, it goes exactly there.
 function setHead(t, snap) {
-  if (!range) return;
-  t = Math.min(Math.max(t, range.a), range.b);
+  if (!periods.length) return;
+  t = Math.min(Math.max(t, firstTime()), lastTime());
   if (snap) {
     const x = timeToX(t);
-    const near = ticks.filter((k) => k >= range.a && k <= range.b).map((k) => [Math.abs(timeToX(k) - x), k]).sort((a, b) => a[0] - b[0])[0];
+    const near = ticks.map((k) => [Math.abs(timeToX(k) - x), k]).sort((a, b) => a[0] - b[0])[0];
     if (near && near[0] <= SNAP) t = near[1];
   }
   head = t;
-  following = pinned && head >= range.b - 1000;
+  following = pinned && range && head >= range.b - 1000;
   // Only the playhead moved: the path needn't be worked out again.
   drawStrip();
-  if (current) {
-    const at = placeAt(current.pieces, head);
-    const track = JSON.parse(overlay.dataset.track || "{}");
-    track.at = at ? { dim: `minecraft:${at.dim}`, x: at.x, z: at.z } : null;
-    overlay.dataset.track = JSON.stringify(track);
-    overlay.dataset.trackAt = String(head);
-    overlay.dispatchEvent(new Event("track"));
-  }
+  sendHead(true);
   markEntries();
+  // Outside the stretch, its day may not have been read yet.
+  need(t - HOUR, t + HOUR).then(() => {
+    if (head === t) sendHead(true);
+  });
 }
 
-// Pointers on the strip: drag to pan, drag a handle or the playhead, tap to seek or to choose a
-// login, pinch or scroll to zoom.
+// Pointers on the strip. The playhead's knob, or its line, drags the playhead; the stretch's grips
+// change the stretch; anywhere else a drag moves along the timeline and a click puts the playhead
+// there. Pinch or scroll to zoom.
 const pointers = new Map();
 let drag = null;
+function grabbed(x, y, touch) {
+  const reach = touch ? 14 : 8;
+  if (knob && x >= knob.x0 - 6 && x <= knob.x1 + 6 && y <= knob.y1 + 6) return "head";
+  if (range && y >= BAR_TOP - 10) {
+    if (Math.abs(timeToX(range.b) - x) <= reach) return "b";
+    if (Math.abs(timeToX(range.a) - x) <= reach) return "a";
+  }
+  if (head != null && Math.abs(timeToX(head) - x) <= reach) return "head";
+  return "pan";
+}
 canvas.addEventListener("pointerdown", (e) => {
   canvas.setPointerCapture(e.pointerId);
   pointers.set(e.pointerId, e.offsetX);
@@ -838,22 +972,28 @@ canvas.addEventListener("pointerdown", (e) => {
     drag = { kind: "pinch", spread: Math.abs(x1 - x0) || 1 };
     return;
   }
-  const x = e.offsetX;
-  const near = (t) => t != null && Math.abs(timeToX(t) - x) <= 9;
-  let kind = "pan";
-  if (range && near(range.a)) kind = "a";
-  else if (range && near(range.b)) kind = "b";
-  else if (near(head)) kind = "head";
-  drag = { kind, x0: x, scroll0: scroll, moved: 0 };
+  const kind = grabbed(e.offsetX, e.offsetY, e.pointerType === "touch");
+  drag = { kind, x0: e.offsetX, scroll0: scroll, moved: 0 };
+  hoverX = null;
+  canvas.style.cursor = kind === "pan" ? "pointer" : kind === "head" ? "grabbing" : "ew-resize";
+  if (kind === "head") {
+    pinned = false;
+    liveChip.classList.toggle("on", pinned);
+  }
+  drawStrip();
 });
 canvas.addEventListener("pointermove", (e) => {
+  const x = e.offsetX;
   if (!pointers.has(e.pointerId) || !drag) {
-    const x = e.offsetX;
-    const edge = range && (Math.abs(timeToX(range.a) - x) <= 9 || Math.abs(timeToX(range.b) - x) <= 9);
-    canvas.style.cursor = edge ? "ew-resize" : head != null && Math.abs(timeToX(head) - x) <= 9 ? "col-resize" : "grab";
+    if (e.pointerType !== "touch") {
+      const kind = grabbed(x, e.offsetY, false);
+      canvas.style.cursor = kind === "head" ? "grab" : kind === "pan" ? "pointer" : "ew-resize";
+      hoverX = kind === "pan" ? x : null;
+      drawStrip();
+    }
     return;
   }
-  pointers.set(e.pointerId, e.offsetX);
+  pointers.set(e.pointerId, x);
   if (drag.kind === "pinch") {
     const [x0, x1] = [...pointers.values()];
     const spread = Math.abs(x1 - x0) || 1;
@@ -861,15 +1001,13 @@ canvas.addEventListener("pointermove", (e) => {
     drag.spread = spread;
     return;
   }
-  const x = e.offsetX;
   drag.moved = Math.max(drag.moved, Math.abs(x - drag.x0));
   if (drag.kind === "pan") {
+    if (drag.moved >= 4) canvas.style.cursor = "grabbing";
     scroll = drag.scroll0 - (x - drag.x0);
     drawStrip();
   } else if (drag.kind === "head") {
-    pinned = false;
     setHead(xToTime(x), true);
-    liveChip.classList.toggle("on", pinned);
   } else {
     const t = xToTime(x);
     if (drag.kind === "a") range.a = Math.min(t, range.b - 1000);
@@ -877,35 +1015,29 @@ canvas.addEventListener("pointermove", (e) => {
       range.b = Math.max(t, range.a + 1000);
       pinned = false;
     }
-    if (head != null) head = Math.min(Math.max(head, range.a), range.b);
     render();
+  }
+});
+canvas.addEventListener("pointerleave", () => {
+  if (hoverX != null) {
+    hoverX = null;
+    drawStrip();
   }
 });
 function release(e) {
   if (!pointers.has(e.pointerId)) return;
   pointers.delete(e.pointerId);
   if (drag && drag.kind === "pan" && drag.moved < 4 && e.type === "pointerup") {
-    const t = xToTime(e.offsetX);
-    if (range && t >= range.a && t <= range.b) {
-      pinned = false;
-      setHead(t, true);
-    } else {
-      // A login outside the stretch: it becomes the stretch.
-      const p = periods.find((q) => t >= q.a && t <= q.b) || periods.reduce((best, q) => (!best || Math.min(Math.abs(q.a - t), Math.abs(q.b - t)) < Math.min(Math.abs(best.a - t), Math.abs(best.b - t)) ? q : best), null);
-      if (p) {
-        range = { a: p.a, b: p.b };
-        pinned = p === latest() && online();
-        head = Math.min(Math.max(t, p.a), p.b);
-        render();
-        need(p.a, p.b).then(() => {
-          const at = placeAt(model(range.a, range.b).pieces, head);
-          if (at) goto(at);
-        });
-      }
-    }
+    // A click: the playhead goes exactly there. The stretch stays as it is.
+    pinned = false;
+    setHead(xToTime(e.offsetX), false);
     liveChip.classList.toggle("on", pinned);
   }
-  if (pointers.size === 0) drag = null;
+  if (pointers.size === 0) {
+    drag = null;
+    canvas.style.cursor = "pointer";
+    drawStrip();
+  }
 }
 canvas.addEventListener("pointerup", release);
 canvas.addEventListener("pointercancel", release);
@@ -919,13 +1051,13 @@ canvas.addEventListener("wheel", (e) => {
   }
 }, { passive: false });
 canvas.addEventListener("keydown", (e) => {
-  if (!range || (e.key !== "ArrowLeft" && e.key !== "ArrowRight")) return;
+  if (!periods.length || (e.key !== "ArrowLeft" && e.key !== "ArrowRight")) return;
   e.preventDefault();
-  const inside = ticks.filter((k) => k >= range.a && k <= range.b);
-  const now = head ?? range.a;
-  const next = e.key === "ArrowRight" ? inside.find((k) => k > now + 500) : [...inside].reverse().find((k) => k < now - 500);
+  const now = head ?? lastTime();
+  const next = e.key === "ArrowRight" ? ticks.find((k) => k > now + 500) : [...ticks].reverse().find((k) => k < now - 500);
+  if (next == null) return;
   pinned = false;
-  setHead(next ?? (e.key === "ArrowRight" ? range.b : range.a), false);
+  setHead(next, false);
   liveChip.classList.toggle("on", pinned);
 });
 liveChip.addEventListener("click", () => {

@@ -711,6 +711,9 @@ struct Track {
     marks: Vec<TrackMark>,
     #[serde(default)]
     at: Option<TrackAt>,
+    // Keep the playhead's place in view: set while the playhead is moved on the timeline.
+    #[serde(default)]
+    follow: bool,
 }
 
 #[derive(Deserialize)]
@@ -2425,6 +2428,30 @@ impl App {
         let _ = self.canvas.style().set_property("cursor", if hit.is_some() || on_track.is_some() { "pointer" } else { "" });
     }
 
+    // Moves the map just enough that the playhead's place is well inside the view, clear of the
+    // panels and the timeline, so that scrubbing shows where the player went.
+    fn follow_track(&mut self) {
+        let here = self.layers.get(self.current).map(|l| l.dim).unwrap_or(Dim::Overworld);
+        let Some(at) = self.track.at.as_ref() else { return };
+        let Some(f) = track_factor(here, dimension_of(&at.dim)) else { return };
+        let (sx, sy) = self.to_screen((at.x + 0.5) * f, (at.z + 0.5) * f);
+        let (w, h) = self.size();
+        let d = dpr();
+        let left = self.left_inset().min(w * 0.5) + w * 0.06;
+        let (x0, x1, y0, y1) = (left, w * 0.88, h * 0.15, h - 150.0 * d);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let dx = if sx < x0 { sx - x0 } else if sx > x1 { sx - x1 } else { 0.0 };
+        let dy = if sy < y0 { sy - y0 } else if sy > y1 { sy - y1 } else { 0.0 };
+        if dx != 0.0 || dy != 0.0 {
+            self.fly = None;
+            self.cx += dx / self.scale;
+            self.cz += dy / self.scale;
+            self.dirty = true;
+        }
+    }
+
     // A click or tap on the path moves the History panel's playhead there.
     fn seek_track(&mut self, sx: f64, sy: f64) -> bool {
         let Some(found) = self.track_hit(sx, sy) else { return false };
@@ -3607,6 +3634,9 @@ pub async fn start() -> Result<(), JsValue> {
             let el: Element = element("overlay");
             a.track = el.get_attribute("data-track").and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
             a.track_at = el.get_attribute("data-track-at").and_then(|t| t.parse().ok()).unwrap_or(f64::INFINITY);
+            if a.track.follow {
+                a.follow_track();
+            }
             a.dirty = true;
         });
         let a2 = app.clone();

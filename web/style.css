@@ -350,7 +350,7 @@ button.link { padding: 0; border: 0; background: none; color: var(--accent-2); c
 .tl-chip.on { background: #ff9f1c; color: #1a1306; border-color: #ff9f1c; }
 .tl-close { border: 0; background: none; color: var(--muted); font-size: 18px; line-height: 1; padding: 0 4px; cursor: pointer; }
 .tl-close:hover { color: var(--text); }
-#stage #tl-canvas { position: static; width: 100%; height: 78px; display: block; touch-action: none; cursor: grab; border-radius: 8px; }
+#stage #tl-canvas { position: static; width: 100%; height: 86px; display: block; touch-action: none; cursor: pointer; border-radius: 8px; }
 #tl-canvas:focus-visible { outline: 2px solid var(--accent-2); outline-offset: 1px; }
 body.timeline #readout { display: none; }
 body.timeline #nowhere { bottom: calc(var(--gap) + 124px); }
