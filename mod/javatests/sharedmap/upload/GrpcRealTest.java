@@ -95,6 +95,26 @@ class GrpcRealTest {
       assertEquals(
           question.size() - 1, needed.indexes().size(), "all but the layer sent: " + needed);
 
+      // A chunk sent dark, as 1.4.4 could, and seen again with its light: the map wants it
+      byte[] dark = new Body(Dimension.OVERWORLD, List.of(plain(5, 5, 64, 0, 1_000L))).packed();
+      assertEquals(new Answer.Accepted(), grpc.send(address, key, WORLD, dark));
+      Chunk lit = plain(5, 5, 64, 12, 2_000L);
+      var relit = HaveQuestion.of(new Batch(WORLD, Dimension.OVERWORLD, List.of(lit)));
+      var wanted = assertInstanceOf(Answer.Needed.class, grpc.have(address, key, WORLD, relit));
+      assertEquals(1, wanted.indexes().size(), "only the light is new: " + wanted);
+      byte[] litBody = new Body(Dimension.OVERWORLD, List.of(lit)).packed();
+      assertEquals(new Answer.Accepted(), grpc.send(address, key, WORLD, litBody));
+      until(
+          "the map has it lit",
+          () -> {
+            try {
+              return grpc.have(address, key, WORLD, relit) instanceof Answer.Needed n
+                  && n.indexes().isEmpty();
+            } catch (InterruptedException e) {
+              throw new IllegalStateException(e);
+            }
+          });
+
       // The marker
       var spot = new Spot(Dimension.OVERWORLD, 40, 70, -12, 90);
       assertEquals(new Answer.Accepted(), grpc.position(address, key, WORLD, spot));
@@ -164,11 +184,15 @@ class GrpcRealTest {
 
   /** Stone at one height, in daylight: land the map takes as it is. */
   private static Chunk plain(int cx, int cz, int height) {
+    return plain(cx, cz, height, 15, 1_000L);
+  }
+
+  private static Chunk plain(int cx, int cz, int height, int light, long seenAt) {
     var out = new Columns.Builder();
     for (int i = 0; i < Columns.COUNT; i++) {
-      out.set(i, "minecraft:stone", height, height, "minecraft:plains", 15, Fluid.NONE, 0);
+      out.set(i, "minecraft:stone", height, height, "minecraft:plains", light, Fluid.NONE, 0);
     }
-    return new Chunk(cx, cz, 1_000L, List.of(new Layer(new Part.Surface(), out.build())));
+    return new Chunk(cx, cz, seenAt, List.of(new Layer(new Part.Surface(), out.build())));
   }
 
   // The map server and its front end.

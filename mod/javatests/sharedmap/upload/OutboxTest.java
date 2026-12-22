@@ -15,8 +15,11 @@ import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import sharedmap.format.Chunk;
+import sharedmap.format.Columns;
 import sharedmap.format.Dimension;
+import sharedmap.format.Fluid;
 import sharedmap.format.Layer;
+import sharedmap.format.Part;
 import sharedmap.testkit.Samples;
 
 class OutboxTest {
@@ -68,6 +71,27 @@ class OutboxTest {
         o.done(next(o));
       }
       assertEquals(List.of(), files());
+    }
+  }
+
+  private static Captured flat(int light) {
+    var out = new Columns.Builder();
+    for (int i = 0; i < Columns.COUNT; i++) {
+      out.set(i, "minecraft:stone", 64, 64, "minecraft:plains", light, Fluid.NONE, 0);
+    }
+    var layer = new Layer(new Part.Surface(), out.build());
+    return new Captured(Samples.WORLD, Dimension.OVERWORLD, new Chunk(2, 2, NOW, List.of(layer)));
+  }
+
+  @Test
+  void aChunkSeenAgainWithItsLightIsSentAgain() throws IOException {
+    try (var o = new Outbox(folder)) {
+      o.add(flat(0), NOW);
+      o.done(next(o));
+      o.add(flat(0), NOW);
+      assertEquals(0, o.chunks(), "the same dark one isn't");
+      o.add(flat(12), NOW);
+      assertEquals(1, o.chunks());
     }
   }
 

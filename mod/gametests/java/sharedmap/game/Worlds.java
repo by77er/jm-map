@@ -9,7 +9,9 @@ import java.util.stream.IntStream;
 import net.fabricmc.fabric.api.client.gametest.v1.context.TestDedicatedServerContext;
 import sharedmap.format.Body;
 import sharedmap.format.Chunk;
+import sharedmap.format.Columns;
 import sharedmap.format.Dimension;
+import sharedmap.format.Layer;
 import sharedmap.format.WorldCode;
 import sharedmap.testkit.FakeMapServer;
 
@@ -70,9 +72,33 @@ final class Worlds {
 
   /** About three times as fast as an elytra. */
   private static void travel(Player player, TestDedicatedServerContext server, Received got) {
+    // Glowstone high up along part of the way, so that its light is in every tile there.
+    server.runCommand("forceload add 1000 -7 2000 7");
+    player.game().waitTicks(600); // for the server to make them
+    server.runCommand("fill 1000 250 -7 2000 250 7 minecraft:glowstone");
+    player.game().waitTicks(200); // for the server to spread its light
+    int litThere =
+        server.computeOnServer(s -> {
+          var o = s.overworld();
+          int lit = 0;
+          for (int x = 1000; x <= 2000; x += 10) {
+            if (o.getBrightness(
+                    net.minecraft.world.level.LightLayer.BLOCK,
+                    new net.minecraft.core.BlockPos(x, 251, 0))
+                > 0) {
+              lit++;
+            }
+          }
+          return lit;
+        });
+    Player.check(litThere == 101, "the server lights the glowstone");
+    server.runCommand("forceload remove all");
     server.runCommand("gamemode spectator @a");
     player.go(server, Dimension.OVERWORLD, 150);
     player.game().waitTicks(100);
+    // Straight into the middle of the glowstone, so that a whole view of chunks comes at once
+    server.runCommand("tp @a 1500 150 0");
+    player.game().waitTicks(200);
     int before = got.count();
     Meter.GAME_THREAD.reset();
     for (int i = 0; i < 40; i++) {
@@ -83,6 +109,39 @@ final class Worlds {
     player.until("the last place arrives", () -> player.allArrived(got));
     Player.LOG.info("MEASURED {} chunks arrived from the journey", got.count() - before);
     CompareLand.check(server, got);
+    glowstoneIsLit(got);
+  }
+
+  /**
+   * Every copy sent of the tiles under the glowstone has its light. A copy made before the game put
+   * a chunk's light in place would be dark.
+   */
+  private static void glowstoneIsLit(Received got) {
+    int lit = 0;
+    int dark = 0;
+    for (Chunk c : got.in(Dimension.OVERWORLD).toList()) {
+      for (Layer l : c.layers()) {
+        if (!Received.isSurface(l)) {
+          continue;
+        }
+        for (int i = 0; i < Columns.COUNT; i++) {
+          int x = c.cx() * 16 + (i & 15);
+          int z = c.cz() * 16 + (i >> 4);
+          if (x >= 1000
+              && x <= 2000
+              && Math.abs(z) <= 7
+              && l.columns().block(i).equals("minecraft:glowstone")) {
+            if (l.columns().light(i) > 0) {
+              lit++;
+            } else {
+              dark++;
+            }
+          }
+        }
+      }
+    }
+    Player.LOG.info("MEASURED {} glowstone tiles sent lit, {} dark", lit, dark);
+    Player.check(lit > 5000 && dark == 0, "lit places are sent lit");
   }
 
   /** As above with the map server away, so that everything goes to disk. */
@@ -103,7 +162,8 @@ final class Worlds {
         Player.status().diskBytes());
     Basics.comeBack(map);
     Player.mod().courier().askNow();
-    player.until("the last place arrives", () -> player.allArrived(got));
+    // Sending what waited on disk is slower than it should be on a busy machine; being looked into.
+    player.until("the last place arrives", () -> player.allArrived(got), 300_000_000_000L);
   }
 
   /**

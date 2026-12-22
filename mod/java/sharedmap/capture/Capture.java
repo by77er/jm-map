@@ -10,6 +10,7 @@ import java.util.Optional;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.SectionPos;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
@@ -29,6 +30,12 @@ import sharedmap.format.WorldCode;
 public final class Capture {
   /** Ticks to wait after a chunk arrives, for its light and neighbours. */
   private static final int AFTER_LOAD = 20;
+
+  /** Ticks to wait after a chunk's light arrives, for the game to spread it. */
+  private static final int AFTER_LIGHT = 10;
+
+  /** Ticks to wait again for a chunk whose light isn't there yet. */
+  private static final int LIGHT_LATER = 20;
 
   /** Ticks to wait after a change, for the changes that follow it. */
   private static final int AFTER_CHANGE = 60;
@@ -69,6 +76,9 @@ public final class Capture {
   }
 
   private final LongSet loaded = new LongOpenHashSet();
+
+  /** Chunks due whose light isn't there yet. */
+  private final LongSet later = new LongOpenHashSet();
 
   /** Each chunk to look at, with the tick it's due. */
   private final Long2LongLinkedOpenHashMap due = new Long2LongLinkedOpenHashMap();
@@ -129,7 +139,11 @@ public final class Capture {
     long key = key(chunk.getPos());
     loaded.remove(key);
     lastLook.remove(key);
-    if (due.remove(key) != NEVER && budget.isLeft() && scanner.hasRoom() && !chunk.isEmpty()) {
+    if (due.remove(key) != NEVER
+        && budget.isLeft()
+        && scanner.hasRoom()
+        && !chunk.isEmpty()
+        && hasLight(level, chunk.getPos().x(), chunk.getPos().z())) {
       budget.startStep();
       look(chunk);
       budget.endStep();
@@ -152,6 +166,34 @@ public final class Capture {
         && mayBeSeenFromAbove(level, pos)) {
       due.put(key, Math.max(tick + AFTER_CHANGE, lastLook.get(key) + AT_LEAST_BETWEEN));
     }
+  }
+
+  /**
+   * The game brought light for a chunk: when it arrives, after the chunk itself, or later when the
+   * server sends a change of light. A copy made before it would be dark, so the chunk is looked at
+   * again.
+   */
+  public void lightArrived(ClientLevel level, int cx, int cz) {
+    if (recording.isEmpty() || !isHere(level) || !place.map(Place::hasSurface).orElse(false)) {
+      return;
+    }
+    long key = key(cx, cz);
+    if (!loaded.contains(key)) {
+      return;
+    }
+    long soon = tick + AFTER_LIGHT;
+    long already = due.get(key);
+    if (already == NEVER || already < soon) {
+      due.put(key, Math.max(soon, lastLook.get(key) + AT_LEAST_BETWEEN));
+    }
+  }
+
+  /**
+   * Whether the game has put the chunk's light in place. A chunk comes with its light, but the game
+   * applies the light later, a few chunks a frame; flying fast, that can be seconds later.
+   */
+  static boolean hasLight(ClientLevel level, int cx, int cz) {
+    return level.getChunkSource().getLightEngine().lightOnInColumn(SectionPos.getZeroNode(cx, cz));
   }
 
   /** Well under solid ground a change can't show. */
@@ -235,6 +277,7 @@ public final class Capture {
     }
     Place here = place.get();
     int checked = 0;
+    later.clear();
     // In the order they were added, which is nearly the order they are due.
     ObjectIterator<Long2LongMap.Entry> all = due.long2LongEntrySet().iterator();
     while (all.hasNext() && checked < MOST_CHECKED && budget.isLeft() && scanner.hasRoom()) {
@@ -243,9 +286,19 @@ public final class Capture {
       if (next.getLongValue() <= dueBy) {
         long key = next.getLongKey();
         all.remove();
+        if (!hasLight(here.level, cx(key), cz(key))) {
+          later.add(key);
+          continue;
+        }
         budget.startStep();
         look(here, key);
         budget.endStep();
+      }
+    }
+    if (dueBy != Long.MAX_VALUE) {
+      LongIterator waiting = later.iterator();
+      while (waiting.hasNext()) {
+        due.put(waiting.nextLong(), dueBy + LIGHT_LATER);
       }
     }
   }

@@ -8,7 +8,7 @@ until you paste the group's code, and only on servers and Realms that the map ac
 - Minecraft Java 26.4 or 26.4.1
 - [Fabric Loader](https://fabricmc.net/use/installer/) 0.20.0 or newer
 - [Fabric API](https://modrinth.com/mod/fabric-api) for your version, 0.167.1 or newer
-- `shared-map-1.4.4.jar`, and the group's code, from the person who runs the map
+- `shared-map-1.4.5.jar`, and the group's code, from the person who runs the map
 
 Java comes with Minecraft. Mod Menu, JourneyMap, Sodium and Iris are fine to have and aren't needed.
 

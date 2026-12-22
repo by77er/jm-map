@@ -81,7 +81,11 @@ record Player(ClientGameTestContext game) {
   }
 
   void until(String what, BooleanSupplier ok) {
-    long end = System.nanoTime() + PATIENCE;
+    until(what, ok, PATIENCE);
+  }
+
+  void until(String what, BooleanSupplier ok, long patienceNanos) {
+    long end = System.nanoTime() + patienceNanos;
     while (!ok.getAsBoolean()) {
       if (System.nanoTime() > end) {
         game.takeScreenshot("failed");
