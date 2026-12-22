@@ -821,7 +821,8 @@ fn main() {
     let net = Arc::new(net);
     let jobs = Arc::new(Queue::new(256));
     let agenda = Arc::new(Agenda::new(number("DRAW_QUIET", 3000, 0, 600_000), number("DRAW_LONGEST", 15_000, 0, 600_000)));
-    let players = Arc::new(players::Players::new());
+    // How many days of location history to keep; unset or 0 keeps it for ever.
+    let players = Arc::new(players::Players::new(number("HISTORY_DAYS", 0, 0, 1_000_000)));
     let server = Arc::new(Server {
         config: Config {
             map: map.clone(),

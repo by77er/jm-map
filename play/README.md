@@ -85,7 +85,8 @@ the face of their Minecraft skin, for as long as they keep sending it: it goes 2
 last. `jm-map players list` shows who is where.
 
 Where they went is kept as a location history, a small file a day for each friend in
-`land/CODE/history`, and kept a year. Anyone can see it in the History panel: a player and a day,
+`land/CODE/history`, and kept for ever, unless `HISTORY_DAYS` in the server's environment
+says how many days to keep. Anyone can see it in the History panel: a player and a day,
 their path with a slider, and a list of where they stayed, died, teleported, changed dimension and
 went offline. A friend signed in on the page can delete their own, a day or all of it. Removing a
 friend with `--erase` deletes theirs too.

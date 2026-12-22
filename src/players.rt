@@ -78,8 +78,8 @@ pub fn read(body: &[u8]) -> Result<Place, &'static str> {
 
 impl Players {
     #[unconfined]
-    pub fn new() -> Players {
-        Players { markers: Mutex::new(Vec::new()), history: History::new(), salt: friends::random(16).unwrap_or(Vec::new()) }
+    pub fn new(history_days: i64) -> Players {
+        Players { markers: Mutex::new(Vec::new()), history: History::new(history_days), salt: friends::random(16).unwrap_or(Vec::new()) }
     }
 
     /// The id that a friend's marker has on the page, which can't be traced back to them.

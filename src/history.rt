@@ -17,7 +17,8 @@
 //!   teleport    a jump farther than anyone can travel: 64 blocks, or 60 a second
 //!
 //! The place just before a break is always kept, so each piece ends where it really ended. Lines
-//! wait in memory and are written about once a minute; days older than a year are deleted.
+//! wait in memory and are written about once a minute. History is kept for ever, unless HISTORY_DAYS
+//! says how many days to keep: then older days are deleted once a day.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -41,8 +42,6 @@ const LATEST: i64 = 60_000;
 /// A jump is a teleport when it is farther than this, or than SPEED blocks a second.
 const JUMP: i64 = 64;
 const SPEED: i64 = 60;
-/// How long a day is kept, in days.
-const KEEP_DAYS: i64 = 366;
 const DAY: i64 = 86_400_000;
 /// The most lines one friend's day may have waiting; more would only be a broken mod.
 const MOST_WAITING: usize = 4096;
@@ -65,6 +64,8 @@ pub struct History {
     tracks: Mutex<Vec<Track>>,
     /// When old days were last deleted.
     tidied: Mutex<i64>,
+    /// How many days are kept; 0 for all.
+    keep_days: i64,
 }
 
 /// The dimension as the file has it.
@@ -169,8 +170,8 @@ fn write(dir: &Store, track: &mut Track, now: i64) {
 
 impl History {
     #[unconfined]
-    pub fn new() -> History {
-        History { tracks: Mutex::new(Vec::new()), tidied: Mutex::new(0) }
+    pub fn new(keep_days: i64) -> History {
+        History { tracks: Mutex::new(Vec::new()), tidied: Mutex::new(0), keep_days }
     }
 
     /// Notes a position that came from a friend on a server.
@@ -252,7 +253,7 @@ impl History {
     }
 
     /// Ends the pieces of players who went quiet, writes what has waited long enough (or all, when
-    /// the server stops), and once a day deletes days older than a year. Called about once a second.
+    /// the server stops), and once a day deletes days older than HISTORY_DAYS. Called about once a second.
     #[unconfined]
     pub fn tick(&self, dir: &Store, now: i64, all: bool) {
         {
@@ -277,8 +278,8 @@ impl History {
             }
             due
         };
-        if due {
-            tidy(dir, now);
+        if due && self.keep_days > 0 {
+            tidy(dir, now, self.keep_days);
         }
     }
 
@@ -320,10 +321,10 @@ fn names(dir: &Path) -> Vec<String> {
     out
 }
 
-/// Deletes the days older than a year, of every friend on every server.
+/// Deletes the days older than , of every friend on every server.
 #[unconfined]
-fn tidy(dir: &Store, now: i64) {
-    let oldest = day_of(now.saturating_sub(DAY.saturating_mul(KEEP_DAYS)));
+fn tidy(dir: &Store, now: i64, keep_days: i64) {
+    let oldest = day_of(now.saturating_sub(DAY.saturating_mul(keep_days)));
     for server in friends::servers(dir) {
         let root = friends::land(dir, server.code.as_str()).join("history");
         for friend in names(&root) {

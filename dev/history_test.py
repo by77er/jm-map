@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Tests the location history (src/history.rt): what is kept of players' positions, the breaks in
-their paths, reading it, deleting one's own, and deleting days older than a year.
+their paths, reading it, deleting one's own, and deleting days older than HISTORY_DAYS, and only then.
 
     dev/history_test.py BINARY
 
@@ -34,7 +34,7 @@ def run(binary):
             with open(os.path.join(land, day + ".txt"), "w") as f:
                 f.write("P 0 overworld 0 0 0\n")
         port = base.free_port()
-        server = base.start(binary, data, port)
+        server = base.start(binary, data, port, {"HISTORY_DAYS": "90"})
 
         def post(player, dimension, x, y, z, died=False):
             place = {"dimension": "minecraft:" + dimension, "x": x, "y": y, "z": z, "yaw": 0}
@@ -106,7 +106,7 @@ def run(binary):
         check("quiet for 30 s: the piece ends, and it is written", len(others) == 1 and kinds(others[0]) == ["P", "B:offline"], written)
         testers = [rows for rows in written.values() if rows and rows[0][2] == "overworld"]
         check("all of a quiet player is written", len(testers) == 1 and kinds(testers[0]) == expected + ["B:offline"], written)
-        check("days older than a year are deleted", not os.path.exists(os.path.join(land, "2020-01-01.txt")))
+        check("days older than HISTORY_DAYS are deleted", not os.path.exists(os.path.join(land, "2020-01-01.txt")))
         check("newer days stay", os.path.exists(os.path.join(land, "2099-01-01.txt")))
 
         # Deleting needs the friend signed in on the page, and touches only their own.
@@ -151,6 +151,14 @@ def run(binary):
         done = subprocess.run([binary, "friends", "remove", "other", "--erase"], capture_output=True, text=True, env=dict(os.environ, DATA_DIR=data))
         left = [f for f in os.listdir(folder) if f != "zzzzzzzz"]
         check("friends remove --erase deletes their history", done.returncode == 0 and left == [], (done.stdout + done.stderr, left))
+
+        # Without HISTORY_DAYS, nothing is ever deleted.
+        old = os.path.join(land, "2001-01-01.txt")
+        with open(old, "w") as f:
+            f.write("P 0 overworld 0 0 0\n")
+        server = base.start(binary, data, port)
+        time.sleep(3)
+        check("without HISTORY_DAYS old days stay", os.path.exists(old))
     finally:
         if server is not None:
             server.kill()
