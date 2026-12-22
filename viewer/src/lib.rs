@@ -1062,13 +1062,29 @@ fn program(gl: &GL) -> Result<WebGlProgram, String> {
     }
 }
 
-// Parses the address's #x,z,log2(scale), and the view a link may name after them, such as
-// nether/caves/48. Older addresses have a number there, which no view is called.
+// Parses the address: the view, then the place in that dimension's own blocks and log2(scale),
+// such as #nether/caves/96/-39,133,2.00 (a slice may be written y96 too). Older addresses are
+// #x,z,log2(scale), on the Overworld's surface, or with a view after them, #x,z,s,nether/caves/96.
 fn parse_hash(hash: &str) -> Option<(f64, f64, f64, Option<String>)> {
-    let mut parts = hash.trim_start_matches('#').split(',').map(str::trim);
+    let hash = hash.trim_start_matches('#').trim();
+    // The new form starts with the view's name; the old ones with a number.
+    let named = hash.chars().next().is_some_and(|c| c.is_ascii_alphabetic());
+    let (view, place) = match hash.rsplit_once('/') {
+        Some((view, place)) if named => (Some(view), place),
+        _ => (None, hash),
+    };
+    let mut parts = place.split(',').map(str::trim);
     let mut number = || parts.next()?.parse::<f64>().ok().filter(|n| n.is_finite());
     let (x, z, s) = (number()?, number()?, number()?);
-    let view = parts.next().filter(|v| !v.is_empty()).map(str::to_lowercase);
+    let old = parts.next().filter(|v| !v.is_empty());
+    let view = view.or(old).map(|v| {
+        let v = v.to_lowercase();
+        // nether/caves/y96 is nether/caves/96.
+        match v.rsplit_once("/y") {
+            Some((head, from)) if !from.is_empty() && from.chars().all(|c| c.is_ascii_digit() || c == '-') => format!("{}/{}", head, from),
+            _ => v,
+        }
+    });
     Some((x, z, s.clamp(MIN_SCALE.log2(), MAX_SCALE.log2()), view))
 }
 
@@ -1078,7 +1094,19 @@ fn opening_layer(layers: &[Layer], server: Option<&str>, view: Option<&str>) -> 
     let find = |fits: &dyn Fn(&Layer) -> bool| {
         layers.iter().position(|l| Some(l.server.as_str()) == server && fits(l)).or_else(|| layers.iter().position(|l| fits(l)))
     };
+    // A view that is gone, such as a slice no longer kept, still names its dimension.
+    let named_dim = view.and_then(|v| match v.split('/').next() {
+        Some("overworld") => Some(Dim::Overworld),
+        Some("nether") => Some(Dim::Nether),
+        Some("end") => Some(Dim::End),
+        _ => None,
+    });
     view.and_then(|v| find(&|l| l.link_name() == v))
+        .or_else(|| {
+            let dim = named_dim?;
+            let server = server.or(layers.first().map(|l| l.server.as_str()))?;
+            first_view(layers, server, dim)
+        })
         .or_else(|| find(&|l| l.dim == Dim::Overworld && l.view == View::Day))
         .or_else(|| {
             let server = server.or(layers.first().map(|l| l.server.as_str()))?;
@@ -3104,16 +3132,16 @@ impl App {
         if self.layers.is_empty() {
             return;
         }
-        // Only the place, as a reload always starts on the Overworld's surface. From the Nether
-        // that is the matching place there.
         // Where the middle of the map is, for a new waypoint (web/account.js).
         if let (Some(stage), Some(layer)) = (doc().get_element_by_id("stage"), self.layers.get(self.current)) {
             let _ = stage.set_attribute("data-x", &format!("{:.0}", self.cx.floor()));
             let _ = stage.set_attribute("data-z", &format!("{:.0}", self.cz.floor()));
             let _ = stage.set_attribute("data-dim", dim_id(layer.dim));
         }
-        let factor = self.portal_factor(Dim::Overworld);
-        let hash = format!("#{:.0},{:.0},{:.2}", self.cx * factor, self.cz * factor, (self.scale / factor).log2());
+        // The view and the place in its own dimension's blocks, so that a link opens just this.
+        let Some(layer) = self.layers.get(self.current) else { return };
+        let view = layer.link_name().replace("/caves/", "/caves/y");
+        let hash = format!("#{}/{:.0},{:.0},{:.2}", view, self.cx, self.cz, self.scale.log2());
         if hash != self.last_hash {
             let _ = window().history().and_then(|h| h.replace_state_with_url(&JsValue::NULL, "", Some(&hash)));
             self.last_hash = hash;

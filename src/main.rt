@@ -477,6 +477,26 @@ fn header<'a>(head: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
 
 /// Whether If-None-Match names this ETag. Cloudflare may weaken ETags (W/"..") when it compresses
 /// a response, so weak and strong forms match alike, as RFC 9110 has for If-None-Match.
+/// Whether an Accept-Encoding header takes a coding: named, or *, and not with q=0.
+fn accepts(accept: Option<&[u8]>, coding: &[u8]) -> bool {
+    let Some(accept) = accept else { return false };
+    for item in accept.split(|&c| c == b',') {
+        let mut parts = item.split(|&c| c == b';');
+        let name = trim_end(trim_start(parts.next().unwrap_or_default()));
+        if !name.eq_ignore_ascii_case(coding) && name != b"*" {
+            continue;
+        }
+        let refused = parts.any(|p| {
+            let p = trim_end(trim_start(p));
+            p.len() >= 2 && p.get(..2).is_some_and(|q| q.eq_ignore_ascii_case(b"q=")) && p.get(2..).is_some_and(|v| v.iter().all(|&c| c == b'0' || c == b'.'))
+        });
+        if !refused {
+            return true;
+        }
+    }
+    false
+}
+
 fn matches(if_none_match: &[u8], tag: &[u8]) -> bool {
     for item in if_none_match.split(|&c| c == b',') {
         let t = trim_end(trim_start(item));
@@ -588,6 +608,24 @@ fn handle(config: &Config, stream: TcpStream, head: Vec<u8>, rest: Vec<u8>, fron
     } else {
         (route(config, target, tiles_host), method == b"HEAD")
     };
+    // The page's own files go compressed to a browser that takes it, as made when built.
+    let page: &[u8] = if bare == b"/index.html" { b"/" } else { bare };
+    let is_page = !tiles_host && response.status == "200 OK" && assets::find(page).is_some();
+    let mut response = response;
+    let mut coding: Option<&'static str> = None;
+    if is_page {
+        let accept = header(&head, b"accept-encoding");
+        for (name, label) in [(b"br".as_slice(), "br"), (b"gzip".as_slice(), "gzip")] {
+            if !accepts(accept, name) {
+                continue;
+            }
+            if let Some(body) = assets::encoded(page, name) {
+                response.body = body;
+                coding = Some(label);
+                break;
+            }
+        }
+    }
 
     let ok = response.status == "200 OK";
     let tag = if ok { etag(&response.body) } else { Vec::new() };
@@ -603,6 +641,12 @@ fn handle(config: &Config, stream: TcpStream, head: Vec<u8>, rest: Vec<u8>, fron
     }
     if ok {
         out = out.field("ETag", &tag);
+    }
+    if let Some(c) = coding {
+        out = out.text("Content-Encoding", c);
+    }
+    if is_page {
+        out = out.text("Vary", "Accept-Encoding");
     }
     out = out.text("Cache-Control", response.cache).text("X-Content-Type-Options", "nosniff").text("Referrer-Policy", "no-referrer");
     if tile_path(bare) {

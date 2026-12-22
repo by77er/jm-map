@@ -30,9 +30,9 @@ function signedOut() {
 
 function open(w) {
   editing = w ? w.id : null;
-  // The middle of the map, once it has settled; until then, the Overworld place in the address.
+  // The middle of the map, once it has settled; until then, the place in the address (after its view, if it names one).
   const stage = { ...document.getElementById("stage").dataset };
-  if (stage.x === undefined) [stage.x, stage.z] = location.hash.slice(1).split(",");
+  if (stage.x === undefined) [stage.x, stage.z] = location.hash.slice(1).split("/").pop().split(",");
   dialog.querySelector("h2").textContent = w ? "Change waypoint" : "New waypoint";
   fields.name.value = w ? w.name : "";
   fields.color.value = w ? `#${w.color}` : COLORS[Math.floor(Math.random() * COLORS.length)];

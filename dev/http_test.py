@@ -140,6 +140,15 @@ def run(binary, dump):
         for path in (b"/style.css", b"/pkg/viewer.js", b"/api/layers", b"/api/biomes"):
             a = keep(path.decode(), ask(port, get(path)))
             check(f"GET {path.decode()}", status(a) == 200 and len(body(a)) == int(header(a, b"content-length") or -1))
+        # The page's own files go compressed to whoever takes it, the same once uncompressed.
+        plain = body(ask(port, get(b"/pkg/viewer_bg.wasm")))
+        a = ask(port, get(b"/pkg/viewer_bg.wasm", b"Accept-Encoding: gzip, deflate\r\n"))
+        check("the viewer goes gzipped to who takes gzip", header(a, b"content-encoding") == b"gzip" and gzip.decompress(body(a)) == plain and len(body(a)) < len(plain) // 2, a[:300])
+        check("... saying it varies with Accept-Encoding", header(a, b"vary") == b"Accept-Encoding")
+        a = ask(port, get(b"/style.css", b"Accept-Encoding: gzip;q=0\r\n"))
+        check("gzip;q=0 gets it plain", header(a, b"content-encoding") is None and status(a) == 200)
+        a = ask(port, get(b"/api/layers", b"Accept-Encoding: gzip\r\n"))
+        check("the API isn't compressed", header(a, b"content-encoding") is None and status(a) == 200)
         for path, code in ((b"/nope", 404), (b"/tiles/a/0,0.png", 404), (b"/tiles/../x/0,0.png", 400), (b"/thumbs/9/a/0,0.png", 404), (b"/biomes/a/0,0.json", 404)):
             a = keep(path.decode(), ask(port, get(path)))
             check(f"GET {path.decode()} is {code}", status(a) == code, a[:100])

@@ -1,13 +1,33 @@
 #!/bin/bash
 # Writes a Rattle module (.rt) that holds files as byte arrays, since Rattle has no
 # include_bytes!. Usage: embed.sh OUT [URL_PATH=FILE]...
-# The module has one function, find(path) -> Option<(Vec<u8>, &'static str)>, which gives a
-# file's bytes and its content type. Rattle proves facts about constants of up to 65,536 scalars,
-# so each file is held in pieces of that size and joined when asked for.
+# The module has find(path) -> Option<(Vec<u8>, &'static str)>, which gives a file's bytes and
+# its content type, and encoded(path, coding) -> Option<Vec<u8>>, the same compressed with
+# "gzip" or "br", made here for files served at a URL path (starting with /). gzip is always
+# made; brotli only where the brotli tool is installed. Rattle proves facts about constants of up
+# to 65,536 scalars, so each file is held in pieces of that size and joined when asked for.
 set -euo pipefail
 out=$1
 shift
 piece=65536
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+# The files to embed: each URL path's own, then its compressed copies as path@coding.
+files=()
+for pair in "$@"; do
+    files+=("$pair")
+    url=${pair%%=*}
+    file=${pair#*=}
+    [[ $url == /* ]] || continue
+    n=${#files[@]}
+    gzip -9 -n -c "$file" > "$work/$n.gz"
+    files+=("$url@gzip=$work/$n.gz")
+    if command -v brotli > /dev/null; then
+        brotli -q 11 -c "$file" > "$work/$n.br"
+        files+=("$url@br=$work/$n.br")
+    fi
+done
+set -- "${files[@]}"
 type_of() {
     case $1 in
         *.html) echo "text/html; charset=utf-8" ;;
@@ -47,9 +67,25 @@ type_of() {
     for pair in "$@"; do
         url=${pair%%=*}
         file=${pair#*=}
-        echo "    if path == b\"$url\" {"
-        echo "        return Some((file_$n(), \"$(type_of "$file")\"));"
-        echo "    }"
+        if [[ $url != *@* ]]; then
+            echo "    if path == b\"$url\" {"
+            echo "        return Some((file_$n(), \"$(type_of "$file")\"));"
+            echo "    }"
+        fi
+        n=$((n + 1))
+    done
+    echo "    None"
+    echo "}"
+    echo
+    echo "pub fn encoded(path: &[u8], coding: &[u8]) -> Option<Vec<u8>> {"
+    n=0
+    for pair in "$@"; do
+        url=${pair%%=*}
+        if [[ $url == *@* ]]; then
+            echo "    if path == b\"${url%@*}\" && coding == b\"${url##*@}\" {"
+            echo "        return Some(file_$n());"
+            echo "    }"
+        fi
         n=$((n + 1))
     done
     echo "    None"

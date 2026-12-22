@@ -137,6 +137,15 @@ keeps coming (`DRAW_QUIET` and `DRAW_LONGEST`, in milliseconds). An upload that 
 the server stopped is tried again by itself; if the server crashes at that too, it is moved to
 `land/CODE/aside` and left alone.
 
+### Links and compression
+
+The address after `#` is the view and the place in that dimension's own blocks, with the zoom:
+`#nether/caves/y32/-39,133,2.00` opens the Nether's caves from Y 32 at x −39, z 133. Older links,
+`#x,z,zoom` on the Overworld's surface, still open as before.
+
+The page and the viewer are compressed when built, with gzip and, where the `brotli` tool is
+installed (as for releases), brotli too; the server sends whichever the browser takes.
+
 ### Tiles through a CDN
 
 Tiles can come to browsers through a CDN while everything else comes straight from the map. Each

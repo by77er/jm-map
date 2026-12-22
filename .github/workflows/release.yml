@@ -50,11 +50,17 @@ jobs:
           disk-cache: ${{ github.workflow }}
           repository-cache: true
 
+      # tools/embed.sh makes a brotli copy of each of the page's files where brotli is installed;
+      # the release's must have them.
+      - name: Brotli
+        run: sudo apt-get update -q && sudo apt-get install -y -q brotli
+
       # The server's own tests, gRPC's among them. The mod (mod/, bazel/rules_fabric) is not built or tested here: its
       # in-game tests start Minecraft.
       - name: Build and test
         run: |
           bazel build //:jm_map //front:jm_map_front
+          grep -q 'coding == b"br"' bazel-bin/server/assets.rt
           mkdir out
           cp bazel-bin/jm_map out/jm-map
           cp bazel-bin/front/jm_map_front out/jm-map-front
