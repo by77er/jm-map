@@ -7,12 +7,13 @@
 <title>Realm map</title>
 <link rel="stylesheet" href="/style.css">
 </head>
-<body>
+<body class="tucked">
 <main id="stage">
   <canvas id="map" aria-label="Map"></canvas>
   <canvas id="overlay"></canvas>
   <div id="progress" aria-hidden="true"></div>
 
+  <button type="button" id="menu" aria-controls="left" aria-expanded="false" aria-label="Menu" title="Menu"><span class="menu-icon" aria-hidden="true"></span></button>
   <div id="left">
     <section class="panel" id="title">
       <div class="brand">
@@ -178,7 +179,34 @@
     panel.classList.toggle('collapsed', closed);
     panel.querySelector('.places-head').setAttribute('aria-expanded', String(!closed));
   };
-  if (matchMedia('(max-width: 640px)').matches) folds.forEach((p) => fold(p, true));
+  // On a phone, upright or on its side, the panels tuck away behind the menu button and the map
+  // fills the screen. Whether they are out is kept for this device; they start tucked away.
+  const phone = matchMedia('(max-width: 700px), (max-height: 500px)');
+  if (phone.matches) folds.forEach((p) => fold(p, true));
+  const menu = document.getElementById('menu');
+  const remember = (open) => { try { localStorage.setItem('menu', open ? 'open' : 'tucked'); } catch {} };
+  const tuck = (tucked) => {
+    document.body.classList.toggle('tucked', tucked);
+    menu.setAttribute('aria-expanded', String(!tucked));
+  };
+  let wasOpen = false;
+  try { wasOpen = localStorage.getItem('menu') === 'open'; } catch {}
+  const fit = () => document.body.classList.toggle('phone', phone.matches);
+  fit();
+  phone.addEventListener('change', fit);
+  tuck(!wasOpen);
+  menu.addEventListener('click', () => {
+    const open = document.body.classList.contains('tucked');
+    tuck(!open);
+    remember(open);
+  });
+  // Touching the map puts them away again.
+  document.getElementById('map').addEventListener('pointerdown', () => {
+    if (phone.matches && !document.body.classList.contains('tucked')) {
+      tuck(true);
+      remember(false);
+    }
+  });
   for (const panel of folds) {
     panel.querySelector('.places-head').addEventListener('click', () => {
       const closed = !panel.classList.contains('collapsed');

@@ -1144,8 +1144,9 @@ impl App {
     // How much of the map's left side the panels cover, in device pixels. On narrow screens they
     // sit over the map's top instead, and the map keeps its middle.
     fn left_inset(&self) -> f64 {
-        let width = window().inner_width().ok().and_then(|w| w.as_f64()).unwrap_or(0.0);
-        if width <= 640.0 {
+        // On a phone the panels are a sheet that comes and goes, so the map keeps its middle.
+        let phone = window().document().and_then(|d| d.body()).is_some_and(|b| b.class_name().split_whitespace().any(|c| c == "phone"));
+        if phone {
             return 0.0;
         }
         let panel: Element = element("left");
