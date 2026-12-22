@@ -24,7 +24,8 @@ import sharedmap.format.WorldCode;
  *
  * <pre>
  * bazel test //mod:grpc_live_test --test_env=SHAREDMAP_SERVER=https://map.example \
- *     --test_env=SHAREDMAP_KEY_FILE=/path/to/key --test_env=SHAREDMAP_WORLD=64-hex-digits
+ *     --test_env=SHAREDMAP_KEY_FILE=/path/to/code --test_env=SHAREDMAP_PLAYER=a_test_name \
+ *     --test_env=SHAREDMAP_WORLD=64-hex-digits
  * </pre>
  */
 class GrpcLiveTest {
@@ -33,7 +34,8 @@ class GrpcLiveTest {
     var address = ServerAddress.parse(System.getenv("SHAREDMAP_SERVER")).orElseThrow();
     var key =
         Key.parse(Files.readString(Path.of(System.getenv("SHAREDMAP_KEY_FILE"))).strip())
-            .orElseThrow();
+            .orElseThrow()
+            .forPlayer(System.getenv("SHAREDMAP_PLAYER"));
     var world = WorldCode.parse(System.getenv("SHAREDMAP_WORLD")).orElseThrow();
     var grpc = GrpcMapServer.usual();
 

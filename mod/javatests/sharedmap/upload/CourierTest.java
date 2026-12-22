@@ -82,7 +82,7 @@ class CourierTest {
             QuickTiming.QUICK,
             () -> "Alex");
     courier.start();
-    configure(FakeMapServer.GROUP);
+    configure(FakeMapServer.KEY);
     courier.enter(Optional.of(Samples.WORLD));
     until("connected", () -> courier.status().link() instanceof Link.Connected);
     assertEquals(new Link.Connected("Test Map", "Alex"), courier.status().link());

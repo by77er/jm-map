@@ -54,8 +54,10 @@ class GrpcRealTest {
     var grpc = new GrpcMapServer(tls);
     var address = ServerAddress.parse("https://localhost:" + tlsPort).orElseThrow();
     try {
-      command("friends", "add", "Tester");
-      var key = new Key(keyOf("Tester"));
+      command("group-code", "new");
+      var code =
+          new Key(Files.readString(folder.resolve("own/uploads/keys/group-code.txt")).strip());
+      var key = code.forPlayer("Tester");
       start();
 
       // Hello, before and after the map takes uploads
@@ -63,7 +65,8 @@ class GrpcRealTest {
       command("uploads", "on");
       String secret = key.secret();
       var wrong =
-          new Key(secret.substring(0, secret.length() - 1) + (secret.endsWith("A") ? "B" : "A"));
+          new Key(secret.substring(0, secret.length() - 1) + (secret.endsWith("A") ? "B" : "A"))
+              .forPlayer("Tester");
       assertEquals(new Answer.Stop(Link.Reason.BAD_KEY), grpc.hello(address, wrong));
       var welcome = assertInstanceOf(Answer.Welcome.class, grpc.hello(address, key));
       assertEquals("Tester", welcome.friend());
@@ -106,11 +109,8 @@ class GrpcRealTest {
         assertTrue(link.link().toString().startsWith(address.uri() + "/sign-in#"));
       }
 
-      // The group's code, with the player's own name
-      command("group-code", "new");
-      var group =
-          new Key(Files.readString(folder.resolve("own/uploads/keys/group-code.txt")).strip());
-      var alex = group.forPlayer("Alex");
+      // Another player with the same code, under their own name
+      var alex = code.forPlayer("Alex");
       var greeted = assertInstanceOf(Answer.Welcome.class, grpc.hello(address, alex));
       assertEquals("Alex", greeted.friend());
       var json = new JsonMapServer(Optional.of(tls));
@@ -122,11 +122,15 @@ class GrpcRealTest {
       until("Alex is on the map", () -> players().contains("\"Alex\""));
       assertEquals(new Answer.Accepted(), grpc.dropPosition(address, alex, WORLD, GOODBYE));
       assertEquals(
-          new Answer.Stop(Link.Reason.BAD_KEY),
-          grpc.hello(address, group.forPlayer("Tester")),
-          "not a name with a key of its own");
+          new Answer.Stop(Link.Reason.BAD_KEY), json.hello(address, code), "not without a name");
+
+      // Taking a name off, in any case, and keeping one out before it comes
+      command("friends", "remove", "alex");
+      assertEquals(new Answer.Stop(Link.Reason.BAD_KEY), grpc.hello(address, alex));
+      assertEquals(new Answer.Stop(Link.Reason.BAD_KEY), json.hello(address, alex));
+      command("friends", "remove", "Blocked");
       assertEquals(
-          new Answer.Stop(Link.Reason.BAD_KEY), json.hello(address, group), "not without a name");
+          new Answer.Stop(Link.Reason.BAD_KEY), json.hello(address, code.forPlayer("blocked")));
 
       // The map restarts: what is under way fails, and the next stream works
       assertEquals(new Answer.Accepted(), grpc.send(address, key, WORLD, land));
@@ -225,10 +229,6 @@ class GrpcRealTest {
   private static Path program(String property) {
     return Path.of(System.getenv("TEST_SRCDIR"), System.getenv("TEST_WORKSPACE"))
         .resolve(System.getProperty(property, ""));
-  }
-
-  private String keyOf(String friend) throws IOException {
-    return Files.readString(folder.resolve("own/uploads/keys").resolve(friend + ".txt")).strip();
   }
 
   private long kept() throws IOException {

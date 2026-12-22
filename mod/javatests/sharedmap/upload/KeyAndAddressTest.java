@@ -13,27 +13,20 @@ class KeyAndAddressTest {
   private static final String SECRET = "a_-".repeat(14) + "Z";
 
   @Test
-  void keys() {
-    assertTrue(Key.parse("smk_abcd2345_" + SECRET).isPresent());
-    assertTrue(Key.parse("smk_abcd2345_short").isEmpty());
-    assertTrue(Key.parse("").isEmpty());
-  }
-
-  @Test
-  void theGroupsCode() {
-    var group = Key.parse("smg_" + SECRET).orElseThrow();
-    assertTrue(group.isGroup());
+  void codes() {
+    var code = Key.parse("smg_" + SECRET).orElseThrow();
     assertTrue(Key.parse("smg_short").isEmpty());
-    assertEquals("smg_••••••••", group.forPlayer("Alex").toString(), "nothing of it is shown");
-    assertEquals(Optional.of("Alex"), JsonMapServer.playerOf(group.forPlayer("Alex")));
-    assertEquals(Optional.empty(), JsonMapServer.playerOf(group.forPlayer("Al ex\r\nX: y")));
-    var own = Key.parse("smk_abcd2345_" + SECRET).orElseThrow();
-    assertEquals(Optional.empty(), JsonMapServer.playerOf(own.forPlayer("Alex")), "its own name");
+    assertTrue(Key.parse("smk_abcd2345_" + SECRET).isEmpty(), "personal keys are gone");
+    assertTrue(Key.parse("").isEmpty());
+    assertEquals("smg_••••••••", code.forPlayer("Alex").toString(), "nothing of it is shown");
+    assertEquals(Optional.of("Alex"), JsonMapServer.playerOf(code.forPlayer("Alex")));
+    assertEquals(Optional.empty(), JsonMapServer.playerOf(code.forPlayer("Al ex\r\nX: y")));
+    assertEquals(Optional.empty(), JsonMapServer.playerOf(code), "no name, none sent");
   }
 
   @Test
   void keysAreNeverShown() {
-    String typed = "smk_abcd2345_" + SECRET;
+    String typed = "smg_" + SECRET;
     for (String shown :
         new String[] {
           new Key(typed).toString(),

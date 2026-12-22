@@ -65,8 +65,9 @@ final class RealServer implements AutoCloseable {
     }
   }
 
-  String key(String friend) throws IOException {
-    return Files.readString(folder.resolve("own/uploads/keys").resolve(friend + ".txt")).strip();
+  /** The group's code, once {@code group-code new} has made it. */
+  String code() throws IOException {
+    return Files.readString(folder.resolve("own/uploads/keys/group-code.txt")).strip();
   }
 
   /** All that it keeps of the land that was sent, in bytes. */

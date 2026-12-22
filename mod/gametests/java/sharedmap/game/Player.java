@@ -38,6 +38,11 @@ record Player(ClientGameTestContext game) {
     return SharedMapMod.started().orElseThrow();
   }
 
+  /** The test player's Minecraft name, which goes to the map with the code. */
+  String name() {
+    return game.computeOnClient(c -> c.getUser().getName());
+  }
+
   static Status status() {
     return mod().courier().status();
   }

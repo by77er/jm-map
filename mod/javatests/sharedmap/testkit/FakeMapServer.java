@@ -31,10 +31,7 @@ import sharedmap.format.WorldCode;
 /** A map server on 127.0.0.1 only. It checks every body as strictly as the protocol says. */
 public final class FakeMapServer implements AutoCloseable {
   /** Made up, and only ever used here. */
-  public static final String KEY = "smk_testtest_" + "A".repeat(43);
-
-  /** The group's code, made up too. */
-  public static final String GROUP = "smg_" + "G".repeat(43);
+  public static final String KEY = "smg_" + "A".repeat(43);
 
   /** What to say instead of dealing with a request. */
   public record Refusal(int status, String code) {}
@@ -174,17 +171,11 @@ public final class FakeMapServer implements AutoCloseable {
     }
   }
 
-  /**
-   * Who is asking: the friend with the key, or with the group's code the player named in X-Player.
-   * Empty when neither.
-   */
+  /** Who is asking: with the code, the player named in X-Player. Empty when not. */
   private static Optional<String> playerOf(HttpExchange x) {
     String auth = x.getRequestHeaders().getFirst("Authorization");
     String named = x.getRequestHeaders().getFirst("X-Player");
-    if (("Bearer " + KEY).equals(auth)) {
-      return Optional.of("Tester");
-    }
-    if (("Bearer " + GROUP).equals(auth) && named != null && named.matches("[A-Za-z0-9_]{1,16}")) {
+    if (("Bearer " + KEY).equals(auth) && named != null && named.matches("[A-Za-z0-9_]{1,16}")) {
       return Optional.of(named);
     }
     return Optional.empty();

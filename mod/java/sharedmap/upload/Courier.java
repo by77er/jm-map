@@ -116,15 +116,16 @@ public final class Courier implements AutoCloseable {
   /**
    * @param folder where unsent chunks go; safe to delete while the game is closed
    * @param notices called on the courier's thread
-   * @param player the player's Minecraft name, which goes along with the group's code
+   * @param player the player's Minecraft name, which goes along with the code
    */
   public Courier(
       Path folder, Path settingsFile, Consumer<Notice> notices, Supplier<String> player) {
     this(folder, settingsFile, notices, Timing.NORMAL, player);
   }
 
+  /** For tests, as the player Tester. */
   Courier(Path folder, Path settingsFile, Consumer<Notice> notices, Timing timing) {
-    this(folder, settingsFile, notices, timing, () -> "");
+    this(folder, settingsFile, notices, timing, () -> "Tester");
   }
 
   Courier(
@@ -333,7 +334,7 @@ public final class Courier implements AutoCloseable {
     }
   }
 
-  /** The key as typed, with the player's name for the map in case it is the group's code. */
+  /** The code as typed, with the player's name for the map. */
   private Optional<Key> key() {
     return settings.parsedKey().map(k -> k.forPlayer(player.get()));
   }

@@ -31,7 +31,7 @@ final class EveryRefusal {
     try (var map = new RealServer();
         var server = player.server(false);
         var _ = server.connect()) {
-      map.run("friends", "add", "Tester");
+      map.run("group-code", "new");
       map.start();
       new EveryRefusal(player, map, server).run();
     } catch (IOException e) {
@@ -40,7 +40,7 @@ final class EveryRefusal {
   }
 
   private void run() throws IOException {
-    player.use(map.address(), map.key("Tester"));
+    player.use(map.address(), map.code());
     player.untilStopped(Link.Reason.NOT_OPEN);
     player.picture("not-open");
     map.run("uploads", "on");
@@ -111,7 +111,7 @@ final class EveryRefusal {
 
   /** The player's marker, as the map server itself holds it. */
   private void markers() throws IOException {
-    player.until("my marker is on the map", () -> players().contains("\"Tester\""));
+    player.until("my marker is on the map", () -> players().contains("\"" + player.name() + "\""));
     String held = players();
     Player.check(held.contains("\"minecraft:overworld\""), "where I am: " + held);
     server.runCommand("tp @a 40 202 40");
@@ -120,7 +120,7 @@ final class EveryRefusal {
     Player.mod().courier().configure(on.withShareLocation(false));
     player.until("it goes when I switch it off", () -> players().equals("[]"));
     Player.mod().courier().configure(on);
-    player.until("and comes back", () -> players().contains("\"Tester\""));
+    player.until("and comes back", () -> players().contains("\"" + player.name() + "\""));
     Player.LOG.info("the map holds {}", players());
   }
 
@@ -191,15 +191,12 @@ final class EveryRefusal {
   }
 
   private void friendRemoved() throws IOException {
-    map.run("friends", "remove", "Tester");
+    map.run("friends", "remove", player.name().toLowerCase(java.util.Locale.ROOT));
     edit();
     player.untilStopped(Link.Reason.BAD_KEY);
     player.game().waitTicks(20);
     player.game().takeScreenshot("friend-removed");
     Player.check(Player.status().waiting() > 0, "the edit isn't lost");
-    map.run("friends", "add", "Again");
-    player.use(map.address(), map.key("Again"));
-    allSent("it is sent with a new key");
   }
 
   private void edit() {
