@@ -1,0 +1,113 @@
+# On every push to main: build, run every test, check the binary for secrets, and only then publish
+# a signed release tagged server-v<date>.<run>. It never touches AWS and holds no AWS secret.
+name: release
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write   # to publish the release, nothing else
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  server:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      # Rattle (anthropics/rattle), where MODULE.bazel's local_path_override expects it
+      # (../ext/rattle/rattle), at the commit of the published compiler. The compiler itself is the
+      # one the weekly builds publish at rattle.bitcru.sh, never built here: pinned by commit and by
+      # SHA-256, and checked against the published rattle.sha256 too. A new compiler is a change to
+      # these two lines.
+      - name: Rattle
+        env:
+          RATTLE_COMMIT: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          RATTLE_SHA256: f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0
+        run: |
+          dir="$GITHUB_WORKSPACE/../ext/rattle"
+          git init -q "$dir"
+          git -C "$dir" fetch -q --depth 1 https://github.com/anthropics/rattle.git "$RATTLE_COMMIT"
+          git -C "$dir" checkout -q FETCH_HEAD
+          compiler="$dir/rattle/build/rattle"
+          mkdir -p "$(dirname "$compiler")"
+          curl -fsSL -o "$compiler" "https://rattle.bitcru.sh/builds/$RATTLE_COMMIT/rattle"
+          echo "$RATTLE_SHA256  $compiler" | sha256sum -c --quiet
+          [ "$(curl -fsSL "https://rattle.bitcru.sh/builds/$RATTLE_COMMIT/rattle.sha256" | cut -d' ' -f1)" = "$RATTLE_SHA256" ]
+          chmod 555 "$compiler"
+
+      # rattle-async, rattle-h2, rattle-tls and rattle-transport are public and pinned by commit in
+      # MODULE.bazel (git_override); Bazel fetches them itself.
+      - uses: bazel-contrib/setup-bazel@0.14.0
+        with:
+          bazelisk-cache: true
+          disk-cache: ${{ github.workflow }}
+          repository-cache: true
+
+      # The server's own tests. The mod (mod/, bazel/rules_fabric) is not built or tested here: its
+      # in-game tests start Minecraft.
+      - name: Build and test
+        run: |
+          bazel build //:jm_map //front:jm_map_front
+          mkdir out
+          cp bazel-bin/jm_map out/jm-map
+          cp bazel-bin/front/jm_map_front out/jm-map-front
+          bazel run //:queue_test
+          bash dev/only_store_writes.sh
+          python3 -m pip install --quiet --user --break-system-packages h2 hpack hyperframe
+          python3 dev/http_test.py out/jm-map
+          python3 dev/tls_test.py out/jm-map out/jm-map-front --quick
+          cp play/faces.py out/faces.py
+
+      # For the machine's daily advisory check: rattle-tls's own lock file and checker, at the very
+      # commit MODULE.bazel pins, so they describe the front end being released.
+      - name: Advisory check files
+        run: |
+          tls=$(awk '/module_name = "rattle_tls"/ {f=1} f && /commit =/ {gsub(/[",]/, "", $3); print $3; exit}' MODULE.bazel)
+          [[ $tls =~ ^[0-9a-f]{40}$ ]] || { echo "can't find rattle_tls's commit in MODULE.bazel"; exit 1; }
+          for f in Cargo.lock tools/advisories.py; do
+            curl -fsSL -o "out/$(basename "$f")" "https://raw.githubusercontent.com/by77er/rattle-tls/$tls/$f"
+          done
+
+      - name: No secrets in the programs
+        env:
+          FORBIDDEN_STRINGS: ${{ secrets.FORBIDDEN_STRINGS }}
+        run: |
+          for bin in out/jm-map out/jm-map-front; do
+            # Shapes of secrets that must never be built in.
+            if strings -n 8 "$bin" | grep -Eq 'smk_[a-z2-7]{8}_|BEGIN [A-Z ]*PRIVATE KEY|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_|eyJhIjoi'; then
+              echo "$bin contains something shaped like a secret"; exit 1
+            fi
+            # Exact values (the seed, tokens), from a secret; never printed.
+            printf '%s\n' "$FORBIDDEN_STRINGS" | while IFS= read -r s; do
+              [ -z "$s" ] && continue
+              if grep -qaF -- "$s" "$bin"; then echo "$bin contains a forbidden value"; exit 1; fi
+            done
+          done
+
+      # One signature over the list of all five files; its trusted comment names the release, so the
+      # machine never takes one release's files for another's.
+      - name: Sign
+        env:
+          MINISIGN_KEY: ${{ secrets.MINISIGN_KEY }}
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q minisign
+          tag="server-v$(date -u +%Y.%m.%d).${GITHUB_RUN_NUMBER}"
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+          (cd out && sha256sum jm-map jm-map-front faces.py Cargo.lock advisories.py > SHA256SUMS)
+          umask 077; printf '%s\n' "$MINISIGN_KEY" > "$RUNNER_TEMP/release.key"
+          minisign -S -s "$RUNNER_TEMP/release.key" -m out/SHA256SUMS -t "tag:$tag"
+          rm -f "$RUNNER_TEMP/release.key"
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$TAG" out/jm-map out/jm-map-front out/faces.py out/Cargo.lock out/advisories.py \
+            out/SHA256SUMS out/SHA256SUMS.minisig \
+            --target "$GITHUB_SHA" --title "$TAG" --notes "Server built from $GITHUB_SHA."
