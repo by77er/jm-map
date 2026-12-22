@@ -46,7 +46,7 @@ git_override(
 bazel_dep(name = "rattle_tls")
 git_override(
     module_name = "rattle_tls",
-    commit = "3d9700bba3a474e5354d36d528fbe8cbd3590396",
+    commit = "532462edb931a0f83d46b8df4b9e8ca7c86eabb2",
     remote = "https://github.com/by77er/rattle-tls.git",
 )
 

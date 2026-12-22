@@ -40,8 +40,8 @@ def fds(pid):
     return len(os.listdir(f"/proc/{pid}/fd"))
 
 
-def make_certs(folder, name="cert"):
-    """A test authority, and a certificate for localhost and 127.0.0.1 that it signed."""
+def make_certs(folder, name="cert", dns="localhost"):
+    """A test authority, and a certificate for localhost (or DNS) and 127.0.0.1 that it signed."""
     ca_key, ca = os.path.join(folder, "ca.key"), os.path.join(folder, "ca.pem")
     if not os.path.exists(ca):
         subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
@@ -51,10 +51,10 @@ def make_certs(folder, name="cert"):
     key, csr, cert = (os.path.join(folder, f"{name}.{e}") for e in ("key", "csr", "pem"))
     ext = os.path.join(folder, "ext.cnf")
     with open(ext, "w") as f:
-        f.write("subjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\nkeyUsage=critical,digitalSignature\n"
+        f.write(f"subjectAltName=DNS:{dns},IP:127.0.0.1\nextendedKeyUsage=serverAuth\nkeyUsage=critical,digitalSignature\n"
                 "basicConstraints=CA:FALSE\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid,issuer\n")
     subprocess.run(["openssl", "req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", key,
-                    "-out", csr, "-subj", "/CN=localhost"], check=True, capture_output=True)
+                    "-out", csr, "-subj", f"/CN={dns}"], check=True, capture_output=True)
     subprocess.run(["openssl", "x509", "-req", "-in", csr, "-CA", ca, "-CAkey", ca_key, "-CAcreateserial", "-out", cert,
                     "-days", "1", "-extfile", ext], check=True, capture_output=True)
     return ca, cert, key
@@ -387,6 +387,7 @@ def run(binary, front_binary, minutes, quick):
     folder = tempfile.mkdtemp(prefix="jm-map-tls-test-")
     try:
         ca, cert, keyfile = make_certs(folder)
+        _, tiles_cert, tiles_key = make_certs(folder, "tiles", "tiles.test")
         data = os.path.join(folder, "data")
         os.mkdir(data)
         key = base.setup(binary, data).decode()
@@ -394,7 +395,8 @@ def run(binary, front_binary, minutes, quick):
         server = base.start(binary, data, plain, {"FRONT_PORT": str(inner)})
         front_log = open(os.path.join(folder, "front.log"), "wb")
         front = subprocess.Popen([front_binary], stdout=front_log, stderr=front_log, env=dict(
-            os.environ, FRONT_LISTEN=f"127.0.0.1:{port}", FRONT_CERT=cert, FRONT_KEY=keyfile, FRONT_BACKEND=f"127.0.0.1:{inner}"))
+            os.environ, FRONT_LISTEN=f"127.0.0.1:{port}", FRONT_CERT=cert, FRONT_KEY=keyfile, FRONT_BACKEND=f"127.0.0.1:{inner}",
+            FRONT_TILES_NAME="tiles.test", FRONT_CERT_TILES=tiles_cert, FRONT_KEY_TILES=tiles_key))
         for _ in range(100):
             try:
                 socket.create_connection(("127.0.0.1", port), timeout=1).close()
@@ -412,6 +414,22 @@ def run(binary, front_binary, minutes, quick):
         check("plain HTTP still works beside TLS", base.status(a) == 200)
         a = base.ask(plain, base.get(b"/api/local/players"))
         check("/api/local/players on the plain port is as before (403 without its token)", base.status(a) == 403, a[:100])
+
+        # The tiles host's own certificate, chosen by SNI; any other name, and none, gets the main one.
+        def served(*sni):
+            out = subprocess.run(["openssl", "s_client", "-connect", f"127.0.0.1:{port}", *sni], input=b"", capture_output=True).stdout
+            return subprocess.run(["openssl", "x509", "-noout", "-subject"], input=out, capture_output=True).stdout.decode()
+        check("SNI tiles.test gets the tiles certificate", "tiles.test" in served("-servername", "tiles.test"), served("-servername", "tiles.test"))
+        check("SNI TILES.TEST too", "tiles.test" in served("-servername", "TILES.TEST"))
+        check("SNI localhost gets the main one", "localhost" in served("-servername", "localhost"))
+        check("another name gets the main one", "localhost" in served("-servername", "map.test"))
+        check("no SNI gets the main one", "localhost" in served("-noservername"))
+        for env, why in (({"FRONT_TILES_NAME": "tiles.test"}, "only some of the tiles settings"),
+                         ({"FRONT_TILES_NAME": "other.test", "FRONT_CERT_TILES": tiles_cert, "FRONT_KEY_TILES": tiles_key}, "a tiles certificate for another name"),
+                         ({"FRONT_TILES_NAME": "tiles.test", "FRONT_CERT_TILES": tiles_cert, "FRONT_KEY_TILES": keyfile}, "a tiles key that doesn't fit")):
+            done = subprocess.run([front_binary], capture_output=True, timeout=15, env=dict(
+                os.environ, FRONT_LISTEN=f"127.0.0.1:{base.free_port()}", FRONT_CERT=cert, FRONT_KEY=keyfile, FRONT_BACKEND=f"127.0.0.1:{inner}", **env))
+            check(f"the front end refuses to start with {why}", done.returncode != 0 and b"PRIVATE KEY" not in done.stderr, done.stderr[-200:])
 
         got, open_ = stream(port, ca, 3, "h2")
         check("HTTP/2: /api/events opens a stream", got.startswith(b"retry: 5000\n\n") and open_, got[:80])

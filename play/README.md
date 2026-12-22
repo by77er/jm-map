@@ -152,4 +152,10 @@ checks them with the map each time. Three settings in the server's environment t
 
 If the CDN fails, the page goes on with tiles from the map itself.
 
+If the CDN reaches the tiles host through `jm-map-front` with a certificate of its own (such as
+Cloudflare's Origin CA), give the front end that pair too: `FRONT_TILES_NAME` (the tiles host's
+name), `FRONT_CERT_TILES` and `FRONT_KEY_TILES`, all three or none. Clients that ask for that name
+get it; any other name, and none, get `FRONT_CERT`. Renewed files are taken within a minute, like
+the main pair. A pair that doesn't fit, or isn't for that name, stops the front end from starting.
+
 `tools/colors.py` makes the blocks' colours from the mod's export of the game's textures. `tools/measured.txt` has corrections to them, measured on a test world.

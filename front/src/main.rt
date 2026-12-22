@@ -12,6 +12,10 @@
 //!   FRONT_LISTEN   addresses to listen on, with commas between (default [::]:443)
 //!   FRONT_CERT     the certificate chain, PEM: the server's own first
 //!   FRONT_KEY      its private key, PEM
+//!   FRONT_TILES_NAME, FRONT_CERT_TILES, FRONT_KEY_TILES
+//!                  optional, all three or none: a second certificate and key, served to clients
+//!                  that ask for that name by SNI (a CDN's origin certificate for the tiles host);
+//!                  every other name, and none, gets FRONT_CERT
 //!   FRONT_BACKEND  where the map server's FRONT_PORT is (default 127.0.0.1:8096)
 //!   FRONT_THREADS  threads of the runtime (default 2)
 //!
@@ -43,7 +47,7 @@ use rattle_async::net::TcpStream;
 use rattle_async::time::timeout;
 use rattle_async::{Handle, Runtime};
 use rattle_h2::{Body, Field, Patience, Request, Response, Server, Stop};
-use rattle_tls::{Acceptor, Alarm, Clients, Clock, Limited, TlsStream, Transport};
+use rattle_tls::{Acceptor, Alarm, Clients, Clock, Limited, Named, TlsStream, Transport};
 use std::boxed::Box;
 use std::collections::HashMap;
 use std::future::{Future, poll_fn};
@@ -265,6 +269,8 @@ struct Settings {
     listen: Vec<SocketAddr>,
     chain: String,
     key: String,
+    // The certificate for one other name, if set: the name, its chain and its key.
+    named: Option<(String, String, String)>,
     backend: SocketAddr,
     threads: usize,
 }
@@ -274,7 +280,12 @@ struct Settings {
 #[unconfined]
 fn stamp(settings: &Settings) -> Vec<(i64, i64, u64)> {
     let mut out = Vec::new();
-    for path in [&settings.chain, &settings.key] {
+    let mut paths = vec![&settings.chain, &settings.key];
+    if let Some((_, chain, key)) = &settings.named {
+        paths.push(chain);
+        paths.push(key);
+    }
+    for path in paths {
         out.push(match fs::metadata(path) {
             Ok(meta) => (meta.mtime(), meta.mtime_nsec(), meta.ino()),
             Err(_) => (0, 0, 0),
@@ -293,9 +304,22 @@ fn load(settings: &Settings) -> Result<Acceptor, String> {
     let Ok(key) = fs::read(&settings.key) else {
         return Err(String::from("can't read the key"));
     };
-    match Acceptor::new(&chain, &key, Clients::Unknown, &[b"h2", b"http/1.1"]) {
+    let Some((name, named_chain, named_key)) = &settings.named else {
+        return match Acceptor::new(&chain, &key, Clients::Unknown, &[b"h2", b"http/1.1"]) {
+            Ok(acceptor) => Ok(acceptor),
+            Err(_) => Err(String::from("the certificate or key isn't right, or they don't belong together")),
+        };
+    };
+    let Ok(other_chain) = fs::read(named_chain) else {
+        return Err(format!("can't read the certificate for {}", name));
+    };
+    let Ok(other_key) = fs::read(named_key) else {
+        return Err(format!("can't read the key for {}", name));
+    };
+    let named = [Named { name: name.as_str(), chain: &other_chain, key: &other_key }];
+    match Acceptor::with_names(&chain, &key, &named, Clients::Unknown, &[b"h2", b"http/1.1"]) {
         Ok(acceptor) => Ok(acceptor),
-        Err(_) => Err(String::from("the certificate or key isn't right, or they don't belong together")),
+        Err(_) => Err(format!("a certificate or key isn't right, they don't belong together, or the certificate isn't for {}", name)),
     }
 }
 
@@ -916,13 +940,19 @@ fn settings() -> Result<Settings, String> {
     if chain.is_empty() || key.is_empty() {
         return Err(String::from("FRONT_CERT and FRONT_KEY must say where the certificate and key are"));
     }
+    let (tiles_name, tiles_chain, tiles_key) = (setting("FRONT_TILES_NAME", ""), setting("FRONT_CERT_TILES", ""), setting("FRONT_KEY_TILES", ""));
+    let named = match (tiles_name.is_empty(), tiles_chain.is_empty(), tiles_key.is_empty()) {
+        (true, true, true) => None,
+        (false, false, false) => Some((tiles_name, tiles_chain, tiles_key)),
+        _ => return Err(String::from("FRONT_TILES_NAME, FRONT_CERT_TILES and FRONT_KEY_TILES go together: set all three or none")),
+    };
     let Ok(backend) = setting("FRONT_BACKEND", "127.0.0.1:8096").parse::<SocketAddr>() else {
         return Err(String::from("FRONT_BACKEND: not an address"));
     };
     let Ok(threads) = setting("FRONT_THREADS", "2").parse::<usize>() else {
         return Err(String::from("FRONT_THREADS: not a number"));
     };
-    Ok(Settings { listen, chain, key, backend, threads: threads.max(1) })
+    Ok(Settings { listen, chain, key, named, backend, threads: threads.max(1) })
 }
 
 /// Waits for the end of every connection, HTTP/2 ones (`Stop::done`) and the rest alike.
