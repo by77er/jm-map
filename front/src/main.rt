@@ -26,19 +26,25 @@
 //!
 //! The certificate's files are looked at every RELOAD_EVERY, and taken again when they change, so a
 //! renewed certificate needs no restart. Connections that are open keep the one they began with.
+//!
+//! SIGTERM or SIGINT stops it cleanly: it takes no new connections or requests (HTTP/2 connections get
+//! GOAWAY), answers those it has, ends live streams at once (the page connects again), and exits once
+//! every connection is gone, or after STOP_TIME. Stop it before the map server, which it needs.
 
 #![targets("x86_64-linux")]
 
 use rattle_async::net::TcpStream;
 use rattle_async::time::timeout;
 use rattle_async::{Handle, Runtime};
-use rattle_h2::{Body, Field, Patience, Request, Response, Server};
+use rattle_h2::{Body, Field, Patience, Request, Response, Server, Stop};
 use rattle_tls::{Acceptor, Alarm, Clients, Clock, Limited, TlsStream, Transport};
 use std::boxed::Box;
 use std::collections::HashMap;
-use std::future::poll_fn;
+use std::future::{Future, poll_fn};
 use std::net::{IpAddr, Shutdown, SocketAddr};
 use std::os::unix::fs::MetadataExt;
+use std::pin::Pin;
+use std::signal::{Signal, Signals};
 use std::string::String;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -68,7 +74,10 @@ const ANSWER_TIME: u64 = 90_000;
 /// How long a body may take to come, up to the map's own 30 s and a little.
 const BODY_TIME: u64 = 35_000;
 /// How long one read or write of an answer may wait. A live stream sends something every 20 s.
+/// rattle-h2 resets a stream whose answer can't move for this long.
 const STEP_TIME: u64 = 60_000;
+/// How long a stop waits for requests in flight. An upload has 35 s for its body, and then a moment.
+const STOP_TIME: u64 = 40_000;
 /// The longest head, as the map server takes it.
 const MOST_HEAD: usize = 16 * 1024;
 
@@ -293,6 +302,25 @@ struct Front {
     open: Arc<AtomicUsize>,
     shaking: Arc<AtomicUsize>,
     from: Counts,
+    stop: Stop,
+}
+
+/// Runs `work` until it ends, or until the front end stops; none if it stopped first.
+#[partial]
+#[unconfined]
+async fn or_stop<F: Future + Drop>(stop: &Stop, work: F) -> Option<F::Output> {
+    let mut work: Pin<Box<F>> = Box::pin(work);
+    let mut stopped = Box::pin(stop.stopped());
+    poll_fn(|context| {
+        if let Poll::Ready(out) = work.as_mut().poll(context) {
+            return Poll::Ready(Some(out));
+        }
+        match stopped.as_mut().poll(context) {
+            Poll::Ready(()) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
+    })
+    .await
 }
 
 fn field(name: &[u8], value: &[u8]) -> Field {
@@ -583,15 +611,24 @@ async fn exchange(front: Arc<Front>, spot: Spot, request: Request, mut body: Bod
         next.truncate(left);
         if !next.is_empty() {
             left -= next.len();
-            match timeout(&front.handle, ms(STEP_TIME), out.send(&next)).await {
-                Ok(Ok(())) => {}
-                _ => return,
+            if out.send(&next).await.is_err() {
+                return;
             }
         }
         if left == 0 {
             break;
         }
-        match timeout(&front.handle, ms(STEP_TIME), read_tcp(&mut map, &mut buffer)).await {
+        let read = timeout(&front.handle, ms(STEP_TIME), read_tcp(&mut map, &mut buffer));
+        // A live stream ends when the front end stops; an answer of a known length is finished.
+        let read = if live {
+            match or_stop(&front.stop, read).await {
+                Some(read) => read,
+                None => break,
+            }
+        } else {
+            read.await
+        };
+        match read {
             Ok(Ok(n)) if n > 0 => next = buffer.get(..n).unwrap_or(&[]).to_vec(),
             // The map ends a live stream by closing it.
             Ok(Ok(_)) if live => break,
@@ -601,15 +638,18 @@ async fn exchange(front: Arc<Front>, spot: Spot, request: Request, mut body: Bod
             }
         }
     }
-    let _ = timeout(&front.handle, ms(STEP_TIME), out.end(b"")).await;
+    let _ = out.end(b"").await;
 }
 
 /// Serves an HTTP/2 connection.
 #[partial]
 #[unconfined]
 async fn h2(front: Arc<Front>, spot: Spot, stream: Stream) {
-    let clock = Ticks { handle: front.handle.clone(), begun: Instant::now() };
-    let mut server = Server::with_clock(stream, Patience::usual(), clock).idle(IDLE);
+    let clock = || Ticks { handle: front.handle.clone(), begun: Instant::now() };
+    let mut server = Server::with_clock(stream, Patience::usual(), clock())
+        .idle(IDLE)
+        .stop_with(&front.stop)
+        .stalled(STEP_TIME, clock());
     while let Some(Ok((request, body, response))) = server.accept().await {
         let _task = front.handle.spawn(exchange(front.clone(), spot, request, body, response));
     }
@@ -755,8 +795,14 @@ async fn h1(front: Arc<Front>, spot: Spot, stream: Stream) {
     let mut up = Leg::new(rest);
     let mut down = Leg::new(Vec::new());
     // Limited ends the connection once nothing moves on it for IDLE, and a live stream says
-    // something every 20 s, so this needs no time limit of its own.
-    poll_fn(|context| pump(context, &mut client, &mut map, &mut up, &mut down)).await;
+    // something every 20 s, so this needs no time limit of its own. A live stream ends when the
+    // front end stops; other answers are finished.
+    let pumping = poll_fn(|context| pump(context, &mut client, &mut map, &mut up, &mut down));
+    if live {
+        let _ = or_stop(&front.stop, pumping).await;
+    } else {
+        pumping.await;
+    }
     let _ = timeout(&front.handle, ms(STEP_TIME), poll_fn(|context| client.poll_close(context))).await;
 }
 
@@ -797,6 +843,10 @@ async fn listen(front: Arc<Front>, listener: rattle_async::net::TcpListener) {
                 continue;
             }
         };
+        // Once stopping, what comes is closed at once.
+        if front.stop.is_stopped() {
+            continue;
+        }
         let spot = Spot::of(peer.ip());
         let Some(open) = Seat::take(&front.open, MOST_OPEN) else {
             continue;
@@ -864,9 +914,24 @@ fn settings() -> Result<Settings, String> {
     Ok(Settings { listen, chain, key, backend, threads: threads.max(1) })
 }
 
+/// Waits for the end of every connection, HTTP/2 ones (`Stop::done`) and the rest alike.
+#[partial]
+#[unconfined]
+async fn all_gone(front: &Front) {
+    front.stop.done().await;
+    while front.open.load(Ordering::SeqCst) > 0 {
+        front.handle.sleep(ms(50)).await;
+    }
+}
+
 #[partial]
 #[unconfined]
 fn main() {
+    // Before any thread starts, as each has to leave these signals to the one that waits for them.
+    let Ok(signals) = Signals::new(&[Signal::Terminate, Signal::Interrupt]) else {
+        eprintln!("jm-map-front: can't wait for signals");
+        std::process::exit(1);
+    };
     let settings = match settings() {
         Ok(settings) => settings,
         Err(why) => {
@@ -903,10 +968,33 @@ fn main() {
         open: Arc::new(AtomicUsize::new(0)),
         shaking: Arc::new(AtomicUsize::new(0)),
         from: Arc::new(Mutex::new(HashMap::new())),
+        stop: Stop::new(),
     });
+    let stop = front.stop.clone();
+    if std::thread::Builder::new()
+        .spawn(move || {
+            let _ = signals.wait();
+            stop.stop();
+        })
+        .is_err()
+    {
+        eprintln!("jm-map-front: can't start a thread");
+        std::process::exit(1);
+    }
+    let mut tasks = Vec::new();
     for listener in listeners {
-        let _task = handle.spawn(listen(front.clone(), listener));
+        tasks.push(handle.spawn(listen(front.clone(), listener)));
     }
     eprintln!("jm-map-front: listening on {:?}, passing on to {}", settings.listen, settings.backend);
-    let _ = runtime.run(reload(front, settings));
+    let reloading = handle.spawn(reload(front.clone(), settings));
+    let _ = runtime.run(async move {
+        front.stop.stopped().await;
+        eprintln!("jm-map-front: stopping");
+        match timeout(&front.handle, ms(STOP_TIME), all_gone(&front)).await {
+            Ok(()) => eprintln!("jm-map-front: stopped"),
+            Err(_) => eprintln!("jm-map-front: stopped, though some connections were still open"),
+        }
+        drop(tasks);
+        drop(reloading);
+    });
 }

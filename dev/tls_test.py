@@ -298,6 +298,90 @@ def hostile(port, ca, data, server, key, curl):
     check("one address is slowed down after 60 quick requests", codes[0] in (401, 429) and codes[-1] == 429 and 429 in codes, codes[-5:])
 
 
+def open_stream(port, ca, alpn):
+    """A live stream, opened and read past its first event."""
+    s = tls_socket(port, ca, alpn=(alpn,))
+    conn = None
+    if alpn == "h2":
+        import h2.connection
+        conn = h2.connection.H2Connection()
+        conn.initiate_connection()
+        conn.send_headers(1, [(":method", "GET"), (":path", "/api/events"), (":scheme", "https"), (":authority", "localhost")], end_stream=True)
+        s.sendall(conn.data_to_send())
+    else:
+        s.sendall(b"GET /api/events HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    s.settimeout(5)
+    s.recv(65536)
+    return s, conn
+
+
+def ends_within(s, conn, seconds):
+    """Whether the stream ends (or its connection does) within `seconds`."""
+    import h2.events
+    end = time.time() + seconds
+    while time.time() < end:
+        s.settimeout(max(0.1, end - time.time()))
+        try:
+            d = s.recv(65536)
+        except (socket.timeout, TimeoutError):
+            return False
+        except (OSError, ssl.SSLError):
+            return True
+        if not d:
+            return True
+        if conn is not None:
+            for e in conn.receive_data(d):
+                if isinstance(e, (h2.events.StreamEnded, h2.events.StreamReset, h2.events.ConnectionTerminated)):
+                    return True
+            try:
+                s.sendall(conn.data_to_send())
+            except OSError:
+                return True
+    return False
+
+
+def shutdown(port, ca, front, key):
+    """SIGTERM with work in flight: streams end, a request already begun is answered, and it exits."""
+    streams = [open_stream(port, ca, "h2"), open_stream(port, ca, "http/1.1")]
+    place = b'{"dimension":"overworld","x":1.5,"y":64,"z":-3.25,"yaw":90}'
+    up = tls_socket(port, ca, alpn=("http/1.1",))
+    up.sendall(("POST /api/contribute/v1/position HTTP/1.1\r\nHost: localhost\r\nX-World: " + base.SERVER_CODE +
+                "\r\nAuthorization: Bearer " + key + "\r\nContent-Type: application/json\r\nContent-Length: " +
+                str(len(place)) + "\r\n\r\n").encode() + place[:10])
+    time.sleep(0.5)
+    t0 = time.time()
+    front.send_signal(__import__("signal").SIGTERM)
+    check("on SIGTERM, an HTTP/2 live stream ends within 3 s", ends_within(*streams[0], 3))
+    check("on SIGTERM, an HTTP/1.1 live stream ends within 3 s", ends_within(*streams[1], 3))
+    try:
+        s = socket.create_connection(("127.0.0.1", port), timeout=2)
+        refused = is_closed(s, 3)
+        s.close()
+    except OSError:
+        refused = True
+    check("once stopping, a new connection is closed", refused)
+    up.sendall(place[10:])
+    up.settimeout(10)
+    answer = b""
+    try:
+        while True:
+            d = up.recv(65536)
+            if not d:
+                break
+            answer += d
+    except (OSError, ssl.SSLError):
+        pass
+    check("an upload begun before the stop is still answered", answer[:12] in (b"HTTP/1.1 204", b"HTTP/1.1 400"), answer[:60])
+    try:
+        code = front.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        code = None
+    check("the front end exits by itself once they are done", code is not None and time.time() - t0 < 15, (code, time.time() - t0))
+    for s, _ in streams:
+        s.close()
+    up.close()
+
+
 def run(binary, front_binary, minutes, quick):
     folder = tempfile.mkdtemp(prefix="jm-map-tls-test-")
     try:
@@ -387,11 +471,14 @@ def run(binary, front_binary, minutes, quick):
         rss4 = rss()
         print(f"memory at the end: {rss4} kB; open files: {fds(server.pid)} map, {fds(front.pid)} front end")
         check("the front end is still running", front.poll() is None)
+        shutdown(port, ca, front, key)
         for p in (front, server):
-            p.terminate()
-            p.wait(timeout=15)
+            if p.poll() is None:
+                p.terminate()
+                p.wait(timeout=15)
         log = open(os.path.join(data, "server.log"), "rb").read() + open(os.path.join(folder, "front.log"), "rb").read()
         check("the logs have no key in them", key.encode() not in log and b"PRIVATE KEY" not in log)
+        check("the front end says it stopped", b"jm-map-front: stopped" in log)
     finally:
         shutil.rmtree(folder, ignore_errors=True)
 

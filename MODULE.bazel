@@ -20,7 +20,7 @@ local_path_override(
 
 # The HTTPS front end (front/): our runtime, HTTP/2 and TLS libraries, and the byte-stream trait and
 # clock they share. Pinned at published commits: rattle-tls and the ones it pins itself, but for rattle-h2,
-# which is newer, for its fix that keeps a live stream from being closed as idle (/api/events).
+# which is newer, for a live stream never closed as idle (/api/events), clean stops and stalled sends.
 # A local checkout can stand in with `common --override_module=NAME=/path` in user.bazelrc.
 bazel_dep(name = "rattle_async")
 git_override(
@@ -32,7 +32,7 @@ git_override(
 bazel_dep(name = "rattle_h2")
 git_override(
     module_name = "rattle_h2",
-    commit = "30b1f72ab7b6034f732d13ecaaf576a912972910",
+    commit = "7d7d4e40c80bade67031f1463137db603ae1c4cd",
     remote = "https://github.com/by77er/rattle-h2.git",
 )
 
