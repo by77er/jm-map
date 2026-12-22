@@ -119,7 +119,11 @@ final class BlockFacts {
   /** The protocol's list of blocks that count as air. */
   private static boolean isLikeAir(BlockState s) {
     Block b = s.getBlock();
-    if (s.isAir() || b == Blocks.BARRIER || b == Blocks.LIGHT || b == Blocks.STRUCTURE_VOID) {
+    if (s.isAir()
+        || b == Blocks.BARRIER
+        || b == Blocks.LIGHT
+        || b == Blocks.STRUCTURE_VOID
+        || b == Blocks.MOVING_PISTON) {
       return true;
     }
     String name = BuiltInRegistries.BLOCK.getKey(b).getPath();

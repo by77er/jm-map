@@ -3,7 +3,10 @@ package sharedmap.game;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.Objects;
+import java.util.stream.IntStream;
 import net.fabricmc.fabric.api.client.gametest.v1.context.TestDedicatedServerContext;
+import sharedmap.format.Columns;
+import sharedmap.format.Dimension;
 import sharedmap.testkit.FakeMapServer;
 import sharedmap.upload.Link;
 
@@ -73,6 +76,20 @@ final class Basics {
     comeBack(map);
     player.until("it arrives later", () -> got.onTop(3, 201, 3, "emerald_block"));
     player.until("the disk is empty again", () -> !Player.isStoredOnDisk());
+
+    // A block that a piston is moving looks like nothing, so the tile shows what is under it
+    server.runCommand("setblock 5 201 5 minecraft:lapis_block");
+    server.runCommand("setblock 5 202 5 minecraft:moving_piston");
+    player.until("a moving block is seen through", () -> got.onTop(5, 201, 5, "lapis_block"));
+    Player.check(
+        got.in(Dimension.OVERWORLD)
+            .flatMap(c -> c.layers().stream())
+            .noneMatch(l ->
+                IntStream.range(0, Columns.COUNT)
+                    .anyMatch(i ->
+                        l.columns().present(i)
+                            && l.columns().block(i).equals("minecraft:moving_piston"))),
+        "no moving block is sent");
   }
 
   /** The first position after a respawn says that the player died, and only that one. */
