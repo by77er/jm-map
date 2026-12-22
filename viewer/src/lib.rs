@@ -637,6 +637,40 @@ fn place_dim(p: &Place) -> String {
     if p.over { format!("{} · ", p.dim.name()) } else { String::new() }
 }
 
+// A friend's path on one day, as web/history.js gives it: the pieces between breaks, with each
+// place as [time, x, z], and the marks where it broke.
+#[derive(Deserialize, Default)]
+struct Track {
+    #[serde(default)]
+    pieces: Vec<TrackPiece>,
+    #[serde(default)]
+    marks: Vec<TrackMark>,
+}
+
+#[derive(Deserialize)]
+struct TrackPiece {
+    dim: String,
+    pts: Vec<[f64; 3]>,
+}
+
+#[derive(Deserialize)]
+struct TrackMark {
+    kind: String,
+    dim: String,
+    x: f64,
+    z: f64,
+}
+
+fn mark_glyph(kind: &str) -> &'static str {
+    match kind {
+        "died" => "\u{1F480}",
+        "teleport" => "\u{1F300}",
+        "offline" => "\u{1F50C}",
+        "dimension" => "\u{1F7E3}",
+        _ => "\u{2022}",
+    }
+}
+
 // A pin as drawn this frame: where it can be clicked, and which place it is.
 struct Marker {
     sx: f64,
@@ -735,6 +769,9 @@ struct App {
     faces: HashMap<String, HtmlImageElement>,
     // Whether a marker moved in the last frame, so that the frame after the move gets drawn too.
     players_moved: bool,
+    // The path from the History panel, and how far along it the slider is, as a time.
+    track: Track,
+    track_at: f64,
 }
 
 fn window() -> web_sys::Window {
@@ -1470,6 +1507,7 @@ impl App {
             self.markers.push(Marker { sx, sy, place: i });
         }
 
+        self.draw_track();
         self.draw_players();
 
         // The name of the one under the pointer. A selected one has its popup.
@@ -1490,6 +1528,80 @@ impl App {
             ctx.set_fill_style_str("#f3f5fa");
             let _ = ctx.fill_text(&name, x + pad, m.sy + 0.5 * d);
         }
+    }
+
+    // The path from the History panel, in the dimension on show: dim where it is still to come,
+    // bright up to the slider, a dot at the slider, and a badge where it broke.
+    fn draw_track(&self) {
+        if self.track.pieces.is_empty() {
+            return;
+        }
+        let here = self.layers.get(self.current).map(|l| l.dim).unwrap_or(Dim::Overworld);
+        let d = dpr();
+        let ctx = &self.ctx;
+        ctx.save();
+        ctx.set_line_join("round");
+        ctx.set_line_cap("round");
+        for (pass, color, width) in [(0, "rgba(10,12,18,0.6)", 6.0), (1, "rgba(255,210,90,0.45)", 3.0), (2, "#ffd25a", 3.0)] {
+            ctx.set_stroke_style_str(color);
+            ctx.set_line_width(width * d);
+            ctx.begin_path();
+            for piece in self.track.pieces.iter().filter(|p| dimension_of(&p.dim) == here) {
+                let mut first = true;
+                for p in &piece.pts {
+                    if pass == 2 && p[0] > self.track_at {
+                        break;
+                    }
+                    let (sx, sy) = self.to_screen(p[1] + 0.5, p[2] + 0.5);
+                    if first {
+                        ctx.move_to(sx, sy);
+                        // A piece of one place still shows, as a dot.
+                        ctx.line_to(sx + 0.01, sy);
+                        first = false;
+                    } else {
+                        ctx.line_to(sx, sy);
+                    }
+                }
+            }
+            ctx.stroke();
+        }
+        ctx.set_font(&format!("{}px system-ui, sans-serif", (13.0 * d).round()));
+        ctx.set_text_align("center");
+        ctx.set_text_baseline("middle");
+        for m in self.track.marks.iter().filter(|m| dimension_of(&m.dim) == here) {
+            let (sx, sy) = self.to_screen(m.x + 0.5, m.z + 0.5);
+            shadow(ctx, true, d);
+            ctx.begin_path();
+            let _ = ctx.arc(sx, sy, 11.0 * d, 0.0, TAU);
+            ctx.set_fill_style_str("rgba(16,18,25,0.9)");
+            ctx.fill();
+            shadow(ctx, false, d);
+            ctx.set_fill_style_str("#f3f5fa");
+            let _ = ctx.fill_text(mark_glyph(&m.kind), sx, sy + 1.0 * d);
+        }
+        // Where the slider is: the last place at or before its time.
+        let mut at: Option<(Dim, f64, f64, f64)> = None;
+        for piece in &self.track.pieces {
+            for p in &piece.pts {
+                if p[0] <= self.track_at && at.map(|a| p[0] >= a.1).unwrap_or(true) {
+                    at = Some((dimension_of(&piece.dim), p[0], p[1], p[2]));
+                }
+            }
+        }
+        if let Some((_, _, x, z)) = at.filter(|a| a.0 == here && self.track_at.is_finite()) {
+            let (sx, sy) = self.to_screen(x + 0.5, z + 0.5);
+            shadow(ctx, true, d);
+            ctx.begin_path();
+            let _ = ctx.arc(sx, sy, 7.0 * d, 0.0, TAU);
+            ctx.set_fill_style_str("#f3f5fa");
+            ctx.fill();
+            shadow(ctx, false, d);
+            ctx.begin_path();
+            let _ = ctx.arc(sx, sy, 4.5 * d, 0.0, TAU);
+            ctx.set_fill_style_str("#ff9f1c");
+            ctx.fill();
+        }
+        ctx.restore();
     }
 
     // Players' markers in the dimension on show: a dot with a point for the way they face, and the
@@ -2811,6 +2923,8 @@ pub async fn start() -> Result<(), JsValue> {
         faces: HashMap::new(),
         players_moved: false,
         loading_shown: false,
+        track: Track::default(),
+        track_at: f64::INFINITY,
     }));
     let few = app.borrow().few();
     for key in few {
@@ -3139,6 +3253,39 @@ pub async fn start() -> Result<(), JsValue> {
         // Someone edited or pasted a #x,z,zoom address, perhaps with a view, into this page.
         let app = app.clone();
         let target: web_sys::EventTarget = window().into();
+        // The History panel (web/history.js) leaves its path, the slider's time and a place to go
+        // to on the overlay, and says so with an event.
+        let overlay: web_sys::EventTarget = element::<Element>("overlay").into();
+        let a2 = app.clone();
+        listen(&overlay, "track", true, move |_: web_sys::Event| {
+            let mut a = a2.borrow_mut();
+            let el: Element = element("overlay");
+            a.track = el.get_attribute("data-track").and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+            a.track_at = el.get_attribute("data-track-at").and_then(|t| t.parse().ok()).unwrap_or(f64::INFINITY);
+            a.dirty = true;
+        });
+        let a2 = app.clone();
+        listen(&overlay, "goto", true, move |_: web_sys::Event| {
+            let mut a = a2.borrow_mut();
+            let el: Element = element("overlay");
+            let to = el.get_attribute("data-goto").unwrap_or_default();
+            let parts: Vec<&str> = to.split(',').collect();
+            if let [dim, x, z] = parts[..] {
+                if let (Ok(x), Ok(z)) = (x.parse::<f64>(), z.parse::<f64>()) {
+                    let want = dimension_of(dim);
+                    a.switch_dim(want);
+                    // A dimension without land on the map stays put; then the matching place here.
+                    let factor = match (a.layers.get(a.current).map(|l| l.dim), want) {
+                        (Some(Dim::Overworld), Dim::Nether) => 8.0,
+                        (Some(Dim::Nether), Dim::Overworld) => 1.0 / 8.0,
+                        _ => 1.0,
+                    };
+                    let log_scale = a.scale.log2().max(1.0);
+                    let (cx, cz) = a.centre_for((x + 0.5) * factor, (z + 0.5) * factor, log_scale);
+                    a.fly_to(cx, cz, log_scale);
+                }
+            }
+        });
         listen(&target, "hashchange", true, move |_: web_sys::Event| {
             let hash = window().location().hash().unwrap_or_default();
             let mut a = app.borrow_mut();

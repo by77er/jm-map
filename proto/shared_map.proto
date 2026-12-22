@@ -78,6 +78,7 @@ message Position {
   sint32 y = 3;
   sint32 z = 4;
   uint32 yaw = 5; // whole degrees 0 to 359, 0 south, 90 west
+  bool died = 6; // the first position since the player died, for the location history
 }
 
 // Take the marker away now: sharing switched off, or the player is leaving.

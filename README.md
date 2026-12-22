@@ -20,7 +20,8 @@ the mod in each player's game ──> server (Rattle) ──> viewer (Rust, WebA
 The map starts empty and fills in as players explore. Each of them has the Fabric mod in
 [mod/](mod/README.md), which sends the land they see. That takes the group's code, and only land of servers and
 Realms on the map's list is taken. The mod can also share where its player is, skip land the
-server already has, and open a link that signs its player in on the page, to change waypoints.
+server already has, and open a link that signs its player in on the page, to change waypoints. Where
+players went is kept for a year, for the History panel.
 Looking at the map needs no sign-in.
 
 The server draws the tiles, makes the thumbnails and the biome index, and tells open maps when a tile

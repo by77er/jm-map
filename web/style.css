@@ -101,7 +101,7 @@ h1 { margin: 0; font-size: 16px; font-weight: 650; letter-spacing: 0.01em; white
   background: rgba(255, 255, 255, 0.05); border: 1px solid var(--line);
 }
 #search:focus, #biome-search:focus { border-color: var(--accent-2); box-shadow: 0 0 0 1px var(--accent-2); }
-#place-list, #biome-list { list-style: none; margin: 0; padding: 0; overflow-y: auto; min-height: 0; scrollbar-width: thin; }
+#place-list, #biome-list, #history-list { list-style: none; margin: 0; padding: 0; overflow-y: auto; min-height: 0; scrollbar-width: thin; }
 .place {
   display: flex; align-items: center; gap: 10px; width: 100%; padding: 7px 8px;
   background: none; border: 0; border-radius: 9px; cursor: pointer; text-align: left;
@@ -290,3 +290,9 @@ button.link { padding: 0; border: 0; background: none; color: var(--accent-2); c
 .wp-row { display: flex; gap: 8px; margin-bottom: 8px; }
 #wp-problem { min-height: 1em; margin: 4px 0 0; font-size: 12.5px; color: #ff8a8a; }
 .pop-actions button.primary { background: rgba(111, 211, 122, 0.22); border-color: rgba(111, 211, 122, 0.5); }
+
+/* The History panel (web/history.js). */
+.history-picks { display: flex; flex-direction: column; gap: 6px; margin-bottom: 8px; }
+#history-scrub { margin-bottom: 6px; }
+#history-scrub input { width: 100%; }
+#history-mine { padding: 8px 6px 2px; font-size: 12px; color: var(--muted); }

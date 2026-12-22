@@ -7,8 +7,10 @@
 //!   POST   /api/waypoints             adds one: {"name","color","dimension","x","y","z"}
 //!   PUT    /api/waypoints/<id>        changes one, anyone's
 //!   DELETE /api/waypoints/<id>        deletes one, anyone's
+//!   DELETE /api/history               deletes all of the signed-in friend's location history
+//!   DELETE /api/history/<day>         one day of it, YYYY-MM-DD (see history.rt)
 //!
-//! (GET /api/waypoints, the list, is public and served with the other routes.) Changes must come
+//! (GET /api/waypoints, the list, and GET /api/history/…, are public and served with the other routes.) Changes must come
 //! from the page itself: from its own Origin, as JSON, and never from another site. The session is a
 //! cookie that scripts can't read, sent only to this site, and never logged.
 
@@ -22,9 +24,11 @@ use crate::answer;
 use crate::clock;
 use crate::friends;
 use crate::friends::Friend;
+use crate::history;
 use crate::json;
 use crate::log;
 use crate::net::{Kind, Order, Seat, Then, Upload};
+use crate::players::Players;
 use crate::receive::Bucket;
 use crate::store::Store;
 use crate::waypoints;
@@ -40,6 +44,8 @@ pub struct Web {
     pub waypoints: Waypoints,
     reading: Arc<AtomicUsize>,
     asked: Mutex<HashMap<String, Bucket>>,
+    /// For their history.
+    players: Arc<Players>,
 }
 
 /// A request as main.rt read it.
@@ -162,12 +168,20 @@ enum Call {
     Add,
     Change,
     Remove,
+    Forget,
 }
 
 fn call_of(method: &[u8], path: &[u8]) -> Option<(Call, String)> {
     let id = path.strip_prefix(b"/api/waypoints/").and_then(|id| std::str::from_utf8(id).ok()).filter(|id| {
         id.len() == 8 && id.bytes().all(|c| (c >= b'a' && c <= b'z') || (c >= b'2' && c <= b'7'))
     });
+    if method == b"DELETE" && path == b"/api/history" {
+        return Some((Call::Forget, String::new()));
+    }
+    let day = path.strip_prefix(b"/api/history/").and_then(|d| std::str::from_utf8(d).ok()).filter(|d| history::is_day(d));
+    if let (b"DELETE", Some(day)) = (method, day) {
+        return Some((Call::Forget, String::from(day)));
+    }
     let call = match (method, path) {
         (b"GET", b"/api/account/me") => Call::Me,
         (b"POST", b"/api/account/sign-in") => Call::SignIn,
@@ -188,21 +202,22 @@ fn name_of(call: Call) -> &'static str {
         Call::Add => "POST /api/waypoints",
         Call::Change => "PUT /api/waypoints/…",
         Call::Remove => "DELETE /api/waypoints/…",
+        Call::Forget => "DELETE /api/history",
     }
 }
 
 fn call_from(text: &str) -> Option<Call> {
-    [Call::Me, Call::SignIn, Call::SignOut, Call::Add, Call::Change, Call::Remove].into_iter().find(|&c| name_of(c) == text)
+    [Call::Me, Call::SignIn, Call::SignOut, Call::Add, Call::Change, Call::Remove, Call::Forget].into_iter().find(|&c| name_of(c) == text)
 }
 
 /// Whether the path is one of this file's.
 pub fn mine(path: &[u8]) -> bool {
-    path.starts_with(b"/api/account/") || path == b"/api/waypoints" || path.starts_with(b"/api/waypoints/")
+    path.starts_with(b"/api/account/") || path == b"/api/waypoints" || path.starts_with(b"/api/waypoints/") || path == b"/api/history" || path.starts_with(b"/api/history/")
 }
 
 impl Web {
-    pub fn new() -> Web {
-        Web { accounts: Accounts::new(), waypoints: Waypoints::new(), reading: Arc::new(AtomicUsize::new(0)), asked: Mutex::new(HashMap::new()) }
+    pub fn new(players: Arc<Players>) -> Web {
+        Web { accounts: Accounts::new(), waypoints: Waypoints::new(), reading: Arc::new(AtomicUsize::new(0)), asked: Mutex::new(HashMap::new()), players }
     }
 
     /// Takes one request of `key`, or says to wait.
@@ -326,6 +341,16 @@ impl Web {
             let everywhere = json::parse_whole(body).is_some_and(|v| matches!(v.get("everywhere"), Some(json::Value::Bool(true))));
             self.accounts.sign_out(dir, session, everywhere);
             return Answer { status: "204 No Content", body: Vec::new(), cookie: Some(session_cookie("", 0)) };
+        }
+        if call == Call::Forget {
+            // Only one's own; the id is the day, or empty for all of it.
+            let day = if id.is_empty() { None } else { Some(id) };
+            return if history::forget(dir, &self.players.history, friend.id.as_str(), day) {
+                log::note("account: a friend deleted location history");
+                answer("204 No Content", Vec::new())
+            } else {
+                refuse("500 Internal Server Error", "failed", "The history can't be deleted.")
+            };
         }
         if !self.take(format!("{} waypoints", friend.id), now, 30, 2000) {
             return refuse("429 Too Many Requests", "slow_down", "Too many changes. Please wait a moment.");

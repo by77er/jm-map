@@ -1,0 +1,409 @@
+//! Where players went: their location history, as their mods' positions show it (players.rt). Only
+//! friends who share their location send positions, so only they are recorded. Anyone may read the
+//! history, as anyone may see the live markers; a friend signed in on the page may delete their own.
+//!
+//! Each server's land folder (uploads.rt) has history/<friend>/<day>.txt, one file a day (UTC),
+//! with a line for each place kept and each break in the path:
+//!
+//!   P <ms> <dimension> <x> <y> <z>    where they were, at a Unix time in milliseconds
+//!   B <ms> <why>                      the path breaks here; the next P starts a new piece
+//!
+//! A place is kept when the player has moved 16 blocks since the last one kept, at most once every 2
+//! seconds, and once a minute while they stay. A break is written for:
+//!
+//!   offline     no position for 30 seconds, or the mod said the player left (at the last place)
+//!   died        the mod said so, with the first position after the player came back
+//!   dimension   the dimension changed
+//!   teleport    a jump farther than anyone can travel: 64 blocks, or 60 a second
+//!
+//! The place just before a break is always kept, so each piece ends where it really ended. Lines
+//! wait in memory and are written about once a minute; days older than a year are deleted.
+
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use crate::friends;
+use crate::json;
+use crate::log;
+use crate::players::Place;
+use crate::store::Store;
+
+/// No position for this long means the player is gone, in milliseconds. The mod sends one at least
+/// every 10 seconds.
+pub const OFFLINE: i64 = 30_000;
+/// Lines wait this long before they are written.
+const WRITE_EVERY: i64 = 60_000;
+/// A place is kept this far from the last one, in blocks, and no more often than this.
+const STEP: i64 = 16;
+const SOONEST: i64 = 2000;
+/// And at least this often while the player stays put.
+const LATEST: i64 = 60_000;
+/// A jump is a teleport when it is farther than this, or than SPEED blocks a second.
+const JUMP: i64 = 64;
+const SPEED: i64 = 60;
+/// How long a day is kept, in days.
+const KEEP_DAYS: i64 = 366;
+const DAY: i64 = 86_400_000;
+/// The most lines one friend's day may have waiting; more would only be a broken mod.
+const MOST_WAITING: usize = 4096;
+
+#[derive(Drop, Clone)]
+struct Track {
+    friend: String,
+    server: String,
+    /// The last position that came, and when; None once the player is gone.
+    last: Option<(i64, Place)>,
+    /// The last place kept, and when.
+    kept: Option<(i64, Place)>,
+    /// Lines not yet written, each with its time.
+    lines: Vec<(i64, String)>,
+    written: i64,
+}
+
+#[derive(Drop)]
+pub struct History {
+    tracks: Mutex<Vec<Track>>,
+    /// When old days were last deleted.
+    tidied: Mutex<i64>,
+}
+
+/// The dimension as the file has it.
+fn short(dimension: &str) -> &str {
+    dimension.strip_prefix("minecraft:").unwrap_or(dimension)
+}
+
+/// The squared distance between two places, in blocks.
+fn apart(a: &Place, b: &Place) -> i64 {
+    let (dx, dy, dz) = (a.x.saturating_sub(b.x), a.y.saturating_sub(b.y), a.z.saturating_sub(b.z));
+    dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy)).saturating_add(dz.saturating_mul(dz))
+}
+
+/// The day of a time, as YYYY-MM-DD in UTC.
+pub fn day_of(ms: i64) -> String {
+    // Howard Hinnant's days-to-civil, for days since 1970 that aren't negative.
+    let days = std::cmp::max(ms, 0).wrapping_div(DAY);
+    let z = days.wrapping_add(719_468);
+    let era = z.wrapping_div(146_097);
+    let doe = z.wrapping_sub(era.wrapping_mul(146_097));
+    let yoe = doe.wrapping_sub(doe.wrapping_div(1460)).wrapping_add(doe.wrapping_div(36_524)).wrapping_sub(doe.wrapping_div(146_096)).wrapping_div(365);
+    let doy = doe.wrapping_sub(yoe.wrapping_mul(365).wrapping_add(yoe.wrapping_div(4)).wrapping_sub(yoe.wrapping_div(100)));
+    let mp = doy.wrapping_mul(5).wrapping_add(2).wrapping_div(153);
+    let d = doy.wrapping_sub(mp.wrapping_mul(153).wrapping_add(2).wrapping_div(5)).wrapping_add(1);
+    let m = if mp < 10 { mp.wrapping_add(3) } else { mp.wrapping_sub(9) };
+    let y = yoe.wrapping_add(era.wrapping_mul(400)).wrapping_add(if m <= 2 { 1 } else { 0 });
+    format!("{:04}-{:02}-{:02}", y, m, d)
+}
+
+/// Whether a name is a day as day_of writes it.
+pub fn is_day(day: &str) -> bool {
+    let b = day.as_bytes();
+    b.len() == 10
+        && b.iter().enumerate().all(|(i, &c)| if i == 4 || i == 7 { c == b'-' } else { c >= b'0' && c <= b'9' })
+}
+
+/// Whether two places are the same one.
+fn same(a: &Place, b: &Place) -> bool {
+    a.dimension == b.dimension && a.x == b.x && a.y == b.y && a.z == b.z
+}
+
+fn place_line(at: i64, p: &Place) -> String {
+    format!("P {} {} {} {} {}", at, short(p.dimension), p.x, p.y, p.z)
+}
+
+impl Track {
+    /// Keeps a place, unless it is the one kept last.
+    fn keep(&mut self, at: i64, p: &Place) {
+        if self.kept.as_ref().is_some_and(|(t, k)| *t == at && same(k, p)) {
+            return;
+        }
+        if self.lines.len() < MOST_WAITING {
+            self.lines.push((at, place_line(at, p)));
+        }
+        self.kept = Some((at, p.clone()));
+    }
+
+    fn breaks(&mut self, at: i64, why: &str) {
+        if self.lines.len() < MOST_WAITING {
+            self.lines.push((at, format!("B {} {}", at, why)));
+        }
+    }
+
+    /// Ends the piece the player is on, if they are on one.
+    fn leave(&mut self, at: i64) {
+        if let Some((t, p)) = self.last.take() {
+            self.keep(t, &p);
+            self.breaks(std::cmp::max(at, t), "offline");
+        }
+    }
+}
+
+/// The folder of a friend's history on a server.
+#[unconfined]
+fn folder(dir: &Store, server: &str, friend: &str) -> PathBuf {
+    friends::land(dir, server).join("history").join(friend)
+}
+
+/// Writes what waits of a track.
+#[unconfined]
+fn write(dir: &Store, track: &mut Track, now: i64) {
+    track.written = now;
+    if track.lines.is_empty() {
+        return;
+    }
+    let lines = std::mem::take(&mut track.lines);
+    let at = folder(dir, track.server.as_str(), track.friend.as_str());
+    let mut i = 0;
+    while i < lines.len() {
+        let day = lines.get(i).map(|l| day_of(l.0)).unwrap_or(String::new());
+        let mut text = String::new();
+        while let Some(l) = lines.get(i).filter(|l| day_of(l.0) == day) {
+            text.push_str(l.1.as_str());
+            text.push('\n');
+            i = i.saturating_add(1);
+        }
+        if !dir.append(&at.join(format!("{}.txt", day).as_str()), text.as_bytes()) {
+            log::note("history: can't write a day of a friend's history");
+        }
+    }
+}
+
+impl History {
+    #[unconfined]
+    pub fn new() -> History {
+        History { tracks: Mutex::new(Vec::new()), tidied: Mutex::new(0) }
+    }
+
+    /// Notes a position that came from a friend on a server.
+    #[unconfined]
+    pub fn note(&self, dir: &Store, friend: &str, server: &str, place: &Place, died: bool, now: i64) {
+        let mut tracks = self.tracks.lock();
+        let i = match tracks.iter().position(|t| t.friend.as_str() == friend) {
+            Some(i) => i,
+            None => {
+                tracks.push(Track { friend: String::from(friend), server: String::from(server), last: None, kept: None, lines: Vec::new(), written: now });
+                tracks.len().saturating_sub(1)
+            }
+        };
+        let Some(t) = tracks.get_mut(i) else {
+            return;
+        };
+        if t.server.as_str() != server {
+            t.leave(now);
+            write(dir, t, now);
+            t.server = String::from(server);
+            t.kept = None;
+        }
+        // The first position of a piece is always kept.
+        let fresh = t.last.is_none();
+        let why = match t.last.take() {
+            Some((at, p)) if now.saturating_sub(at) > OFFLINE => {
+                t.keep(at, &p);
+                Some((at, "offline"))
+            }
+            Some((at, p)) => {
+                let limit = std::cmp::max(JUMP, SPEED.saturating_mul(now.saturating_sub(at)).wrapping_div(1000));
+                let why = if died {
+                    Some("died")
+                } else if p.dimension != place.dimension {
+                    Some("dimension")
+                } else if apart(&p, place) > limit.saturating_mul(limit) {
+                    Some("teleport")
+                } else {
+                    None
+                };
+                if why.is_some() {
+                    t.keep(at, &p);
+                }
+                why.map(|w| (now, w))
+            }
+            None if died => Some((now, "died")),
+            None => None,
+        };
+        if let Some((at, w)) = why {
+            t.breaks(at, w);
+            t.keep(now, place);
+        } else {
+            let due = match &t.kept {
+                _ if fresh => true,
+                None => true,
+                Some((at, p)) => {
+                    let since = now.saturating_sub(*at);
+                    since >= LATEST || (since >= SOONEST && apart(p, place) >= STEP.saturating_mul(STEP))
+                }
+            };
+            if due {
+                t.keep(now, place);
+            }
+        }
+        t.last = Some((now, place.clone()));
+        if now.saturating_sub(t.written) >= WRITE_EVERY {
+            write(dir, t, now);
+        }
+    }
+
+    /// Notes that a friend stopped sharing or left.
+    #[unconfined]
+    pub fn gone(&self, dir: &Store, friend: &str, now: i64) {
+        let mut tracks = self.tracks.lock();
+        if let Some(t) = tracks.iter_mut().find(|t| t.friend.as_str() == friend) {
+            t.leave(now);
+            write(dir, t, now);
+        }
+    }
+
+    /// Ends the pieces of players who went quiet, writes what has waited long enough (or all, when
+    /// the server stops), and once a day deletes days older than a year. Called about once a second.
+    #[unconfined]
+    pub fn tick(&self, dir: &Store, now: i64, all: bool) {
+        {
+            let mut tracks = self.tracks.lock();
+            for t in tracks.iter_mut() {
+                let quiet = t.last.as_ref().is_some_and(|(at, _)| now.saturating_sub(*at) > OFFLINE);
+                if quiet {
+                    let at = t.last.as_ref().map(|(at, _)| *at).unwrap_or(now);
+                    t.leave(at);
+                }
+                if all || quiet || now.saturating_sub(t.written) >= WRITE_EVERY {
+                    write(dir, t, now);
+                }
+            }
+            tracks.retain(|t| t.last.is_some() || !t.lines.is_empty());
+        }
+        let due = {
+            let mut tidied = self.tidied.lock();
+            let due = now.saturating_sub(*tidied) >= DAY;
+            if due {
+                *tidied = now;
+            }
+            due
+        };
+        if due {
+            tidy(dir, now);
+        }
+    }
+
+    /// The lines of a friend's day that wait to be written.
+    fn waiting(&self, friend: &str, server: &str, day: &str) -> String {
+        let mut out = String::new();
+        for t in self.tracks.lock().iter().filter(|t| t.friend.as_str() == friend && t.server.as_str() == server) {
+            for l in t.lines.iter().filter(|l| day_of(l.0).as_str() == day) {
+                out.push_str(l.1.as_str());
+                out.push('\n');
+            }
+        }
+        out
+    }
+
+    /// Forgets what waits of a friend's history, of one day or all.
+    fn drop_waiting(&self, friend: &str, day: Option<&str>) {
+        for t in self.tracks.lock().iter_mut().filter(|t| t.friend.as_str() == friend) {
+            t.lines.retain(|l| day.is_some_and(|d| day_of(l.0).as_str() != d));
+        }
+    }
+}
+
+/// The names of what is in a folder.
+#[unconfined]
+fn names(dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries {
+            let Ok(entry) = entry else {
+                continue;
+            };
+            if let Some(name) = entry.file_name().to_str() {
+                out.push(String::from(name));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Deletes the days older than a year, of every friend on every server.
+#[unconfined]
+fn tidy(dir: &Store, now: i64) {
+    let oldest = day_of(now.saturating_sub(DAY.saturating_mul(KEEP_DAYS)));
+    for server in friends::servers(dir) {
+        let root = friends::land(dir, server.code.as_str()).join("history");
+        for friend in names(&root) {
+            for name in names(&root.join(friend.as_str())) {
+                let day = name.strip_suffix(".txt").unwrap_or("");
+                if is_day(day) && day < oldest.as_str() {
+                    dir.remove(&root.join(friend.as_str()).join(name.as_str()));
+                }
+            }
+        }
+    }
+}
+
+/// Who has a history on a server, and of which days, as JSON:
+/// {"players":[{"name":"…","days":["2026-12-22",…]},…]}, the days newest first.
+#[unconfined]
+pub fn list_json(dir: &Store, history: &History, server: &str) -> Vec<u8> {
+    let root = friends::land(dir, server).join("history");
+    let mut out = Vec::new();
+    json::raw(&mut out, "{\"players\":[");
+    let mut first = true;
+    for f in friends::list(dir) {
+        let mut days: Vec<String> = names(&root.join(f.id.as_str())).into_iter().filter_map(|n| n.strip_suffix(".txt").filter(|d| is_day(d)).map(String::from)).collect();
+        for t in history.tracks.lock().iter().filter(|t| t.friend == f.id && t.server.as_str() == server) {
+            for l in t.lines.iter() {
+                let d = day_of(l.0);
+                if !days.contains(&d) {
+                    days.push(d);
+                }
+            }
+        }
+        if days.is_empty() || f.name.is_empty() {
+            continue;
+        }
+        days.sort();
+        days.reverse();
+        json::raw(&mut out, if first { "\n{\"name\":" } else { ",\n{\"name\":" });
+        first = false;
+        json::quote(&mut out, f.name.as_str());
+        json::raw(&mut out, ",\"days\":[");
+        for (i, d) in days.iter().enumerate() {
+            if i > 0 {
+                json::raw(&mut out, ",");
+            }
+            json::quote(&mut out, d.as_str());
+        }
+        json::raw(&mut out, "]}");
+    }
+    json::raw(&mut out, "\n]}\n");
+    out
+}
+
+/// A friend's day on a server, by their name, as the file has it with what waits after it.
+#[unconfined]
+pub fn day(dir: &Store, history: &History, server: &str, name: &str, day: &str) -> Option<Vec<u8>> {
+    if !is_day(day) {
+        return None;
+    }
+    let friend = friends::list(dir).into_iter().find(|f| f.name.eq_ignore_ascii_case(name) && !f.name.is_empty())?;
+    let file = folder(dir, server, friend.id.as_str()).join(format!("{}.txt", day).as_str());
+    let mut body = std::fs::read(&file).unwrap_or(Vec::new());
+    let waiting = history.waiting(friend.id.as_str(), server, day);
+    if body.is_empty() && waiting.is_empty() {
+        return None;
+    }
+    body.extend_from_slice(waiting.as_bytes());
+    Some(body)
+}
+
+/// Deletes a friend's history on every server: one day, or all of it.
+#[unconfined]
+pub fn forget(dir: &Store, history: &History, friend: &str, day: Option<&str>) -> bool {
+    history.drop_waiting(friend, day);
+    let mut ok = true;
+    for server in friends::servers(dir) {
+        let at = folder(dir, server.code.as_str(), friend);
+        ok = match day {
+            Some(d) => dir.remove(&at.join(format!("{}.txt", d).as_str())),
+            None => dir.remove_all(&at),
+        } && ok;
+    }
+    ok
+}

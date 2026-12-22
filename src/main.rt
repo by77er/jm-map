@@ -38,6 +38,8 @@
 //!   /thumbs/<level>/<folders…>/<x>,<z>.png   a tile of 2^level × 2^level tiles, shrunk to one
 //!   /api/waypoints                   the waypoints of the server on the map
 //!   /api/face/<name>.png             a friend's face, for their marker (see faces.rt)
+//!   /api/history                     who has a location history, of which days (see history.rt)
+//!   /api/history/<name>/<day>.txt    one friend's day of it
 //!   /sign-in                         where a sign-in link from the mod leads
 //!   /api/account/…, changes to /api/waypoints/…   what the page may change, when a friend is
 //!                                    signed in there (see web.rt)
@@ -63,6 +65,7 @@ mod faces;
 mod friends;
 mod gzip;
 mod have;
+mod history;
 mod json;
 mod log;
 mod map;
@@ -301,6 +304,23 @@ fn route(config: &Config, path: &[u8]) -> Response {
         let server = friends::settings(&config.store).shown;
         return json_response(waypoints::list_json(&waypoints::all(&config.store, server.as_str()), "\n"));
     }
+    if path == b"/api/history" {
+        let server = friends::settings(&config.store).shown;
+        return json_response(history::list_json(&config.store, &config.players.history, server.as_str()));
+    }
+    if let Some(rest) = after(path, b"/api/history/") {
+        // /api/history/<name>/<day>.txt
+        let server = friends::settings(&config.store).shown;
+        let asked = std::str::from_utf8(rest).unwrap_or("");
+        let found = match asked.strip_suffix(".txt").and_then(|t| t.split_once('/')) {
+            Some((name, day)) if friends::is_player(name.as_bytes()) => history::day(&config.store, &config.players.history, server.as_str(), name, day),
+            _ => None,
+        };
+        return match found {
+            Some(body) => Response { status: "200 OK", content_type: "text/plain; charset=utf-8", cache: "no-cache", body },
+            None => text("404 Not Found", "not found"),
+        };
+    }
     if path == b"/api/biomes" {
         return json_response(match fs::read(biomes::areas_file(config.store.root())) {
             Ok(body) => body,
@@ -425,7 +445,7 @@ fn handle(config: &Config, stream: TcpStream, head: Vec<u8>, rest: Vec<u8>, fron
         Some(p) => p,
         None => target,
     };
-    if words.len() == 3 && web::mine(bare_path) && !(method == b"GET" && bare_path == b"/api/waypoints") && method != b"HEAD" {
+    if words.len() == 3 && web::mine(bare_path) && !(method == b"GET" && (bare_path == b"/api/waypoints" || bare_path.starts_with(b"/api/history"))) && method != b"HEAD" {
         let asked = web::Asked {
             method,
             path: bare_path,
@@ -653,6 +673,7 @@ fn keep(server: &Server) {
             server.inbox.ring();
         }
         server.agenda.release(clock::steady());
+        server.config.players.history.tick(&server.config.store, clock::now(), false);
         clock::sleep(if server.agenda.is_empty() { 1000 } else { 250 });
         // Something other than this server may have put a body in an inbox.
         rounds = rounds.wrapping_add(1);
@@ -676,6 +697,7 @@ fn stop(server: &Server, signals: &Signals) {
         let quiet = server.working.load(Ordering::SeqCst) == 0 && server.jobs.len() == 0 && server.net.busy.load(Ordering::SeqCst) == 0;
         calm = if quiet { calm.saturating_add(1) } else { 0 };
     }
+    server.config.players.history.tick(&server.config.store, clock::now(), true);
     log::note("jm-map: stopped");
     std::process::exit(0);
 }
@@ -799,14 +821,15 @@ fn main() {
     let net = Arc::new(net);
     let jobs = Arc::new(Queue::new(256));
     let agenda = Arc::new(Agenda::new(number("DRAW_QUIET", 3000, 0, 600_000), number("DRAW_LONGEST", 15_000, 0, 600_000)));
+    let players = Arc::new(players::Players::new());
     let server = Arc::new(Server {
         config: Config {
             map: map.clone(),
             store: store.clone(),
             thumbs: thumbs::Thumbs::new(store.clone()),
             limits: receive::Limits::new(),
-            players: Arc::new(players::Players::new()),
-            web: web::Web::new(),
+            players: players.clone(),
+            web: web::Web::new(players),
             local,
         },
         net: net.clone(),

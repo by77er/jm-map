@@ -165,6 +165,22 @@ impl Store {
         self.write(file, body, false)
     }
 
+    /// Adds to the end of a file that only this user can read, making it if need be. A line cut
+    /// short by a crash is the only thing that can go wrong, and readers skip it.
+    #[unconfined]
+    pub fn append(&self, file: &Path, body: &[u8]) -> bool {
+        let Some(dir) = file.parent() else {
+            return false;
+        };
+        if !self.ours(file) || (!dir.is_dir() && !self.folder(dir)) {
+            return false;
+        }
+        let Ok(mut out) = OpenOptions::new().append(true).create(true).mode(0o600).open(file) else {
+            return false;
+        };
+        out.write_all(body).is_ok()
+    }
+
     /// The same, but always written, for a file whose time counts.
     #[unconfined]
     pub fn put(&self, file: &Path, body: &[u8]) -> bool {

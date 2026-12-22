@@ -74,6 +74,30 @@
       </div>
     </section>
 
+    <section class="panel fold collapsed" id="history">
+      <button type="button" id="history-toggle" class="places-head" aria-expanded="false">
+        <span>History</span>
+        <span id="history-count" class="count">0</span>
+        <span class="chev" aria-hidden="true"></span>
+      </button>
+      <div class="places-body">
+        <div class="history-picks">
+          <label class="select"><span class="visually-hidden">Player</span><select id="history-player"></select></label>
+          <label class="select"><span class="visually-hidden">Day</span><select id="history-day"></select></label>
+        </div>
+        <div id="history-scrub" hidden>
+          <div class="slide-head"><label for="history-at">Time</label><span id="history-time" class="muted"></span></div>
+          <input type="range" id="history-at" min="0" max="0" step="1" value="0" autocomplete="off">
+        </div>
+        <div class="list-note muted" id="history-note">Where players who share their location went, by day (UTC).</div>
+        <ul id="history-list"></ul>
+        <div id="history-mine" hidden>
+          <button type="button" id="history-forget-day" class="link">Delete this day</button> ·
+          <button type="button" id="history-forget-all" class="link">Delete all my history</button>
+        </div>
+      </div>
+    </section>
+
     <section class="panel fold collapsed" id="biomes">
       <button type="button" id="biomes-toggle" class="places-head" aria-expanded="false">
         <span>Biomes</span>
@@ -163,6 +187,7 @@
   }
 
   import '/account.js';
+  import '/history.js';
   import init from '/pkg/viewer.js';
   init().catch((e) => {
     const box = document.getElementById('empty');

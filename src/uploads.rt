@@ -322,6 +322,7 @@ fn weight(file: &Path) -> u64 {
 pub fn erase(dir: &Store, land: &Path, friend: &str) {
     dir.remove_all(&land.join("inbox").join(friend));
     dir.remove_all(&land.join("kept").join(friend));
+    dir.remove_all(&land.join("history").join(friend));
 }
 
 /// How much of their space a friend has used, with all servers together.

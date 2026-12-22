@@ -352,6 +352,7 @@ fn decide(dir: &Store, limits: &Limits, players: &Players, accounts: &Accounts, 
     }
     if position && request.method == b"DELETE" {
         players.forget(friend.id.as_str());
+        players.history.gone(dir, friend.id.as_str(), clock::now());
         return Next::Answer(Answer { status: "204 No Content", wait: 0, body: Vec::new() });
     }
     if request.method != b"POST" {
@@ -475,7 +476,9 @@ fn place(dir: &Store, players: &Players, friend: &str, server: &str, body: &[u8]
     if !friends::takes(dir, server.as_bytes()) {
         return refuse("403 Forbidden", "wrong_world", "This map doesn't take land of this server.", 0);
     }
-    players.set(friend, server, place, clock::now());
+    let now = clock::now();
+    players.history.note(dir, friend, server, &place, place.died, now);
+    players.set(friend, server, place, now);
     Answer { status: "204 No Content", wait: 0, body: Vec::new() }
 }
 

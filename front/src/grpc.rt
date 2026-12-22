@@ -525,7 +525,7 @@ async fn place(asker: Asker, what: Upload_What) -> Option<Status> {
             let mut body = Vec::new();
             json::raw(&mut body, "{\"dimension\":");
             json::quote(&mut body, &p.dimension);
-            json::raw(&mut body, &format!(",\"x\":{},\"y\":{},\"z\":{},\"yaw\":{}}}", p.x, p.y, p.z, p.yaw));
+            json::raw(&mut body, &format!(",\"x\":{},\"y\":{},\"z\":{},\"yaw\":{}{}}}", p.x, p.y, p.z, p.yaw, if p.died { ",\"died\":true" } else { "" }));
             ask(&asker, b"POST", b"position", Some(b"application/json"), false, &body).await
         }
         _ => ask(&asker, b"DELETE", b"position", None, false, b"").await,
