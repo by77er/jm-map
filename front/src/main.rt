@@ -37,7 +37,6 @@
 #![targets("x86_64-linux")]
 
 mod grpc;
-mod join;
 mod json;
 
 use rattle_async::net::TcpStream;
@@ -310,8 +309,6 @@ struct Front {
     shaking: Arc<AtomicUsize>,
     from: Counts,
     stop: Stop,
-    /// For joining with the join code (join.rt).
-    mojang: join::Mojang,
 }
 
 /// Runs `work` until it ends, or until the front end stops; none if it stopped first.
@@ -349,13 +346,12 @@ fn is_clean(bytes: &[u8]) -> bool {
     !bytes.iter().any(|&c| c == b'\r' || c == b'\n' || c == 0)
 }
 
-/// Fields that belong to one HTTP/1.1 connection (RFC 9113, 8.2.2), and those that only the front
+/// Fields that belong to one HTTP/1.1 connection (RFC 9113, 8.2.2), and the one that only the front
 /// end may set.
 #[partial]
 #[unconfined]
 fn is_ours(name: &[u8]) -> bool {
-    let local: [&[u8]; 9] =
-        [b"connection", b"keep-alive", b"proxy-connection", b"transfer-encoding", b"upgrade", b"te", b"x-peer", b"x-joined", b"x-join-check"];
+    let local: [&[u8]; 7] = [b"connection", b"keep-alive", b"proxy-connection", b"transfer-encoding", b"upgrade", b"te", b"x-peer"];
     local.iter().any(|&l| l == name)
 }
 
@@ -666,11 +662,6 @@ async fn h2(front: Arc<Front>, spot: Spot, stream: Stream) {
             let _task = front.handle.spawn(grpc::call(front.clone(), spot, request, body, response));
             continue;
         }
-        // So is joining with the join code, which needs Mojang.
-        if join::is_join(request.get(b":method").unwrap_or(b""), request.get(b":path").unwrap_or(b"")) {
-            let _task = front.handle.spawn(join::over_h2(front.clone(), spot, request, body, response));
-            continue;
-        }
         let _task = front.handle.spawn(exchange(front.clone(), spot, request, body, response));
     }
 }
@@ -791,12 +782,6 @@ async fn h1(front: Arc<Front>, spot: Spot, stream: Stream) {
     let Ok(Some((head, rest))) = timeout(&front.handle, ms(HEAD_TIME), read_head(&mut client)).await else {
         return;
     };
-    let mut words = head.splitn(3, |&c| c == b' ');
-    if join::is_join(words.next().unwrap_or(b""), words.next().unwrap_or(b"")) {
-        join::over_h1(&front, spot, &mut client, &head, rest).await;
-        let _ = timeout(&front.handle, ms(STEP_TIME), poll_fn(|context| client.poll_close(context))).await;
-        return;
-    }
     let Some(head) = rewrite(&head, spot) else {
         let _ = poll_fn(|context| client.poll_write(context, b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")).await;
         let _ = poll_fn(|context| client.poll_close(context)).await;
@@ -995,7 +980,6 @@ fn main() {
         shaking: Arc::new(AtomicUsize::new(0)),
         from: Arc::new(Mutex::new(HashMap::new())),
         stop: Stop::new(),
-        mojang: join::Mojang::new(),
     });
     let stop = front.stop.clone();
     if std::thread::Builder::new()
