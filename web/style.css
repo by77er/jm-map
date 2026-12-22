@@ -224,6 +224,11 @@ h1 { margin: 0; font-size: 16px; font-weight: 650; letter-spacing: 0.01em; white
   #readout { left: var(--side); bottom: var(--foot); }
   #nowhere { bottom: var(--foot); }
 }
+@media (max-width: 700px), (max-height: 500px) {
+  #timeline { left: var(--side); right: calc(var(--end) + 52px); bottom: var(--foot); }
+  body.timeline #toggles { display: none; }
+  body.timeline #left { max-height: calc(100dvh - var(--top) - var(--foot) - 52px - 120px); }
+}
 @media (max-height: 500px) {
   /* On its side: the sheet takes the left half, from top to bottom. */
   #left { right: auto; width: min(360px, 55vw); max-height: calc(100dvh - var(--top) - var(--foot) - 52px); }
@@ -330,6 +335,24 @@ button.link { padding: 0; border: 0; background: none; color: var(--accent-2); c
 
 /* The History panel (web/history.js). */
 .history-picks { display: flex; flex-direction: column; gap: 6px; margin-bottom: 8px; }
-#history-scrub { margin-bottom: 6px; }
-#history-scrub input { width: 100%; }
+.history-day { padding: 8px 6px 2px; font-size: 12px; font-weight: 600; color: var(--muted); text-transform: none; }
+#history-list .place { width: 100%; }
+#history-list .place.in-range { background: rgba(255, 210, 90, 0.09); }
+#history-list .place.at { box-shadow: inset 3px 0 0 #ff9f1c; }
+.place-icon { flex: none; width: 20px; text-align: center; }
+
+/* The timeline of a player's history, under the map (web/history.js). */
+#timeline { left: var(--gap); right: calc(2 * var(--gap) + 52px); bottom: var(--gap); padding: 6px 8px 4px; display: flex; flex-direction: column; gap: 2px; }
+.tl-head { display: flex; align-items: center; gap: 8px; min-height: 22px; font-size: 12.5px; white-space: nowrap; overflow: hidden; }
+#tl-who { font-weight: 600; }
+#tl-range { overflow: hidden; text-overflow: ellipsis; flex: 1; min-width: 0; }
+.tl-chip { border: 1px solid rgba(255, 159, 28, 0.6); background: rgba(255, 159, 28, 0.12); color: #ffc46b; border-radius: 99px; padding: 0 9px; font-size: 12px; line-height: 20px; cursor: pointer; }
+.tl-chip.on { background: #ff9f1c; color: #1a1306; border-color: #ff9f1c; }
+.tl-close { border: 0; background: none; color: var(--muted); font-size: 18px; line-height: 1; padding: 0 4px; cursor: pointer; }
+.tl-close:hover { color: var(--text); }
+#stage #tl-canvas { position: static; width: 100%; height: 78px; display: block; touch-action: none; cursor: grab; border-radius: 8px; }
+#tl-canvas:focus-visible { outline: 2px solid var(--accent-2); outline-offset: 1px; }
+body.timeline #readout { display: none; }
+body.timeline #nowhere { bottom: calc(var(--gap) + 124px); }
+@media (min-width: 701px) and (min-height: 501px) { body.timeline #left { max-height: calc(100% - 2 * var(--gap) - 136px); } }
 #history-mine { padding: 8px 6px 2px; font-size: 12px; color: var(--muted); }

@@ -84,16 +84,11 @@
       <div class="places-body">
         <div class="history-picks">
           <label class="select"><span class="visually-hidden">Player</span><select id="history-player"></select></label>
-          <label class="select"><span class="visually-hidden">Day</span><select id="history-day"></select></label>
         </div>
-        <div id="history-scrub" hidden>
-          <div class="slide-head"><label for="history-at">Time</label><span id="history-time" class="muted"></span></div>
-          <input type="range" id="history-at" min="0" max="0" step="1" value="0" autocomplete="off">
-        </div>
-        <div class="list-note muted" id="history-note">Where players who share their location went, by day (UTC).</div>
+        <div class="list-note muted" id="history-note">Where players who share their location went. Pick one, then choose a stretch of time on the timeline below the map.</div>
         <ul id="history-list"></ul>
         <div id="history-mine" hidden>
-          <button type="button" id="history-forget-day" class="link">Delete this day</button> ·
+          <button type="button" id="history-forget-days" class="link">Delete these days</button> ·
           <button type="button" id="history-forget-all" class="link">Delete all my history</button>
         </div>
       </div>
@@ -124,6 +119,16 @@
     <div id="cursor-biome"></div>
     <div id="cursor-sub" class="muted">Move over the map</div>
     <div id="scale"><span id="scale-bar"></span><span id="scale-text"></span></div>
+  </section>
+
+  <section class="panel" id="timeline" aria-label="Location history timeline" hidden>
+    <div class="tl-head">
+      <span id="tl-who"></span>
+      <span id="tl-range" class="muted"></span>
+      <button type="button" id="tl-live" class="tl-chip" hidden title="Follow the player as they play">Live</button>
+      <button type="button" id="tl-close" class="tl-close" aria-label="Close the history" title="Close">×</button>
+    </div>
+    <canvas id="tl-canvas" tabindex="0" aria-label="Timeline. Drag to move along it, scroll or pinch to zoom, drag the edges of the selection to change it, and use the arrow keys to step between events."></canvas>
   </section>
 
   <section class="panel" id="zoom" aria-label="Zoom">

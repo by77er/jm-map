@@ -7,6 +7,9 @@
 //!   event: biomes  data: {}          the biome index changed
 //!   event: player  data: {"id":"…","dimension":"minecraft:…","x":X,"y":Y,"z":Z,"yaw":DEGREES}
 //!                  where a player is now; or {"id":"…","gone":true} once it no longer counts
+//!   event: history data: {"name":"…","line":"P …"}   a line just recorded in a player's location
+//!                  history on the server shown, as history.rt stores it, so what is live and
+//!                  what is kept agree. History is public, so every stream gets every player's.
 //!
 //! Markers are for everybody, with the friend's name from the friends list. A player's marker goes out at most once a second, and
 //! only when it moved. A new stream gets all markers at once.
@@ -154,6 +157,8 @@ pub fn run(map: Map, areas: PathBuf, net: Arc<Net>, players: Arc<Players>, dir: 
     loop {
         clock::sleep(1000);
         let news = map.take_news();
+        // Taken while nobody watches too, so that nothing piles up.
+        let fresh = players.history.take_fresh();
         // Kept up to date while nobody watches, so that a new stream starts from what is so now.
         let now_markers = on_the_map(&players, &dir);
         let moved = players_changed(&players, &dir, &markers, &now_markers);
@@ -200,6 +205,19 @@ pub fn run(map: Map, areas: PathBuf, net: Arc<Net>, players: Arc<Players>, dir: 
         }
         seen = now;
         out.extend_from_slice(&moved);
+        if !fresh.is_empty() {
+            let friends = friends::list(&dir);
+            for (friend, _, line) in fresh.iter().filter(|f| f.1 == server) {
+                let Some(name) = name_of(&friends, friend.as_str()).filter(|n| !n.is_empty()) else {
+                    continue;
+                };
+                json::raw(&mut out, "event: history\ndata: {\"name\":");
+                json::quote(&mut out, name);
+                json::raw(&mut out, ",\"line\":");
+                json::quote(&mut out, line.as_str());
+                json::raw(&mut out, "}\n\n");
+            }
+        }
         if !out.is_empty() {
             net.order(Order::Event(out.clone(), out));
         }

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Tests the location history (src/history.rt): what is kept of players' positions, the breaks in
-their paths, reading it, deleting one's own, and deleting days older than HISTORY_DAYS, and only then.
+their paths, reading it, when they were online (periods.json), each line told live on /api/events,
+deleting one's own, and deleting days older than HISTORY_DAYS, and only then.
 
     dev/history_test.py BINARY
 
@@ -13,9 +14,11 @@ import os
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -59,6 +62,26 @@ def run(binary):
         def kinds(rows):
             return [r[0] if r[0] == "P" else "B:" + r[2] for r in rows]
 
+        # Every line recorded is told live, as the page's timeline grows from them.
+        told = []
+
+        def listen():
+            sock = socket.create_connection(("127.0.0.1", port))
+            sock.sendall(b"GET /api/events HTTP/1.1\r\nHost: test\r\n\r\n")
+            buf = b""
+            while True:
+                got = sock.recv(65536)
+                if not got:
+                    return
+                buf += got
+                while b"\n\n" in buf:
+                    one, buf = buf.split(b"\n\n", 1)
+                    if one.startswith(b"event: history"):
+                        told.append(json.loads(one.split(b"data: ", 1)[1]))
+
+        threading.Thread(target=listen, daemon=True).start()
+        time.sleep(1)
+
         today = time.strftime("%Y-%m-%d", time.gmtime())
         check("a position is taken", post(b"tester", "overworld", 0, 64, 0) == 204)
         code, text, a = get(b"/api/history")
@@ -85,6 +108,16 @@ def run(binary):
         check("breaks: teleport, dimension, died, offline", kinds(rows) == expected, kinds(rows))
         check("the place before a teleport is kept", rows[2][2:] == ["overworld", "21", "64", "0"] and rows[4][3] == "1000", rows)
         check("the Nether's place", rows[6][2:] == ["the_nether", "125", "64", "0"], rows)
+
+        time.sleep(1.5)
+        mine = [e["line"] for e in told if e.get("name") == "tester"]
+        check("each line is told live, as kept", mine == [" ".join(r) for r in rows], (mine, rows))
+        code, text, _ = get(b"/api/history/tester/periods.json")
+        periods = json.loads(text).get("periods", []) if code == 200 else []
+        first, last = int(rows[0][1]), int(rows[-1][1])
+        check("periods.json: online until offline, then again", code == 200 and len(periods) == 2 and periods[0][0] == first and periods[1][1] == last and periods[0][1] <= periods[1][0], periods)
+        code, _, _ = get(b"/api/history/nobody/periods.json")
+        check("periods of someone without a history is 404", code == 404)
 
         code, text, _ = get(b"/api/history/nobody/" + today.encode() + b".txt")
         check("someone without a history is 404", code == 404)

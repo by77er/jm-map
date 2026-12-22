@@ -17,9 +17,15 @@
 //!   teleport    a jump farther than anyone can travel: 64 blocks, or 60 a second
 //!
 //! The place just before a break is always kept, so each piece ends where it really ended. Lines
-//! wait in memory and are written about once a minute. History is kept for ever, unless HISTORY_DAYS
+//! wait in memory and are written about once a minute; each is also passed at once to the live
+//! updates (watch.rt), so open pages grow the path as it is recorded.
+//!
+//! When a player was online is also given whole, as periods (periods_json): the page draws its
+//! timeline from those without reading every day. History is kept for ever, unless HISTORY_DAYS
 //! says how many days to keep: then older days are deleted once a day.
 
+use std::collections::HashMap;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -43,6 +49,11 @@ const LATEST: i64 = 60_000;
 const JUMP: i64 = 64;
 const SPEED: i64 = 60;
 const DAY: i64 = 86_400_000;
+/// Places further apart in time than this, with no break between, are of different periods online:
+/// the server stopped, say. A place is kept at least once a minute.
+const GAP: i64 = 120_000;
+/// The most lines that wait to be told to the live updates.
+const MOST_FRESH: usize = 10_000;
 /// The most lines one friend's day may have waiting; more would only be a broken mod.
 const MOST_WAITING: usize = 4096;
 
@@ -56,6 +67,8 @@ struct Track {
     kept: Option<(i64, Place)>,
     /// Lines not yet written, each with its time.
     lines: Vec<(i64, String)>,
+    /// Lines not yet told to the live updates.
+    fresh: Vec<String>,
     written: i64,
 }
 
@@ -66,6 +79,8 @@ pub struct History {
     tidied: Mutex<i64>,
     /// How many days are kept; 0 for all.
     keep_days: i64,
+    /// The periods online in each day's file, as last read, with the file's time and size.
+    periods: Mutex<HashMap<PathBuf, ((i64, i64, u64), Vec<(i64, i64)>)>>,
 }
 
 /// The dimension as the file has it.
@@ -119,6 +134,9 @@ impl Track {
         }
         if self.lines.len() < MOST_WAITING {
             self.lines.push((at, place_line(at, p)));
+            if self.fresh.len() < MOST_FRESH {
+                self.fresh.push(place_line(at, p));
+            }
         }
         self.kept = Some((at, p.clone()));
     }
@@ -126,6 +144,9 @@ impl Track {
     fn breaks(&mut self, at: i64, why: &str) {
         if self.lines.len() < MOST_WAITING {
             self.lines.push((at, format!("B {} {}", at, why)));
+            if self.fresh.len() < MOST_FRESH {
+                self.fresh.push(format!("B {} {}", at, why));
+            }
         }
     }
 
@@ -171,7 +192,7 @@ fn write(dir: &Store, track: &mut Track, now: i64) {
 impl History {
     #[unconfined]
     pub fn new(keep_days: i64) -> History {
-        History { tracks: Mutex::new(Vec::new()), tidied: Mutex::new(0), keep_days }
+        History { tracks: Mutex::new(Vec::new()), tidied: Mutex::new(0), keep_days, periods: Mutex::new(HashMap::new()) }
     }
 
     /// Notes a position that came from a friend on a server.
@@ -181,7 +202,7 @@ impl History {
         let i = match tracks.iter().position(|t| t.friend.as_str() == friend) {
             Some(i) => i,
             None => {
-                tracks.push(Track { friend: String::from(friend), server: String::from(server), last: None, kept: None, lines: Vec::new(), written: now });
+                tracks.push(Track { friend: String::from(friend), server: String::from(server), last: None, kept: None, lines: Vec::new(), fresh: Vec::new(), written: now });
                 tracks.len().saturating_sub(1)
             }
         };
@@ -268,7 +289,7 @@ impl History {
                     write(dir, t, now);
                 }
             }
-            tracks.retain(|t| t.last.is_some() || !t.lines.is_empty());
+            tracks.retain(|t| t.last.is_some() || !t.lines.is_empty() || !t.fresh.is_empty());
         }
         let due = {
             let mut tidied = self.tidied.lock();
@@ -281,6 +302,17 @@ impl History {
         if due && self.keep_days > 0 {
             tidy(dir, now, self.keep_days);
         }
+    }
+
+    /// The lines recorded since this was last asked, for the live updates: (friend, server, line).
+    pub fn take_fresh(&self) -> Vec<(String, String, String)> {
+        let mut out = Vec::new();
+        for t in self.tracks.lock().iter_mut() {
+            for line in std::mem::take(&mut t.fresh) {
+                out.push((t.friend.clone(), t.server.clone(), line));
+            }
+        }
+        out
     }
 
     /// The lines of a friend's day that wait to be written.
@@ -392,6 +424,103 @@ pub fn day(dir: &Store, history: &History, server: &str, name: &str, day: &str) 
     }
     body.extend_from_slice(waiting.as_bytes());
     Some(body)
+}
+
+/// When a player was online, from the lines of a day: (first, last) of each run of places with no
+/// offline break and no gap over GAP between them.
+fn periods_of(text: &[u8]) -> Vec<(i64, i64)> {
+    let mut out = Vec::new();
+    let mut now: Option<(i64, i64)> = None;
+    for line in text.split(|&c| c == b'\n') {
+        let words: Vec<&[u8]> = line.split(|&c| c == b' ').filter(|w| !w.is_empty()).collect();
+        let at = words.get(1).and_then(|w| std::str::from_utf8(w).ok()).and_then(|w| w.parse::<i64>().ok());
+        let Some(at) = at else {
+            continue;
+        };
+        match (words.first().copied(), words.len()) {
+            (Some(b"P"), 6) => {
+                now = match now {
+                    Some((first, last)) if at.saturating_sub(last) <= GAP && at >= last => Some((first, at)),
+                    Some(done) => {
+                        out.push(done);
+                        Some((at, at))
+                    }
+                    None => Some((at, at)),
+                };
+            }
+            (Some(b"B"), 3) if words.get(2).copied() == Some(&b"offline"[..]) => {
+                if let Some(done) = now.take() {
+                    out.push(done);
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(done) = now {
+        out.push(done);
+    }
+    out
+}
+
+/// When a friend was online on a server, by their name, over all their days, as JSON:
+/// {"periods":[[first,last],…]}, in Unix milliseconds, oldest first. A period that goes over
+/// midnight (UTC) is in two, which the page joins.
+#[unconfined]
+pub fn periods_json(dir: &Store, history: &History, server: &str, name: &str) -> Option<Vec<u8>> {
+    let friend = friends::list(dir).into_iter().find(|f| f.name.eq_ignore_ascii_case(name) && !f.name.is_empty())?;
+    let at = folder(dir, server, friend.id.as_str());
+    let mut all: Vec<(i64, i64)> = Vec::new();
+    let mut days: Vec<String> = names(&at).into_iter().filter_map(|n| n.strip_suffix(".txt").filter(|d| is_day(d)).map(String::from)).collect();
+    let mut waiting: Vec<String> = Vec::new();
+    for t in history.tracks.lock().iter().filter(|t| t.friend == friend.id && t.server.as_str() == server) {
+        for l in t.lines.iter() {
+            let d = day_of(l.0);
+            if !waiting.contains(&d) {
+                waiting.push(d);
+            }
+        }
+    }
+    for d in waiting.iter() {
+        if !days.contains(d) {
+            days.push(d.clone());
+        }
+    }
+    days.sort();
+    let mut cache = history.periods.lock();
+    for d in days.iter() {
+        let file = at.join(format!("{}.txt", d).as_str());
+        let stamp = std::fs::metadata(&file).map(|m| (m.mtime(), m.mtime_nsec(), m.len())).unwrap_or((0, 0, 0));
+        if waiting.contains(d) {
+            // What waits isn't in the file yet: read it all afresh.
+            let mut body = std::fs::read(&file).unwrap_or(Vec::new());
+            body.extend_from_slice(history.waiting(friend.id.as_str(), server, d.as_str()).as_bytes());
+            all.extend(periods_of(&body));
+            continue;
+        }
+        if let Some((known, periods)) = cache.get(&file) {
+            if *known == stamp {
+                all.extend(periods.iter().copied());
+                continue;
+            }
+        }
+        let periods = periods_of(&std::fs::read(&file).unwrap_or(Vec::new()));
+        all.extend(periods.iter().copied());
+        if cache.len() > 50_000 {
+            cache.clear();
+        }
+        cache.insert(file, (stamp, periods));
+    }
+    let mut out = Vec::new();
+    json::raw(&mut out, "{\"periods\":[");
+    for (i, (first, last)) in all.iter().enumerate() {
+        json::raw(&mut out, if i == 0 { "[" } else { ",[" });
+        json::int(&mut out, *first);
+        json::raw(&mut out, ",");
+        json::int(&mut out, *last);
+        json::raw(&mut out, "]");
+    }
+    json::raw(&mut out, "]}\n");
+    Some(out)
 }
 
 /// Deletes a friend's history on every server: one day, or all of it.

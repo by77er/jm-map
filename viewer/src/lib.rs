@@ -700,20 +700,29 @@ fn place_dim(p: &Place) -> String {
     if p.over { format!("{} · ", p.dim.name()) } else { String::new() }
 }
 
-// A friend's path on one day, as web/history.js gives it: the pieces between breaks, with each
-// place as [time, x, z], and the marks where it broke.
+// A player's path over the range chosen on the timeline, as web/history.js gives it: the pieces
+// between breaks, each place as [time, x, z] and each piece with how strongly to draw it (older is
+// fainter), the marks where it broke, and where the playhead is.
 #[derive(Deserialize, Default)]
 struct Track {
     #[serde(default)]
     pieces: Vec<TrackPiece>,
     #[serde(default)]
     marks: Vec<TrackMark>,
+    #[serde(default)]
+    at: Option<TrackAt>,
 }
 
 #[derive(Deserialize)]
 struct TrackPiece {
     dim: String,
     pts: Vec<[f64; 3]>,
+    #[serde(default = "one")]
+    a: f64,
+}
+
+fn one() -> f64 {
+    1.0
 }
 
 #[derive(Deserialize)]
@@ -722,10 +731,46 @@ struct TrackMark {
     dim: String,
     x: f64,
     z: f64,
+    // When it happened, and what the player was about to do, such as "entering the Nether".
+    #[serde(default)]
+    t: Option<f64>,
+    #[serde(default)]
+    before: Option<String>,
+    // Words beside it, such as "in the End, 20 min".
+    #[serde(default)]
+    label: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct TrackAt {
+    dim: String,
+    x: f64,
+    z: f64,
+}
+
+// How to draw a path of one dimension on the map of another: Nether blocks are 8 Overworld ones. The
+// End has no such place.
+fn track_factor(here: Dim, there: Dim) -> Option<f64> {
+    match (here, there) {
+        (a, b) if a == b => Some(1.0),
+        (Dim::Overworld, Dim::Nether) => Some(8.0),
+        (Dim::Nether, Dim::Overworld) => Some(1.0 / 8.0),
+        _ => None,
+    }
+}
+
+// A time of day in the viewer's own time, to the minute.
+fn clock_time(t: f64) -> String {
+    let date = js_sys::Date::new(&JsValue::from_f64(t));
+    let options = js_sys::Object::new();
+    let _ = js_sys::Reflect::set(&options, &"hour".into(), &"numeric".into());
+    let _ = js_sys::Reflect::set(&options, &"minute".into(), &"2-digit".into());
+    date.to_locale_time_string_with_options("default", &options).into()
 }
 
 fn mark_glyph(kind: &str) -> &'static str {
     match kind {
+        "end" => "\u{1F30C}",
         "died" => "\u{1F480}",
         "teleport" => "\u{1F300}",
         "offline" => "\u{1F50C}",
@@ -837,6 +882,8 @@ struct App {
     // The path from the History panel, and how far along it the slider is, as a time.
     track: Track,
     track_at: f64,
+    // The place on the path that the pointer is over: on screen, its time and its dimension.
+    track_hover: Option<(f64, f64, f64, Dim)>,
 }
 
 fn window() -> web_sys::Window {
@@ -1714,10 +1761,12 @@ impl App {
         }
     }
 
-    // The path from the History panel, in the dimension on show: dim where it is still to come,
-    // bright up to the slider, a dot at the slider, and a badge where it broke.
+    // The path from the History panel. In the dimension on show it is solid: faint where it is still
+    // to come, bright up to the playhead. A trip to the other of the Overworld and the Nether is
+    // dashed, in another colour, where it would be here, so a journey reads as one line. Badges mark
+    // where it broke, and a dot the playhead.
     fn draw_track(&self) {
-        if self.track.pieces.is_empty() {
+        if self.track.pieces.is_empty() && self.track.at.is_none() {
             return;
         }
         let here = self.layers.get(self.current).map(|l| l.dim).unwrap_or(Dim::Overworld);
@@ -1726,17 +1775,28 @@ impl App {
         ctx.save();
         ctx.set_line_join("round");
         ctx.set_line_cap("round");
-        for (pass, color, width) in [(0, "rgba(10,12,18,0.6)", 6.0), (1, "rgba(255,210,90,0.45)", 3.0), (2, "#ffd25a", 3.0)] {
-            ctx.set_stroke_style_str(color);
-            ctx.set_line_width(width * d);
-            ctx.begin_path();
-            for piece in self.track.pieces.iter().filter(|p| dimension_of(&p.dim) == here) {
+        for piece in self.track.pieces.iter() {
+            let there = dimension_of(&piece.dim);
+            let Some(f) = track_factor(here, there) else { continue };
+            let other = there != here;
+            let dash = js_sys::Array::new();
+            if other {
+                dash.push(&JsValue::from_f64(6.0 * d));
+                dash.push(&JsValue::from_f64(5.0 * d));
+            }
+            let _ = ctx.set_line_dash(&dash);
+            ctx.set_global_alpha(piece.a.clamp(0.1, 1.0));
+            let (faint, bright) = if other { ("rgba(124,196,255,0.45)", "#7cc4ff") } else { ("rgba(255,210,90,0.45)", "#ffd25a") };
+            for (pass, color, width) in [(0, "rgba(10,12,18,0.6)", 6.0), (1, faint, 3.0), (2, bright, 3.0)] {
+                ctx.set_stroke_style_str(color);
+                ctx.set_line_width(width * d);
+                ctx.begin_path();
                 let mut first = true;
                 for p in &piece.pts {
                     if pass == 2 && p[0] > self.track_at {
                         break;
                     }
-                    let (sx, sy) = self.to_screen(p[1] + 0.5, p[2] + 0.5);
+                    let (sx, sy) = self.to_screen((p[1] + 0.5) * f, (p[2] + 0.5) * f);
                     if first {
                         ctx.move_to(sx, sy);
                         // A piece of one place still shows, as a dot.
@@ -1746,11 +1806,12 @@ impl App {
                         ctx.line_to(sx, sy);
                     }
                 }
+                ctx.stroke();
             }
-            ctx.stroke();
         }
+        ctx.set_global_alpha(1.0);
+        let _ = ctx.set_line_dash(&js_sys::Array::new());
         ctx.set_font(&format!("{}px system-ui, sans-serif", (13.0 * d).round()));
-        ctx.set_text_align("center");
         ctx.set_text_baseline("middle");
         for m in self.track.marks.iter().filter(|m| dimension_of(&m.dim) == here) {
             let (sx, sy) = self.to_screen(m.x + 0.5, m.z + 0.5);
@@ -1760,19 +1821,22 @@ impl App {
             ctx.set_fill_style_str("rgba(16,18,25,0.9)");
             ctx.fill();
             shadow(ctx, false, d);
+            ctx.set_text_align("center");
             ctx.set_fill_style_str("#f3f5fa");
             let _ = ctx.fill_text(mark_glyph(&m.kind), sx, sy + 1.0 * d);
-        }
-        // Where the slider is: the last place at or before its time.
-        let mut at: Option<(Dim, f64, f64, f64)> = None;
-        for piece in &self.track.pieces {
-            for p in &piece.pts {
-                if p[0] <= self.track_at && at.map(|a| p[0] >= a.1).unwrap_or(true) {
-                    at = Some((dimension_of(&piece.dim), p[0], p[1], p[2]));
-                }
+            if let Some(label) = m.label.as_deref().filter(|l| !l.is_empty()) {
+                ctx.set_text_align("left");
+                let w = ctx.measure_text(label).map(|m| m.width()).unwrap_or(0.0);
+                ctx.set_fill_style_str("rgba(16,18,25,0.85)");
+                ctx.fill_rect(sx + 14.0 * d, sy - 10.0 * d, w + 12.0 * d, 20.0 * d);
+                ctx.set_fill_style_str("#f3f5fa");
+                let _ = ctx.fill_text(label, sx + 20.0 * d, sy + 1.0 * d);
             }
         }
-        if let Some((_, _, x, z)) = at.filter(|a| a.0 == here && self.track_at.is_finite()) {
+        ctx.set_text_align("center");
+        // The playhead, where web/history.js worked out the player was then.
+        let at = self.track.at.as_ref().and_then(|a| track_factor(here, dimension_of(&a.dim)).map(|f| (a.x * f, a.z * f)));
+        if let Some((x, z)) = at {
             let (sx, sy) = self.to_screen(x + 0.5, z + 0.5);
             shadow(ctx, true, d);
             ctx.begin_path();
@@ -1785,7 +1849,76 @@ impl App {
             ctx.set_fill_style_str("#ff9f1c");
             ctx.fill();
         }
+        if let Some((sx, sy, t, dim)) = self.track_hover {
+            let mut text = clock_time(t);
+            // What happened next, if soon.
+            let next = self.track.marks.iter().filter_map(|m| Some((m.t?, m.before.as_deref()?))).filter(|(mt, _)| *mt >= t && *mt - t <= 15.0 * 60_000.0).min_by(|a, b| a.0.total_cmp(&b.0));
+            if let Some((mt, before)) = next {
+                let minutes = ((mt - t) / 60_000.0).round();
+                if minutes < 1.0 {
+                    text.push_str(&format!(" \u{b7} just before {}", before));
+                } else {
+                    text.push_str(&format!(" \u{b7} {} min before {}", minutes, before));
+                }
+            }
+            if dim != here {
+                text.push_str(&format!(" \u{b7} {}", dim.name()));
+            }
+            ctx.set_text_align("left");
+            let w = ctx.measure_text(&text).map(|m| m.width()).unwrap_or(0.0);
+            let (bx, by) = (sx + 12.0 * d, sy - 30.0 * d);
+            shadow(ctx, true, d);
+            ctx.set_fill_style_str("rgba(16,18,25,0.92)");
+            ctx.fill_rect(bx, by, w + 16.0 * d, 22.0 * d);
+            shadow(ctx, false, d);
+            ctx.set_fill_style_str("#f3f5fa");
+            let _ = ctx.fill_text(&text, bx + 8.0 * d, by + 11.5 * d);
+            ctx.begin_path();
+            let _ = ctx.arc(sx, sy, 4.0 * d, 0.0, TAU);
+            ctx.set_fill_style_str("#f3f5fa");
+            ctx.fill();
+        }
         ctx.restore();
+    }
+
+    // The place on the drawn path nearest a screen point, if it is close: on screen, the time there
+    // (between two places, in proportion) and its dimension. Where the path crosses itself, the time
+    // nearest the playhead wins.
+    fn track_hit(&self, sx: f64, sy: f64) -> Option<(f64, f64, f64, Dim)> {
+        let here = self.layers.get(self.current).map(|l| l.dim).unwrap_or(Dim::Overworld);
+        let reach = 14.0 * dpr();
+        let mut best: Option<(f64, f64, (f64, f64, f64, Dim))> = None;
+        for piece in self.track.pieces.iter() {
+            let there = dimension_of(&piece.dim);
+            let Some(f) = track_factor(here, there) else { continue };
+            let screen: Vec<(f64, f64, f64)> = piece.pts.iter().map(|p| {
+                let (x, y) = self.to_screen((p[1] + 0.5) * f, (p[2] + 0.5) * f);
+                (x, y, p[0])
+            }).collect();
+            for k in 0..screen.len() {
+                let a = screen[k];
+                let b = screen.get(k + 1).copied().unwrap_or(a);
+                let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+                let len = dx * dx + dy * dy;
+                let u = if len > 0.0 { (((sx - a.0) * dx + (sy - a.1) * dy) / len).clamp(0.0, 1.0) } else { 0.0 };
+                let (px, py) = (a.0 + u * dx, a.1 + u * dy);
+                let dist = ((px - sx).powi(2) + (py - sy).powi(2)).sqrt();
+                if dist > reach {
+                    continue;
+                }
+                let t = a.2 + u * (b.2 - a.2);
+                let off = if self.track_at.is_finite() { (t - self.track_at).abs() } else { 0.0 };
+                let better = match best {
+                    None => true,
+                    // Within a couple of pixels, the nearer time wins.
+                    Some((bd, bo, _)) => dist + 2.0 * dpr() < bd || (dist < bd + 2.0 * dpr() && off < bo),
+                };
+                if better {
+                    best = Some((dist, off, (px, py, t, there)));
+                }
+            }
+        }
+        best.map(|b| b.2)
     }
 
     // Players' markers in the dimension on show: a dot with a point for the way they face, and the
@@ -2280,11 +2413,29 @@ impl App {
 
     fn hover(&mut self, sx: f64, sy: f64) {
         let hit = self.hit(sx, sy);
+        let on_track = if hit.is_none() { self.track_hit(sx, sy) } else { None };
+        if on_track.is_some() || self.track_hover.is_some() {
+            self.track_hover = on_track;
+            self.dirty = true;
+        }
         if hit != self.hovered {
             self.hovered = hit;
             self.dirty = true;
-            let _ = self.canvas.style().set_property("cursor", if hit.is_some() { "pointer" } else { "" });
         }
+        let _ = self.canvas.style().set_property("cursor", if hit.is_some() || on_track.is_some() { "pointer" } else { "" });
+    }
+
+    // A click or tap on the path moves the History panel's playhead there.
+    fn seek_track(&mut self, sx: f64, sy: f64) -> bool {
+        let Some(found) = self.track_hit(sx, sy) else { return false };
+        self.track_hover = Some(found);
+        self.dirty = true;
+        let el: Element = element("overlay");
+        let _ = el.set_attribute("data-track-seek", &found.2.to_string());
+        if let Ok(event) = web_sys::Event::new("track-seek") {
+            let _ = el.dispatch_event(&event);
+        }
+        true
     }
 
     fn show_cursor(&mut self, me: &Rc<RefCell<App>>, sx: f64, sy: f64) {
@@ -3110,6 +3261,7 @@ pub async fn start() -> Result<(), JsValue> {
         loading_shown: false,
         track: Track::default(),
         track_at: f64::INFINITY,
+        track_hover: None,
     }));
     let few = app.borrow().few();
     for key in few {
@@ -3207,7 +3359,9 @@ pub async fn start() -> Result<(), JsValue> {
             if was == 1 && a.pointers.is_empty() && a.moved < CLICK_SLOP * d && e.type_() == "pointerup" {
                 let (sx, sy) = (e.offset_x() as f64 * d, e.offset_y() as f64 * d);
                 let hit = a.hit(sx, sy);
-                a.select(hit);
+                if hit.is_some() || !a.seek_track(sx, sy) {
+                    a.select(hit);
+                }
             }
             if !a.pointers.is_empty() {
                 a.moved = f64::INFINITY;
@@ -3218,8 +3372,9 @@ pub async fn start() -> Result<(), JsValue> {
         let app = app.clone();
         listen(target, "pointerleave", true, move |_: PointerEvent| {
             let mut a = app.borrow_mut();
-            if a.pointers.is_empty() && a.hovered.is_some() {
+            if a.pointers.is_empty() && (a.hovered.is_some() || a.track_hover.is_some()) {
                 a.hovered = None;
+                a.track_hover = None;
                 a.dirty = true;
             }
         });
@@ -3614,6 +3769,17 @@ fn listen_live(app: &Rc<RefCell<App>>) {
     };
     let _ = source.add_event_listener_with_callback("tile", on_tile.as_ref().unchecked_ref());
     on_tile.forget();
+    // A line just recorded in someone's location history: web/history.js takes it from the overlay.
+    let on_history = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |e: web_sys::MessageEvent| {
+        let Some(text) = e.data().as_string() else { return };
+        let el: Element = element("overlay");
+        let _ = el.set_attribute("data-history", &text);
+        if let Ok(event) = web_sys::Event::new("history") {
+            let _ = el.dispatch_event(&event);
+        }
+    });
+    let _ = source.add_event_listener_with_callback("history", on_history.as_ref().unchecked_ref());
+    on_history.forget();
     let on_biomes = {
         let app = app.clone();
         Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |_: web_sys::MessageEvent| {

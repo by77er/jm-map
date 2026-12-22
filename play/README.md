@@ -86,10 +86,15 @@ last. `jm-map players list` shows who is where.
 
 Where they went is kept as a location history, a small file a day for each friend in
 `land/CODE/history`, and kept for ever, unless `HISTORY_DAYS` in the server's environment
-says how many days to keep. Anyone can see it in the History panel: a player and a day,
-their path with a slider, and a list of where they stayed, died, teleported, changed dimension and
-went offline. A friend signed in on the page can delete their own, a day or all of it. Removing a
-friend with `--erase` deletes theirs too.
+says how many days to keep. Anyone can see it in the History panel. Pick a player, and a
+timeline under the map shows when they played: zoomed out a bar a day, nearer each login, with
+the time offline squeezed between. Choose any stretch of it with its two handles, across as many
+logins as you like, and move the playhead freely; the map draws the path of that stretch, older
+parts fainter, with Nether parts dashed where they would be in the Overworld (and the other way
+round). The panel lists its stops and trips: where they stayed, travelled, died, teleported,
+changed dimension, left and joined. While the player plays, the timeline grows live (`Live`
+follows them). A friend signed in on the page can delete their own, the days chosen or all of it.
+Removing a friend with `--erase` deletes theirs too.
 
 So a friend's name on the list should be their Minecraft name. `play/faces.py` fetches the faces
 from Mojang into `faces` in the folder below; the map never sends visitors there. `always-on.sh`
