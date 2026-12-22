@@ -44,6 +44,9 @@ const MOST_AT_ONCE: usize = 4;
 const VERSIONS: [&str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"];
 /// The caps.
 const MOST_SIDE: i64 = 1024;
+/// The widest find's gap, and how much work grouping may take (matches x (2 gap + 1)^2).
+const MOST_GAP: i64 = 32;
+const MOST_GAP_WORK: i64 = 60_000_000;
 const MOST_RADIUS: i64 = 2048;
 const MOST_POINTS: usize = 64;
 const MOST_CELLS: i64 = 1024;
@@ -404,8 +407,8 @@ fn column_json(out: &mut Vec<u8>, layer: Place, s: &land::Spot, now: i64) {
 const INSTRUCTIONS: &str = "A shared Minecraft map of one Realm, built only from what friends' mods saw while they played. It is 2.5D: for each explored block column it keeps the top block, its height, the ground height (ignoring trees), any water or lava and its depth, the biome, the block light and when it was last seen; for the surface, and for 16-block cave bands (caves:<Y>) where players walked underground (flood-filled up to 48 blocks around them). It has only explored land and only the newest look at each column: no seed, nothing predicted, no entities, containers or sign text, no history of changes. Coordinates are block x (east) and z (south) in the named dimension; Nether coordinates are the Nether's own (Overworld ÷ 8). Times are UTC. Start with `read` and no arguments to see what exists. Ores and structures that players uncovered are in the data like any block. Location history is public by the owner's choice.";
 
 const TOOLS: &str = r#"[
-{"name":"read","title":"Read the map","description":"What the map knows at points, along a line, or over a box, in one dimension. With no arguments: an overview (dimensions, explored bounds, cave bands, waypoints, who is online, how fresh it is). Points (up to 64) give each layer's column: top block, height, ground height (ignoring trees), fluid and depth, biome, block light, and when it was last seen. A line (from/to, up to 1024 blocks) gives heights along it, as a vertical cut through what is known. A box (up to 1024 x 1024 blocks, as box or x/z/size) gives a grid of cells (cell = 1..256 blocks, at most 1024 cells) with min/mean/max height, ground range (flatness), the top blocks, water and lava share, the main biome, the share explored, and the oldest and newest seen times; with since, the share seen again since then. Data is 2.5D and only what players saw: an unexplored column is reported as such, never guessed.","inputSchema":{"type":"object","properties":{"dimension":{"type":"string","enum":["overworld","the_nether","the_end"]},"points":{"type":"array","items":{"type":"array","items":{"type":"integer"},"minItems":2,"maxItems":2},"description":"[[x, z], ...], up to 64"},"x":{"type":"integer"},"z":{"type":"integer"},"size":{"type":"integer","description":"With x/z: the side of a box centred there"},"from":{"type":"array","items":{"type":"integer"},"description":"[x, z]: start of a line"},"to":{"type":"array","items":{"type":"integer"},"description":"[x, z]: end of a line"},"box":{"type":"array","items":{"type":"integer"},"minItems":4,"maxItems":4,"description":"[x1, z1, x2, z2], corners included"},"layer":{"type":"string","description":"surface, caves (every band), caves:<Y> (the band holding Y), all, or a comma list. Default: all for points, surface otherwise"},"cell":{"type":"integer","description":"Cell side in blocks for a box: 1, 2, 4, 8, 16 (a chunk), 32, 64, 128 or 256"},"since":{"description":"For a box: a time (ISO such as 2026-12-22T18:00Z, Unix ms, or 24h/7d ago) to count what was seen again since"}}},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
-{"name":"find","title":"Find on the map","description":"Search around a point (radius up to 2048 blocks) for blocks, biomes, fluid, or waypoints, nearest first. Blocks take ids without minecraft:, * wildcards (prismarine*, *_bed) and tags (#logs, #leaves, #ores, #beds, #portal, #village). Matches are grouped into clusters (columns within 2 blocks): centre, extent, count, heights, the blocks in it, distance and compass bearing from the point. Use min_cluster to find structures (an ocean monument is hundreds of prismarine columns; a village has bells, paths and beds). Biomes give patches (4-block cells). fluid alone finds lava or water, e.g. lava near a planned Nether portal (use the caves bands). waypoint searches waypoint names (any dimension when no point is given). Only what players saw: an ore or structure is only here if someone saw its top; 'none found' means none seen, not none there.","inputSchema":{"type":"object","properties":{"dimension":{"type":"string","enum":["overworld","the_nether","the_end"]},"x":{"type":"integer"},"z":{"type":"integer"},"near_player":{"type":"string","description":"Use this player's live position as the point"},"radius":{"type":"integer","description":"Blocks, up to 2048; default 256"},"blocks":{"type":"array","items":{"type":"string"}},"biomes":{"type":"array","items":{"type":"string"}},"fluid":{"type":"string","enum":["lava","water"]},"waypoint":{"type":"string","description":"Part of a waypoint's name"},"layer":{"type":"string","description":"surface, caves, caves:<Y>, all. Default: surface for biomes, all otherwise"},"y_min":{"type":"integer"},"y_max":{"type":"integer"},"min_cluster":{"type":"integer","description":"Columns a cluster needs; default 1"},"limit":{"type":"integer","description":"Clusters to give, up to 50; default 10"}}},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
+{"name":"read","title":"Read the map","description":"What the map knows at points, along a line, or over a box, in one dimension. With no arguments: an overview (dimensions, explored bounds, cave bands, waypoints, who is online, how fresh it is). Points (up to 64) give each layer's column: top block, height, ground height (ignoring trees), fluid and depth, biome, block light, and when it was last seen. A line (from/to, up to 1024 blocks) gives heights along it, as a vertical cut through what is known. A box (up to 1024 x 1024 blocks, as box or x/z/size) gives a grid of cells (cell = 1..256 blocks, at most 1024 cells) with min/mean/max height, ground range (flatness), the top blocks, water and lava share, the main biome, the share explored, and the oldest and newest seen times; with since, the share seen again since then; with flattest, the flattest squares that are fully explored and dry (for a build site). Data is 2.5D and only what players saw: an unexplored column is reported as such, never guessed.","inputSchema":{"type":"object","properties":{"dimension":{"type":"string","enum":["overworld","the_nether","the_end"]},"points":{"type":"array","items":{"type":"array","items":{"type":"integer"},"minItems":2,"maxItems":2},"description":"[[x, z], ...], up to 64"},"x":{"type":"integer"},"z":{"type":"integer"},"size":{"type":"integer","description":"With x/z: the side of a box centred there"},"from":{"type":"array","items":{"type":"integer"},"description":"[x, z]: start of a line"},"to":{"type":"array","items":{"type":"integer"},"description":"[x, z]: end of a line"},"box":{"type":"array","items":{"type":"integer"},"minItems":4,"maxItems":4,"description":"[x1, z1, x2, z2], corners included"},"layer":{"type":"string","description":"surface, caves (every band), caves:<Y> (the band holding Y), all, or a comma list. Default: all for points, surface otherwise"},"cell":{"type":"integer","description":"Cell side in blocks for a box: 1, 2, 4, 8, 16 (a chunk), 32, 64, 128 or 256"},"since":{"description":"For a box: a time (ISO such as 2026-12-22T18:00Z, Unix ms, or 24h/7d ago) to count what was seen again since"},"flattest":{"type":"object","properties":{"window":{"type":"integer"},"count":{"type":"integer"}},"description":"For a box: the count (1 to 10, default 5) flattest squares of side window (8 to 256 blocks, rounded down to a multiple of 8; default 64) that are fully explored with no water or lava, ranked by ground range (ignoring trees), not overlapping"}}},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
+{"name":"find","title":"Find on the map","description":"Search around a point (radius up to 2048 blocks) for blocks, biomes, fluid, or waypoints, nearest first. Blocks take ids without minecraft:, * wildcards (prismarine*, *_bed) and tags (#logs, #leaves, #ores, #beds, #portal, #village). Matches are grouped into clusters (columns within gap blocks of each other, default 2; use gap 16 to 32 to get a whole village or monument as one cluster): centre, extent, count, heights, the blocks in it, distance and compass bearing from the point. Use min_cluster to find structures (an ocean monument is hundreds of prismarine columns; a village has bells, paths and beds). Biomes give patches (4-block cells). height is the block under any fluid; clusters with fluid also give fluid_surface (the Y range of its top) and max_fluid_depth. fluid alone finds lava or water, e.g. lava near a planned Nether portal (use the caves bands). waypoint searches waypoint names (any dimension when no point is given). Only what players saw: an ore or structure is only here if someone saw its top; 'none found' means none seen, not none there.","inputSchema":{"type":"object","properties":{"dimension":{"type":"string","enum":["overworld","the_nether","the_end"]},"x":{"type":"integer"},"z":{"type":"integer"},"near_player":{"type":"string","description":"Use this player's live position as the point"},"radius":{"type":"integer","description":"Blocks, up to 2048; default 256"},"blocks":{"type":"array","items":{"type":"string"}},"biomes":{"type":"array","items":{"type":"string"}},"fluid":{"type":"string","enum":["lava","water"]},"waypoint":{"type":"string","description":"Part of a waypoint's name"},"layer":{"type":"string","description":"surface, caves, caves:<Y>, all. Default: surface for biomes, all otherwise"},"y_min":{"type":"integer"},"y_max":{"type":"integer"},"gap":{"type":"integer","description":"Blocks between matches that still join one cluster, 1 to 32; default 2"},"min_cluster":{"type":"integer","description":"Columns a cluster needs; default 1"},"limit":{"type":"integer","description":"Clusters to give, up to 50; default 10"}}},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
 {"name":"render","title":"Render a map picture","description":"A PNG of part of the map, as the website draws it, with a labelled coordinate grid (x along the top, z down the left; north is up). Give a centre and size (or a box), up to 1024 x 1024 blocks; the picture is at most 2048 px a side. Layers: surface (day), night, topo (height colours), biomes, or caves:<Y>. Overlays: waypoints (on by default), live players, a player's history path over a time range, and highlights: your own points with labels, such as results of find or a computed portal target. Black is unexplored.","inputSchema":{"type":"object","properties":{"dimension":{"type":"string","enum":["overworld","the_nether","the_end"]},"x":{"type":"integer"},"z":{"type":"integer"},"size":{"type":"integer","description":"Side in blocks, default 256, up to 1024"},"box":{"type":"array","items":{"type":"integer"},"minItems":4,"maxItems":4},"layer":{"type":"string","description":"surface, night, topo, biomes, or caves:<Y>"},"scale":{"type":"integer","description":"Pixels per block, 1 to 16; default fits about 1024 px"},"grid":{"type":"boolean"},"waypoints":{"type":"boolean"},"players":{"type":"boolean"},"path":{"type":"object","properties":{"player":{"type":"string"},"from":{},"to":{}},"description":"Draw where a player went: from/to as times (default the last 24h)"},"highlights":{"type":"array","items":{"type":"object","properties":{"x":{"type":"integer"},"z":{"type":"integer"},"label":{"type":"string"},"color":{"type":"string","description":"rrggbb"}},"required":["x","z"]}}}},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
 {"name":"people","title":"People and their history","description":"Players and where they went. With no arguments, or live: true: who is online now and shares their location, with position and nearest waypoint. With players and/or a time range (from/to: ISO UTC, Unix ms, or 24h/7d ago; default the last 24 hours, at most 31 days): per player, times online, events (joined, left, death, portal with both sides, teleport), stops (stayed 3+ minutes), distance travelled per dimension, and the most-visited places; detail full lists everything. With events: only those kinds, across all players (e.g. who went through a portal to the_end). With box and dimension: who was inside that area and when (visits). History is public by the map owner's choice; only friends who share their location have one.","inputSchema":{"type":"object","properties":{"live":{"type":"boolean"},"players":{"type":"array","items":{"type":"string"}},"from":{},"to":{},"events":{"type":"array","items":{"type":"string","enum":["joined","left","death","portal","teleport"]}},"dimension":{"type":"string","enum":["overworld","the_nether","the_end"]},"box":{"type":"array","items":{"type":"integer"},"minItems":4,"maxItems":4},"detail":{"type":"string","enum":["summary","full"]}}},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
 {"name":"mark","title":"Add, change or delete a waypoint","description":"Changes the map's shared waypoints, which everyone sees. Needs the player's sign-in: connect with the header Authorization: Bearer <secret of a sign-in link from the mod>. add takes name, dimension, x, z, and optional y and color (rrggbb); edit takes id and the same; delete takes id. Find ids with find (waypoint) or read.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["add","edit","delete"]},"id":{"type":"string"},"name":{"type":"string"},"dimension":{"type":"string","enum":["overworld","the_nether","the_end"]},"x":{"type":"integer"},"y":{"type":"integer"},"z":{"type":"integer"},"color":{"type":"string"}},"required":["action"]},"annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":false,"openWorldHint":false}}
@@ -507,7 +510,20 @@ fn tool_read(ctx: &Ctx, args: &Value, now: i64) -> Result<Given, String> {
             Some(v) => Some(time_of(v, now)?),
             None => None,
         };
+        let flat = match args.get("flattest") {
+            None => None,
+            Some(f) => {
+                let window = num(f, "window").unwrap_or(64);
+                if !(8..=256).contains(&window) {
+                    return Err(format!("A flattest window is 8 to 256 blocks, not {}.", window));
+                }
+                Some((window, num(f, "count").unwrap_or(5).clamp(1, 10)))
+            }
+        };
         area(&mut out, &mut land, layer, (x0, z0, w, h), num(args, "cell"), since, now)?;
+        if let Some((window, count)) = flat {
+            flattest(&mut out, &mut land, layer, (x0, z0, w, h), window, count)?;
+        }
     } else if let (Some(from), Some(to)) = (args.get("from").and_then(pair), args.get("to").and_then(pair)) {
         let layers = layers_of(text(args, "layer"), "surface", &land)?;
         let length = distance(to.0.saturating_sub(from.0), to.1.saturating_sub(from.1));
@@ -597,6 +613,123 @@ fn count(list: &mut Vec<(String, u32)>, name: &str) {
         Some(entry) => entry.1 = entry.1.saturating_add(1),
         None => list.push((String::from(name), 1)),
     }
+}
+
+/// The flattest squares of a box that are fully explored and without water or lava, by the range of
+/// their ground height. A square is 8 x 8 tiles of window / 8 blocks, so window rounds down to a
+/// multiple of 8; the best ones that don't overlap are given.
+#[unconfined]
+fn flattest(out: &mut Vec<u8>, land: &mut Land, layer: Place, (x0, z0, w, h): (i64, i64, i64, i64), window: i64, count: i64) -> Result<(), String> {
+    let t = (window / 8).max(1);
+    let side = t.saturating_mul(8);
+    if side > w || side > h {
+        return Err(format!("A window of {} blocks doesn't fit in a {} x {} box.", side, w, h));
+    }
+    let (tw, th) = (w.checked_div(t).unwrap_or(0), h.checked_div(t).unwrap_or(0));
+    let tiles = usize::try_from(tw.saturating_mul(th)).unwrap_or(0);
+    let mut lo = vec![i16::MAX; tiles];
+    let mut hi = vec![i16::MIN; tiles];
+    let mut bad = vec![false; tiles];
+    let mut z = 0i64;
+    while z < th.saturating_mul(t) {
+        let row = z.checked_div(t).unwrap_or(0).saturating_mul(tw);
+        let mut x = 0i64;
+        while x < tw.saturating_mul(t) {
+            let ti = usize::try_from(row.saturating_add(x.checked_div(t).unwrap_or(0))).unwrap_or(usize::MAX);
+            let (rx, rz, chunk, at) = land::locate(x0.saturating_add(x), z0.saturating_add(z));
+            let col = land.region(layer, rx, rz).and_then(|sheet| land::column_of(sheet, chunk, at));
+            match col {
+                Some(col) if col.fluid == 0 => {
+                    if let Some(v) = lo.get_mut(ti) {
+                        *v = (*v).min(col.ground);
+                    }
+                    if let Some(v) = hi.get_mut(ti) {
+                        *v = (*v).max(col.ground);
+                    }
+                }
+                _ => {
+                    if let Some(v) = bad.get_mut(ti) {
+                        *v = true;
+                    }
+                }
+            }
+            x = x.saturating_add(1);
+        }
+        z = z.saturating_add(1);
+    }
+    // Each square's ground range, or -1 when it has an unexplored or wet column.
+    let (ww, wh) = (tw.saturating_sub(7), th.saturating_sub(7));
+    let mut range: Vec<(i32, i16, i16)> = Vec::new();
+    for j in 0..wh {
+        for i in 0..ww {
+            let (mut a, mut b, mut ok) = (i16::MAX, i16::MIN, true);
+            for dj in 0..8i64 {
+                for di in 0..8i64 {
+                    let ti = usize::try_from(j.saturating_add(dj).saturating_mul(tw).saturating_add(i.saturating_add(di))).unwrap_or(usize::MAX);
+                    if bad.get(ti).copied().unwrap_or(true) {
+                        ok = false;
+                        break;
+                    }
+                    a = a.min(lo.get(ti).copied().unwrap_or(i16::MAX));
+                    b = b.max(hi.get(ti).copied().unwrap_or(i16::MIN));
+                }
+                if !ok {
+                    break;
+                }
+            }
+            range.push(if ok { (i32::from(b).saturating_sub(i32::from(a)), a, b) } else { (-1, 0, 0) });
+        }
+    }
+    // The best first, then the nearest to the box's centre; none overlapping one already given.
+    let (mi, mj) = (ww / 2, wh / 2);
+    let mut picked: Vec<(i64, i64)> = Vec::new();
+    open(out, "flattest", "[");
+    while i64::try_from(picked.len()).unwrap_or(i64::MAX) < count {
+        let mut best: Option<(i32, i64, i64, i64, i16, i16)> = None;
+        for j in 0..wh {
+            for i in 0..ww {
+                let wi = usize::try_from(j.saturating_mul(ww).saturating_add(i)).unwrap_or(usize::MAX);
+                let Some(&(r, a, b)) = range.get(wi) else {
+                    continue;
+                };
+                if r < 0 || picked.iter().any(|&(pi, pj)| pi.abs_diff(i) < 8 && pj.abs_diff(j) < 8) {
+                    continue;
+                }
+                let (di, dj) = (i.saturating_sub(mi), j.saturating_sub(mj));
+                let d = di.saturating_mul(di).saturating_add(dj.saturating_mul(dj));
+                if best.map_or(true, |o| (r, d) < (o.0, o.1)) {
+                    best = Some((r, d, i, j, a, b));
+                }
+            }
+        }
+        let Some((r, _, i, j, a, b)) = best else {
+            break;
+        };
+        picked.push((i, j));
+        let (bx, bz) = (x0.saturating_add(i.saturating_mul(t)), z0.saturating_add(j.saturating_mul(t)));
+        open_item(out);
+        open(out, "box", "[");
+        for v in [bx, bz, bx.saturating_add(side).saturating_sub(1), bz.saturating_add(side).saturating_sub(1)] {
+            item_i(out, v);
+        }
+        out.push(b']');
+        open(out, "centre", "[");
+        item_i(out, bx.saturating_add(side / 2));
+        item_i(out, bz.saturating_add(side / 2));
+        out.push(b']');
+        open(out, "ground", "[");
+        item_i(out, i64::from(a));
+        item_i(out, i64::from(b));
+        out.push(b']');
+        ki(out, "ground_range", i64::from(r));
+        out.push(b'}');
+    }
+    out.push(b']');
+    ki(out, "flattest_window", side);
+    if picked.is_empty() {
+        ks(out, "flattest_note", "No square of that size here is fully explored and free of water and lava.");
+    }
+    Ok(())
 }
 
 #[unconfined]
@@ -876,6 +1009,9 @@ struct Hit {
     block: usize,
     biome: usize,
     time: i64,
+    fluid: u8,
+    /// The fluid's top is at h + depth.
+    depth: i64,
 }
 
 #[unconfined]
@@ -956,14 +1092,22 @@ fn tool_find(ctx: &Ctx, args: &Value, now: i64) -> Result<Given, String> {
     let (y_min, y_max) = (num(args, "y_min").unwrap_or(i64::MIN), num(args, "y_max").unwrap_or(i64::MAX));
     let min_cluster = usize::try_from(num(args, "min_cluster").unwrap_or(1).max(1)).unwrap_or(1);
     let limit = usize::try_from(num(args, "limit").unwrap_or(10).clamp(1, 50)).unwrap_or(10);
+    let gap = num(args, "gap").unwrap_or(2);
+    if !(1..=MOST_GAP).contains(&gap) {
+        return Err(format!("gap is 1 to {} blocks, not {}.", MOST_GAP, gap));
+    }
     // Biomes alone go by their 4-block cells.
     let step: i64 = if blocks.is_empty() && fluid == 0 { 4 } else { 1 };
+    // How many steps apart two hits may be and still join; biomes join within 2 cells at least.
+    let reach: i64 = if step > 1 { (gap.saturating_add(3) / 4).max(2) } else { gap };
+    let side = reach.saturating_mul(2).saturating_add(1);
     ks(&mut out, "dimension", land::folder_of(dimension));
     open(&mut out, "around", "[");
     item_i(&mut out, cx);
     item_i(&mut out, cz);
     out.push(b']');
     ki(&mut out, "radius", radius);
+    ki(&mut out, "gap", gap);
     let r2 = radius.saturating_mul(radius);
     let mut names: Vec<String> = Vec::new();
     let mut ids: HashMap<String, usize> = HashMap::new();
@@ -1029,7 +1173,7 @@ fn tool_find(ctx: &Ctx, args: &Value, now: i64) -> Result<Given, String> {
                                     cut = true;
                                     break;
                                 }
-                                hits.push(Hit { x, z, h, block: block_ids.get(b).copied().unwrap_or(0), biome: biome_ids.get(bi).copied().unwrap_or(0), time: col.time });
+                                hits.push(Hit { x, z, h, block: block_ids.get(b).copied().unwrap_or(0), biome: biome_ids.get(bi).copied().unwrap_or(0), time: col.time, fluid: col.fluid, depth: i64::from(col.depth) });
                             }
                         }
                     }
@@ -1039,7 +1183,10 @@ fn tool_find(ctx: &Ctx, args: &Value, now: i64) -> Result<Given, String> {
             rz = rz.saturating_add(1);
         }
         total_hits = total_hits.saturating_add(hits.len());
-        // Clusters: hits within 2 columns (2 cells for biomes) of each other.
+        // Clusters: hits within reach steps of each other, in x and in z.
+        if i64::try_from(hits.len()).unwrap_or(i64::MAX).saturating_mul(side).saturating_mul(side) > MOST_GAP_WORK {
+            return Err(format!("{} matches is too many to group with gap {}. Use a smaller gap, a smaller radius, or fewer blocks.", hits.len(), gap));
+        }
         let mut at: HashMap<(i64, i64), usize> = HashMap::new();
         for (i, hit) in hits.iter().enumerate() {
             at.insert((hit.x, hit.z), i);
@@ -1060,10 +1207,10 @@ fn tool_find(ctx: &Ctx, args: &Value, now: i64) -> Result<Given, String> {
                     continue;
                 };
                 let (hx, hz) = (hit.x, hit.z);
-                let mut oz = -2i64;
-                while oz <= 2 {
-                    let mut ox = -2i64;
-                    while ox <= 2 {
+                let mut oz = 0i64.saturating_sub(reach);
+                while oz <= reach {
+                    let mut ox = 0i64.saturating_sub(reach);
+                    while ox <= reach {
                         if let Some(&j) = at.get(&(hx.saturating_add(ox.saturating_mul(step)), hz.saturating_add(oz.saturating_mul(step)))) {
                             if let Some(d) = done.get_mut(j) {
                                 if !*d {
@@ -1084,6 +1231,7 @@ fn tool_find(ctx: &Ctx, args: &Value, now: i64) -> Result<Given, String> {
             let (mut sx, mut sz, mut x0, mut z0, mut x1, mut z1, mut h0, mut h1, mut new) = (0i64, 0i64, i64::MAX, i64::MAX, i64::MIN, i64::MIN, i64::MAX, i64::MIN, 0i64);
             let mut kinds: Vec<(usize, u32)> = Vec::new();
             let mut biome_kinds: Vec<(usize, u32)> = Vec::new();
+            let (mut water, mut lava, mut top0, mut top1, mut deepest) = (0u32, 0u32, i64::MAX, i64::MIN, 0i64);
             for &i in members.iter() {
                 let Some(hit) = hits.get(i) else {
                     continue;
@@ -1097,6 +1245,17 @@ fn tool_find(ctx: &Ctx, args: &Value, now: i64) -> Result<Given, String> {
                 h0 = h0.min(hit.h);
                 h1 = h1.max(hit.h);
                 new = new.max(hit.time);
+                if hit.fluid != 0 {
+                    if hit.fluid == 2 {
+                        lava = lava.saturating_add(1);
+                    } else {
+                        water = water.saturating_add(1);
+                    }
+                    let top = hit.h.saturating_add(hit.depth);
+                    top0 = top0.min(top);
+                    top1 = top1.max(top);
+                    deepest = deepest.max(hit.depth);
+                }
                 oldest = if oldest == 0 { hit.time } else { oldest.min(hit.time) };
                 newest = newest.max(hit.time);
                 match kinds.iter_mut().find(|k| k.0 == hit.block) {
@@ -1130,6 +1289,14 @@ fn tool_find(ctx: &Ctx, args: &Value, now: i64) -> Result<Given, String> {
             item_i(&mut c, h0);
             item_i(&mut c, h1);
             c.push(b']');
+            if water > 0 || lava > 0 {
+                ks(&mut c, "fluid", fluid_name(if lava >= water { 2 } else { 1 }));
+                open(&mut c, "fluid_surface", "[");
+                item_i(&mut c, top0);
+                item_i(&mut c, top1);
+                c.push(b']');
+                ki(&mut c, "max_fluid_depth", deepest);
+            }
             ki(&mut c, "distance", d);
             ks(&mut c, "bearing", bearing(mx.saturating_sub(cx), mz.saturating_sub(cz)));
             open(&mut c, "blocks", "[");

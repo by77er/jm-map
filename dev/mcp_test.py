@@ -122,6 +122,13 @@ def run(binary):
         error, got, text, _ = call("read", {"dimension": "overworld", "box": [0, 0, 15, 15], "cell": 16})
         cell = got["cells"][0] if got else {}
         check("read a box: one chunk-sized cell, all explored, 6% lava", cell.get("explored_pct") == 100 and cell.get("lava_pct") == 6 and cell.get("height") == [64, 64, 64], text[:400])
+        error, got, text, _ = call("read", {"dimension": "overworld", "box": [0, 0, 15, 15], "flattest": {"window": 8}})
+        flat = got.get("flattest") if got else None
+        check("flattest: the one dry 8 x 8 square nearest the middle", flat == [{"box": [4, 4, 11, 11], "centre": [8, 8], "ground": [64, 64], "ground_range": 0}], text[-300:])
+        error, got, text, _ = call("read", {"dimension": "overworld", "box": [0, 0, 15, 15], "flattest": {"window": 16}})
+        check("flattest: none when every square touches the lava", got and got.get("flattest") == [] and "flattest_note" in got, text[-300:])
+        error, _, text, _ = call("read", {"dimension": "overworld", "box": [0, 0, 15, 15], "flattest": {"window": 300}})
+        check("flattest: a window over 256 is refused", error and "8 to 256" in text, text[:200])
         error, _, text, _ = call("read", {"dimension": "overworld", "box": [0, 0, 2000, 10]})
         check("a box over 1024 blocks is refused, saying the cap", error and "1024" in text, text)
         error, got, text, _ = call("read", {"dimension": "overworld", "from": [0, 8], "to": [15, 8]})
@@ -130,6 +137,11 @@ def run(binary):
         error, got, text, _ = call("find", {"dimension": "overworld", "x": 100, "z": 0, "radius": 200, "fluid": "lava"})
         near = got["nearest"] if got else []
         check("find lava: one cluster of 16 columns, west of the point", len(near) == 1 and near[0]["columns"] == 16 and near[0]["bearing"] == "west" and near[0]["extent"] == [0, 0, 15, 0], text[:500])
+        check("find lava: its surface and depth", len(near) == 1 and near[0].get("fluid") == "lava" and near[0].get("fluid_surface") == [67, 67] and near[0].get("max_fluid_depth") == 3 and got.get("gap") == 2, text[:500])
+        error, got, text, _ = call("find", {"dimension": "overworld", "x": 0, "z": 0, "blocks": ["stone"], "gap": 32})
+        check("find with gap 32: one cluster", not error and len(got["nearest"]) == 1 and got["gap"] == 32, text[:300])
+        error, _, text, _ = call("find", {"dimension": "overworld", "x": 0, "z": 0, "blocks": ["stone"], "gap": 33})
+        check("find with gap 33 is refused", error and "1 to 32" in text, text[:200])
         error, got, text, _ = call("find", {"dimension": "overworld", "x": 0, "z": 0, "blocks": ["minecraft:st*"], "min_cluster": 300})
         check("min_cluster leaves out what is smaller", not error and got["nearest"] == [] and got["matching_columns"] == 240, text[:300])
         error, got, text, _ = call("find", {"dimension": "overworld", "x": 0, "z": 0, "biomes": ["plains"]})
