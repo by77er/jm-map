@@ -2,13 +2,17 @@
 //! `drawn`, in a folder for each layer: <server>/<dimension>/<view>/<x>,<z>.png. This is also where
 //! the drawers say what they changed, for the live updates and the biome index.
 
+use std::collections::HashMap;
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::json;
 use crate::model;
 use crate::model::{Layer, View};
+use crate::sha256;
 
 /// A layer's folders, and which of its tiles.
 pub type Tile = (Vec<String>, i64, i64);
@@ -33,6 +37,31 @@ pub struct Map {
     news: Arc<Mutex<Vec<Tile>>>,
     /// Whether any biomes changed since the biome index last looked.
     biomes: Arc<AtomicBool>,
+    /// Each tile's version, with the time and size of the file it was worked out from.
+    versions: Arc<Mutex<HashMap<PathBuf, (i64, i64, u64, String)>>>,
+}
+
+/// The highest level of thumbnails (thumbs.rt), and how many tiles a side a block manifest has.
+pub const TOP: u32 = 6;
+pub const BLOCK: i64 = 32;
+
+/// A level's tiles over the level below: each a hash of the versions of the four under it, in a fixed
+/// order, so it changes exactly when one of them does.
+fn level_up(below: &HashMap<(i64, i64), String>) -> HashMap<(i64, i64), String> {
+    let mut parts: HashMap<(i64, i64), [String; 4]> = HashMap::new();
+    for (&(x, z), v) in below.iter() {
+        let slot = usize::try_from((z & 1).wrapping_mul(2) | (x & 1)).unwrap_or(0);
+        let entry = parts.entry((x.wrapping_shr(1), z.wrapping_shr(1))).or_insert([String::new(), String::new(), String::new(), String::new()]);
+        if let Some(s) = entry.get_mut(slot) {
+            *s = v.clone();
+        }
+    }
+    let mut out = HashMap::new();
+    for (at, four) in parts.into_iter() {
+        let text = format!("{}|{}|{}|{}", four[0], four[1], four[2], four[3]);
+        out.insert(at, sha256::hex(sha256::hash(text.as_bytes()).get(..6).unwrap_or(&[])));
+    }
+    out
 }
 
 /// What is in a folder: names, and whether each is a folder too.
@@ -71,7 +100,96 @@ impl Map {
             shows: Arc::new(AtomicBool::new(false)),
             news: Arc::new(Mutex::new(Vec::new())),
             biomes: Arc::new(AtomicBool::new(false)),
+            versions: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// A short hash of a tile's picture, which its address carries: a tile drawn again the same
+    /// keeps its address, and so any cache's copy, and a changed one gets a new address.
+    #[unconfined]
+    pub fn version(&self, layer: &[String], x: i64, z: i64) -> Option<String> {
+        let file = self.tile_file(layer, x, z);
+        let meta = fs::metadata(&file).ok()?;
+        let stamp = (meta.mtime(), meta.mtime_nsec(), meta.len());
+        if let Some(known) = self.versions.lock().get(&file) {
+            if (known.0, known.1, known.2) == stamp {
+                return Some(known.3.clone());
+            }
+        }
+        let bytes = fs::read(&file).ok()?;
+        let version = sha256::hex(sha256::hash(&bytes).get(..6).unwrap_or(&[]));
+        let mut versions = self.versions.lock();
+        if versions.len() > 200_000 {
+            versions.clear();
+        }
+        versions.insert(file, (stamp.0, stamp.1, stamp.2, version.clone()));
+        Some(version)
+    }
+
+    /// The versions of a layer's tiles at `level` over the level-0 tiles x, z with x >> shift == bx
+    /// and z >> shift == bz, worked out from those of level 0.
+    #[unconfined]
+    fn versions_at(&self, layer: &[String], level: u32, shift: u32, bx: i64, bz: i64) -> HashMap<(i64, i64), String> {
+        let mut now: HashMap<(i64, i64), String> = HashMap::new();
+        for (x, z) in self.tiles(layer) {
+            if x.wrapping_shr(shift) == bx && z.wrapping_shr(shift) == bz {
+                if let Some(v) = self.version(layer, x, z) {
+                    now.insert((x, z), v);
+                }
+            }
+        }
+        for _ in 0..std::cmp::min(level, TOP) {
+            now = level_up(&now);
+        }
+        now
+    }
+
+    /// The version of a tile at `level`, 0 for the map's own tiles and above that a thumbnail.
+    #[unconfined]
+    pub fn version_at(&self, layer: &[String], level: u32, x: i64, z: i64) -> Option<String> {
+        if level == 0 {
+            return self.shown_tile(layer, x, z).and_then(|_| self.version(layer, x, z));
+        }
+        self.versions_at(layer, level, level, x, z).get(&(x, z)).cloned()
+    }
+
+    /// A block manifest: which tiles of a layer there are at `level` in the block of BLOCK × BLOCK
+    /// tiles at bx, bz, with each one's version, as JSON: {"tiles":[[x,z,"version"],…]}.
+    #[unconfined]
+    pub fn block_json(&self, layer: &[String], level: u32, bx: i64, bz: i64) -> Vec<u8> {
+        let shift = level.wrapping_add(5);
+        let found = self.versions_at(layer, level, shift, bx, bz);
+        let mut tiles: Vec<(&(i64, i64), &String)> = found.iter().collect();
+        tiles.sort();
+        let mut out = Vec::new();
+        json::raw(&mut out, "{\"tiles\":[");
+        for (i, (&(x, z), v)) in tiles.into_iter().enumerate() {
+            json::raw(&mut out, if i == 0 { "[" } else { ",[" });
+            json::int(&mut out, x);
+            json::raw(&mut out, ",");
+            json::int(&mut out, z);
+            json::raw(&mut out, ",");
+            json::quote(&mut out, v.as_str());
+            json::raw(&mut out, "]");
+        }
+        json::raw(&mut out, "]}");
+        out
+    }
+
+    /// The versions of a tile and of the thumbnails over it, level 0 to TOP; empty strings where
+    /// there is nothing any more.
+    #[unconfined]
+    pub fn versions_over(&self, layer: &[String], x: i64, z: i64) -> Vec<String> {
+        let (ax, az) = (x.wrapping_shr(TOP), z.wrapping_shr(TOP));
+        let mut now = self.versions_at(layer, 0, TOP, ax, az);
+        let mut out = Vec::new();
+        for level in 0..=TOP {
+            if level > 0 {
+                now = level_up(&now);
+            }
+            out.push(now.get(&(x.wrapping_shr(level), z.wrapping_shr(level))).cloned().unwrap_or(String::new()));
+        }
+        out
     }
 
     fn shows(&self) -> bool {

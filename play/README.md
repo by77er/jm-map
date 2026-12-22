@@ -131,4 +131,20 @@ keeps coming (`DRAW_QUIET` and `DRAW_LONGEST`, in milliseconds). An upload that 
 the server stopped is tried again by itself; if the server crashes at that too, it is moved to
 `land/CODE/aside` and left alone.
 
+### Tiles through a CDN
+
+Tiles can come to browsers through a CDN while everything else comes straight from the map. Each
+tile's address carries its version, a hash of its picture, so the CDN may keep it for good; a tile
+drawn again the same keeps its address. Block manifests at `/api/blocks/…` say which tiles there are
+in 32 × 32 of them, with their versions; the page asks only for those of what it shows, and the CDN
+checks them with the map each time. Three settings in the server's environment turn it on:
+
+| Setting | |
+| --- | --- |
+| `TILES_HOST` | the host name, such as `tiles.example.com`, that only serves tiles, thumbnails and manifests; anything else there is 404 |
+| `TILES_URL` | where the page loads them from, such as `https://tiles.example.com`; unset, from the map itself |
+| `TILES_ORIGIN` | the page that may use them, such as `https://map.example.com`; `*` if unset |
+
+If the CDN fails, the page goes on with tiles from the map itself.
+
 `tools/colors.py` makes the blocks' colours from the mod's export of the game's textures. `tools/measured.txt` has corrections to them, measured on a test world.

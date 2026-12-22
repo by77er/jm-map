@@ -1,8 +1,9 @@
 //! Live updates: a stream of server-sent events that tells open maps which tiles changed since
 //! they connected, so they can fetch those again without a reload.
 //!
-//!   event: tile    data: {<which layer, as in /api/layers>,"x":X,"z":Z,"v":<when, ms since 1970>}
-//!                  and "gone":true if the tile was taken away
+//!   event: tile    data: {<which layer, as in /api/layers>,"x":X,"z":Z,"v":"<its version>",
+//!                  "vs":["<version at level 0>",…,"<at level 6>"]}, the thumbnails' over it too
+//!                  (map.rt; "" where there is nothing), and "gone":true if the tile was taken away
 //!   event: biomes  data: {}          the biome index changed
 //!   event: player  data: {"id":"…","dimension":"minecraft:…","x":X,"y":Y,"z":Z,"yaw":DEGREES}
 //!                  where a player is now; or {"id":"…","gone":true} once it no longer counts
@@ -53,7 +54,7 @@ fn changed(path: &Path) -> u64 {
     }
 }
 
-fn event(out: &mut Vec<u8>, tile: &Tile, when: i64, gone: bool) {
+fn event(out: &mut Vec<u8>, tile: &Tile, versions: &[String], gone: bool) {
     let Some(layer) = model::layer(&tile.0, Vec::new()) else {
         return;
     };
@@ -64,7 +65,9 @@ fn event(out: &mut Vec<u8>, tile: &Tile, when: i64, gone: bool) {
     json::raw(out, ",\"z\":");
     json::int(out, tile.2);
     json::raw(out, ",\"v\":");
-    json::int(out, when);
+    json::quote(out, versions.first().map(|v| v.as_str()).unwrap_or(""));
+    json::raw(out, ",\"vs\":");
+    model::strings_json(out, versions);
     json::raw(out, if gone { ",\"gone\":true}\n\n" } else { "}\n\n" });
 }
 
@@ -179,7 +182,8 @@ pub fn run(map: Map, areas: PathBuf, net: Arc<Net>, players: Arc<Players>, dir: 
         told.retain(|(_, at)| when.saturating_sub(*at) < SPACING);
         for tile in due {
             let gone = map.shown_tile(&tile.0, tile.1, tile.2).is_none();
-            event(&mut out, &tile, when, gone);
+            let versions = map.versions_over(&tile.0, tile.1, tile.2);
+            event(&mut out, &tile, &versions, gone);
             told.push((tile, when));
         }
         let server = crate::friends::settings(&dir).shown;

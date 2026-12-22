@@ -180,6 +180,9 @@ pub fn layer_fields(out: &mut Vec<u8>, layer: &Layer) {
     out.push(b'}');
 }
 
+/// A layer with at most this many tiles lists them in /api/layers.
+pub const FEW: usize = 9;
+
 pub fn layers_json(layers: &[Layer]) -> Vec<u8> {
     let mut out = Vec::new();
     out.push(b'[');
@@ -189,16 +192,39 @@ pub fn layers_json(layers: &[Layer]) -> Vec<u8> {
         }
         out.push(b'{');
         layer_fields(&mut out, layer);
-        json::raw(&mut out, ",\"tiles\":[");
-        for (j, &(x, z)) in layer.tiles.iter().enumerate() {
-            if j > 0 {
-                out.push(b',');
+        // How many tiles, and the corners of the least box around them. Which tiles there are, and
+        // their versions, come in block manifests (map.rt); a small map lists them here too.
+        json::raw(&mut out, ",\"count\":");
+        json::int(&mut out, i64::try_from(layer.tiles.len()).unwrap_or(0));
+        let (mut x0, mut z0, mut x1, mut z1) = (i64::MAX, i64::MAX, i64::MIN, i64::MIN);
+        for &(x, z) in layer.tiles.iter() {
+            x0 = std::cmp::min(x0, x);
+            z0 = std::cmp::min(z0, z);
+            x1 = std::cmp::max(x1, x);
+            z1 = std::cmp::max(z1, z);
+        }
+        if !layer.tiles.is_empty() {
+            json::raw(&mut out, ",\"box\":[");
+            for (j, n) in [x0, z0, x1, z1].into_iter().enumerate() {
+                if j > 0 {
+                    out.push(b',');
+                }
+                json::int(&mut out, n);
             }
-            out.push(b'[');
-            json::int(&mut out, x);
-            out.push(b',');
-            json::int(&mut out, z);
             out.push(b']');
+        }
+        json::raw(&mut out, ",\"tiles\":[");
+        if layer.tiles.len() <= FEW {
+            for (j, &(x, z)) in layer.tiles.iter().enumerate() {
+                if j > 0 {
+                    out.push(b',');
+                }
+                out.push(b'[');
+                json::int(&mut out, x);
+                out.push(b',');
+                json::int(&mut out, z);
+                out.push(b']');
+            }
         }
         json::raw(&mut out, "]}");
     }

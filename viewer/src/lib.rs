@@ -33,6 +33,8 @@ const MAX_TEXTURES: usize = 192;
 const MAX_LOADING: usize = 12;
 // How many levels up the quick, coarse picture is that stands in while tiles load.
 const THUMB_UP: u32 = 2;
+// How many tiles a side a block manifest covers (src/map.rt).
+const BLOCK: i64 = 32;
 // How long the map has to hold still before the address and the biome list follow it.
 const SETTLE_MS: f64 = 150.0;
 const FADE_MS: f64 = 300.0;
@@ -67,8 +69,27 @@ const BIOME_COLOR: &str = "#6fcf74";
 struct LayerJson {
     #[serde(flatten)]
     head: LayerHead,
+    // A small layer lists its tiles; any other says how many, and the least box around them. Which
+    // tiles there are, and their versions, come in block manifests.
     #[serde(default)]
     tiles: Vec<(i64, i64)>,
+    #[serde(default)]
+    count: usize,
+    #[serde(default, rename = "box")]
+    bbox: Option<(i64, i64, i64, i64)>,
+}
+
+// A block manifest: the tiles at one level in BLOCK × BLOCK of them, with their versions.
+#[derive(Deserialize)]
+struct BlockJson {
+    tiles: Vec<(i64, i64, String)>,
+}
+
+// Where the page loads tiles from: "" for here, or the CDN's address.
+#[derive(Deserialize, Default)]
+struct ConfigJson {
+    #[serde(default)]
+    tiles: String,
 }
 
 // Which layer it is, in the server's own terms (src/model.rt).
@@ -283,7 +304,9 @@ struct TileEvent {
     layer: LayerHead,
     x: i64,
     z: i64,
-    v: u64,
+    // The versions of the tile and of the thumbnails over it, level 0 up; "" where there is nothing.
+    #[serde(default)]
+    vs: Vec<String>,
     #[serde(default)]
     gone: bool,
 }
@@ -501,8 +524,13 @@ struct Layer {
     server: String,
     dim: Dim,
     view: View,
-    // levels[L] holds the tiles that exist at level L.
+    // levels[L] holds the tiles known to exist at level L: those of the blocks that have loaded.
     levels: Vec<HashSet<(i64, i64)>>,
+    // How many tiles there are, and the least box around them, in tiles at level 0.
+    count: usize,
+    bbox: Option<(i64, i64, i64, i64)>,
+    // The block manifests asked for, by (level, bx, bz): whether each has arrived.
+    blocks: HashMap<(u32, i64, i64), bool>,
     // The URL folders after /tiles/ or /thumbs/<L>/, percent-encoded.
     url_path: String,
 }
@@ -518,7 +546,18 @@ impl Layer {
             levels.push(below);
         }
         let head = json.head;
+        let count = json.count.max(json.tiles.len());
+        let bbox = json.bbox.or_else(|| {
+            let t = &json.tiles;
+            (!t.is_empty()).then(|| {
+                let (xs, zs) = (t.iter().map(|p| p.0), t.iter().map(|p| p.1));
+                (xs.clone().min().unwrap_or(0), zs.clone().min().unwrap_or(0), xs.max().unwrap_or(0), zs.max().unwrap_or(0))
+            })
+        });
         Layer {
+            count,
+            bbox,
+            blocks: HashMap::new(),
             label: format!("{} · {}", pretty(&head.dimension.id), view_text(&head.view)),
             dim: dimension_of(&head.dimension.id),
             view: View::of(&head.view),
@@ -547,37 +586,61 @@ impl Layer {
         }
     }
 
-    // A tile that changed since the page loaded gets its change time in the query, so no cache
-    // on the way can answer with the old picture.
-    fn url(&self, level: u32, x: i64, z: i64, version: Option<u64>) -> String {
+    // A tile's address carries its version, a hash of its picture, so that any cache may keep it
+    // for good: a changed tile has a new address. `base` is the CDN's address, or "" for here.
+    fn url(&self, base: &str, level: u32, x: i64, z: i64, version: Option<&str>) -> String {
         let name = js_sys::encode_uri_component(&format!("{},{}", x, z));
         let query = version.map(|v| format!("?v={}", v)).unwrap_or_default();
         if level == 0 {
-            format!("/tiles/{}/{}.png{}", self.url_path, name, query)
+            format!("{}/tiles/{}/{}.png{}", base, self.url_path, name, query)
         } else {
-            format!("/thumbs/{}/{}/{}.png{}", level, self.url_path, name, query)
+            format!("{}/thumbs/{}/{}/{}.png{}", base, level, self.url_path, name, query)
         }
     }
 
-    // Adds a tile, and the thumbnails over it, to what the layer has.
-    fn add_tile(&mut self, x: i64, z: i64) {
-        for (level, set) in self.levels.iter_mut().enumerate() {
-            let side = 1i64 << level;
-            set.insert((x.div_euclid(side), z.div_euclid(side)));
-        }
+    fn block_url(&self, base: &str, (level, bx, bz): (u32, i64, i64)) -> String {
+        let name = js_sys::encode_uri_component(&format!("{},{}", bx, bz));
+        format!("{}/api/blocks/{}/{}/{}.json", base, level, self.url_path, name)
     }
 
-    // Takes a tile away, and those thumbnails over it that have nothing left in them.
-    fn remove_tile(&mut self, x: i64, z: i64) {
-        self.levels[0].remove(&(x, z));
-        for level in 1..self.levels.len() {
-            let (px, pz) = (x.div_euclid(1 << level), z.div_euclid(1 << level));
-            let below = &self.levels[level - 1];
-            if (0..4).any(|i| below.contains(&(px * 2 + i % 2, pz * 2 + i / 2))) {
-                return;
-            }
-            self.levels[level].remove(&(px, pz));
-        }
+    // The block manifest that tells of a tile.
+    fn block_of(level: u32, x: i64, z: i64) -> (u32, i64, i64) {
+        (level, x.div_euclid(BLOCK), z.div_euclid(BLOCK))
+    }
+
+    // Whether the least box around the tiles reaches the tile at `level`.
+    fn in_box(&self, level: u32, x: i64, z: i64) -> bool {
+        let side = 1i64 << level;
+        self.bbox.is_some_and(|(x0, z0, x1, z1)| {
+            (x0.div_euclid(side)..=x1.div_euclid(side)).contains(&x) && (z0.div_euclid(side)..=z1.div_euclid(side)).contains(&z)
+        })
+    }
+
+    // Whether the least box around the tiles reaches into a block.
+    fn box_meets(&self, (level, bx, bz): (u32, i64, i64)) -> bool {
+        let side = 1i64 << level;
+        self.bbox.is_some_and(|(x0, z0, x1, z1)| {
+            let (x0, z0, x1, z1) = (x0.div_euclid(side), z0.div_euclid(side), x1.div_euclid(side), z1.div_euclid(side));
+            bx * BLOCK <= x1 && x0 < (bx + 1) * BLOCK && bz * BLOCK <= z1 && z0 < (bz + 1) * BLOCK
+        })
+    }
+
+    // Whether the block manifest that tells of a tile has arrived.
+    fn known(&self, level: u32, x: i64, z: i64) -> bool {
+        self.blocks.get(&Layer::block_of(level, x, z)) == Some(&true)
+    }
+
+    // Whether there is a tile, or may be one whose block manifest hasn't arrived yet.
+    fn may_have(&self, level: u32, x: i64, z: i64) -> bool {
+        self.levels[level as usize].contains(&(x, z)) || !self.known(level, x, z) && self.in_box(level, x, z)
+    }
+
+    // Grows the least box to take in a tile at level 0.
+    fn grow(&mut self, x: i64, z: i64) {
+        self.bbox = Some(match self.bbox {
+            Some((x0, z0, x1, z1)) => (x0.min(x), z0.min(z), x1.max(x), z1.max(z)),
+            None => (x, z, x, z),
+        });
     }
 }
 
@@ -705,8 +768,10 @@ struct App {
     cz: f64,
     scale: f64,
     textures: HashMap<Key, Tex>,
-    // When each tile (and thumbnail) that changed since the page loaded last changed.
-    versions: HashMap<Key, u64>,
+    // Each tile's (and thumbnail's) version, from the block manifests and the live updates.
+    versions: HashMap<Key, String>,
+    // The CDN's address that tiles are loaded from, until it fails once; "" for here.
+    tiles_base: String,
     frame: u64,
     dirty: bool,
     // When the map was last drawn, until it has held still for a moment.
@@ -976,7 +1041,7 @@ fn opening_layer(layers: &[Layer], server: Option<&str>, view: Option<&str>) -> 
 // slice is the one with most explored, the highest of equals; a biome map only if there's no other.
 fn first_view(layers: &[Layer], server: &str, dim: Dim) -> Option<usize> {
     let rank = |l: &Layer| match l.view {
-        View::Slice(from, _) => (if dim == Dim::Nether { 6 } else { 3 }, l.levels[0].len(), from),
+        View::Slice(from, _) => (if dim == Dim::Nether { 6 } else { 3 }, l.count, from),
         View::Day => (5, 0, 0),
         View::Night => (4, 0, 0),
         View::Topo => (2, 0, 0),
@@ -1095,7 +1160,7 @@ impl App {
     // The regions whose explored part is worth knowing exactly, while the map is small: where each
     // one's biomes are.
     fn few(&self) -> Vec<(String, i64, i64)> {
-        let Some(layer) = self.layers.get(self.current).filter(|l| l.levels[0].len() <= FEW) else { return Vec::new() };
+        let Some(layer) = self.layers.get(self.current).filter(|l| l.count <= FEW) else { return Vec::new() };
         let Some(b) = self.biomes_of(layer) else { return Vec::new() };
         let path = url_of(&self.biomes[b].path);
         layer.levels[0].iter().map(|&(x, z)| (path.clone(), x, z)).collect()
@@ -1103,14 +1168,21 @@ impl App {
 
     // The centre and log2 scale that show all of the current layer.
     fn fit_view(&self) -> Option<(f64, f64, f64)> {
-        let tiles = &self.layers.get(self.current)?.levels[0];
+        // A small layer's tiles are all listed; a bigger one's, the corners of their box.
+        let layer = self.layers.get(self.current)?;
+        let tiles: Vec<(i64, i64)> = if layer.count <= FEW {
+            layer.levels[0].iter().copied().collect()
+        } else {
+            let (x0, z0, x1, z1) = layer.bbox?;
+            vec![(x0, z0), (x1, z1)]
+        };
         if tiles.is_empty() {
             return None;
         }
         // In blocks. A small map has much less land than its regions have room for.
         let few = self.few();
         let (mut x0, mut z0, mut x1, mut z1) = (i64::MAX, i64::MAX, i64::MIN, i64::MIN);
-        for &(x, z) in tiles {
+        for &(x, z) in tiles.iter() {
             let part = few.iter().find(|k| (k.1, k.2) == (x, z)).and_then(|k| match self.cells.get(k) {
                 Some(Region::Known(known)) => known.explored(),
                 _ => None,
@@ -1150,27 +1222,39 @@ impl App {
             None if event.gone => return,
             None => {
                 // A layer that didn't exist when the page loaded, such as the first trip to the Nether.
-                self.layers.push(Layer::new(LayerJson { head: event.layer, tiles: Vec::new() }));
+                self.layers.push(Layer::new(LayerJson { head: event.layer, tiles: Vec::new(), count: 0, bbox: None }));
                 self.update_controls();
                 self.layers.len() - 1
             }
         };
+        let layer = &mut self.layers[index];
+        let had = layer.levels[0].contains(&(event.x, event.z));
         if event.gone {
-            self.layers[index].remove_tile(event.x, event.z);
-            if index == self.current && self.layers[index].levels[0].is_empty() {
+            layer.count = layer.count.saturating_sub(had as usize);
+            if index == self.current && layer.count == 0 {
                 self.start_over();
             }
         } else {
-            self.layers[index].add_tile(event.x, event.z);
+            layer.count += !had as usize;
+            layer.grow(event.x, event.z);
         }
+        // The event has the versions of the tile and of each thumbnail over it, "" where nothing is
+        // left. What is on screen stays until the new picture has loaded.
         for level in 0..=MAX_LEVEL {
             let side = 1i64 << level;
             let key = (index, level, event.x.div_euclid(side), event.z.div_euclid(side));
-            self.versions.insert(key, event.v);
-            if self.layers[index].levels[level as usize].contains(&(key.2, key.3)) {
-                self.reload(me, key);
-            } else if let Some(Tex { state: TexState::Ready(old), .. }) = self.textures.remove(&key) {
-                self.gl.delete_texture(Some(&old));
+            let version = event.vs.get(level as usize).cloned().unwrap_or_default();
+            if version.is_empty() {
+                self.layers[index].levels[level as usize].remove(&(key.2, key.3));
+                self.versions.remove(&key);
+                if let Some(Tex { state: TexState::Ready(old), .. }) = self.textures.remove(&key) {
+                    self.gl.delete_texture(Some(&old));
+                }
+            } else {
+                self.layers[index].levels[level as usize].insert((key.2, key.3));
+                if self.versions.insert(key, version.clone()).as_ref() != Some(&version) {
+                    self.reload(me, key);
+                }
             }
         }
         self.dirty = true;
@@ -1194,7 +1278,7 @@ impl App {
         let (w, h) = self.size();
         let (a, b) = (self.to_block(0.0, 0.0), self.to_block(w, h));
         let at = |n: f64| (n / span).floor() as i64;
-        (at(a.1)..=at(b.1)).any(|z| (at(a.0)..=at(b.0)).any(|x| layer.levels[level as usize].contains(&(x, z))))
+        (at(a.1)..=at(b.1)).any(|z| (at(a.0)..=at(b.0)).any(|x| layer.may_have(level, x, z)))
     }
 
     fn reload(&mut self, me: &Rc<RefCell<App>>, key: Key) {
@@ -1208,16 +1292,17 @@ impl App {
             _ => return,
         }
         let (layer, level, x, z) = key;
-        let asked = self.versions.get(&key).copied();
-        let url = self.layers[layer].url(level, x, z, asked);
+        let asked = self.versions.get(&key).cloned();
+        let url = self.layers[layer].url(&self.tiles_base, level, x, z, asked.as_deref());
         let Ok(image) = HtmlImageElement::new() else { return };
+        image.set_cross_origin(Some("anonymous"));
         let on_load = {
             let app = me.clone();
             let image = image.clone();
             Closure::once_into_js(move || {
                 let mut a = app.borrow_mut();
                 // A newer one was asked for since.
-                if a.versions.get(&key).copied() != asked {
+                if a.versions.get(&key) != asked.as_ref() {
                     return;
                 }
                 let Some(texture) = upload(&a.gl, &image) else { return };
@@ -1232,6 +1317,70 @@ impl App {
         };
         image.set_onload(Some(on_load.unchecked_ref()));
         image.set_src(&url);
+    }
+
+    // Asks for the block manifests of a layer's tiles at `level` in a range of them, inside the least
+    // box around its tiles, that haven't been asked for. They come from the CDN, which checks them
+    // with the map each time, or from here if it fails.
+    fn want_blocks(&mut self, me: &Rc<RefCell<App>>, li: usize, level: u32, (tx0, tz0, tx1, tz1): (i64, i64, i64, i64)) {
+        let (b0, b1) = (Layer::block_of(level, tx0, tz0), Layer::block_of(level, tx1, tz1));
+        // A view far out can't span many; this only guards against a mistake.
+        if (b1.1 - b0.1 + 1) * (b1.2 - b0.2 + 1) > 64 {
+            return;
+        }
+        for bz in b0.2..=b1.2 {
+            for bx in b0.1..=b1.1 {
+                let block = (level, bx, bz);
+                let layer = &self.layers[li];
+                if layer.blocks.contains_key(&block) || !layer.box_meets(block) {
+                    continue;
+                }
+                self.layers[li].blocks.insert(block, false);
+                let (me, path) = (me.clone(), self.layers[li].path.clone());
+                let (cdn, here) = (self.layers[li].block_url(&self.tiles_base, block), self.layers[li].block_url("", block));
+                let from_cdn = !self.tiles_base.is_empty();
+                wasm_bindgen_futures::spawn_local(async move {
+                    let mut text = fetch_text(&cdn).await;
+                    if text.is_none() && from_cdn {
+                        let mut a = me.borrow_mut();
+                        if !a.tiles_base.is_empty() {
+                            a.tiles_base.clear();
+                        }
+                        drop(a);
+                        text = fetch_text(&here).await;
+                    }
+                    let list = text.and_then(|t| serde_json::from_str::<BlockJson>(&t).ok());
+                    let mut a = me.borrow_mut();
+                    // The layers are the same as when it was asked for, unless the page started over.
+                    let Some(li) = a.layers.iter().position(|l| l.path == path) else { return };
+                    let Some(list) = list else {
+                        // Asked again when next drawn.
+                        a.layers[li].blocks.remove(&block);
+                        return;
+                    };
+                    a.block_arrived(&me, li, block, list);
+                });
+            }
+        }
+    }
+
+    // A block manifest arrived: its tiles are known, with their versions. A tile already shown in
+    // another version is loaded again.
+    fn block_arrived(&mut self, me: &Rc<RefCell<App>>, li: usize, block: (u32, i64, i64), list: BlockJson) {
+        let level = block.0;
+        for (x, z, version) in list.tiles {
+            if Layer::block_of(level, x, z) != block {
+                continue;
+            }
+            self.layers[li].levels[level as usize].insert((x, z));
+            let key = (li, level, x, z);
+            let before = self.versions.insert(key, version.clone());
+            if before.is_some_and(|b| b != version) {
+                self.reload(me, key);
+            }
+        }
+        self.layers[li].blocks.insert(block, true);
+        self.dirty = true;
     }
 
     // How many more tiles may be asked for now. Tiles still on their way for a layer that was left
@@ -1250,13 +1399,16 @@ impl App {
 
     fn request(&mut self, me: &Rc<RefCell<App>>, key: Key) {
         let (layer, level, x, z) = key;
-        let asked = self.versions.get(&key).copied();
-        let url = self.layers[layer].url(level, x, z, asked);
+        let asked = self.versions.get(&key).cloned();
+        let from_cdn = !self.tiles_base.is_empty();
+        let url = self.layers[layer].url(&self.tiles_base, level, x, z, asked.as_deref());
         self.textures.insert(key, Tex { state: TexState::Loading, used: self.frame });
         let image = match HtmlImageElement::new() {
             Ok(i) => i,
             Err(_) => return,
         };
+        // WebGL takes a picture from another address only if it says it may be used anywhere.
+        image.set_cross_origin(Some("anonymous"));
         let on_load = {
             let app = me.clone();
             let image = image.clone();
@@ -1270,17 +1422,22 @@ impl App {
                 };
                 a.textures.insert(key, Tex { state, used });
                 // It changed while it was on its way: this picture is already old.
-                if a.versions.get(&key).copied() != asked {
+                if a.versions.get(&key) != asked.as_ref() {
                     a.reload(&app, key);
                 }
             })
         };
         let on_error = {
             let app = me.clone();
+            let asked = self.versions.get(&key).cloned();
             Closure::once_into_js(move || {
                 let mut a = app.borrow_mut();
                 let used = a.frame;
-                if a.versions.get(&key).copied() == asked {
+                if from_cdn && !a.tiles_base.is_empty() {
+                    // The CDN failed: from now on, tiles come from here. The next draw asks again.
+                    a.tiles_base.clear();
+                    a.textures.remove(&key);
+                } else if a.versions.get(&key) == asked.as_ref() {
                     a.textures.insert(key, Tex { state: TexState::Missing, used });
                 } else {
                     // It is there now; the next draw asks again.
@@ -1336,7 +1493,8 @@ impl App {
         let up = (level + THUMB_UP).min(MAX_LEVEL);
         let n = 1i64 << (up - level);
         let key = (li, up, tx.div_euclid(n), tz.div_euclid(n));
-        (!self.textures.contains_key(&key) && self.layers[li].levels[up as usize].contains(&(key.2, key.3))).then_some(key)
+        let layer = &self.layers[li];
+        (!self.textures.contains_key(&key) && layer.known(up, key.2, key.3) && layer.levels[up as usize].contains(&(key.2, key.3))).then_some(key)
     }
 
     // Draws a layer from what has loaded, and asks for the tiles it lacks if `ask` is set.
@@ -1350,9 +1508,15 @@ impl App {
         let (tx1, tz1) = ((bx1 / span).floor() as i64, (bz1 / span).floor() as i64);
         let mut wanted: Vec<Key> = Vec::new();
         let mut thumbs: Vec<Key> = Vec::new();
+        if ask {
+            self.want_blocks(me, li, level, (tx0, tz0, tx1, tz1));
+            let up = (level + THUMB_UP).min(MAX_LEVEL);
+            let n = 1i64 << (up - level);
+            self.want_blocks(me, li, up, (tx0.div_euclid(n), tz0.div_euclid(n), tx1.div_euclid(n), tz1.div_euclid(n)));
+        }
         for tz in tz0..=tz1 {
             for tx in tx0..=tx1 {
-                if !self.layers[li].levels[level as usize].contains(&(tx, tz)) {
+                if !self.layers[li].known(level, tx, tz) || !self.layers[li].levels[level as usize].contains(&(tx, tz)) {
                     continue;
                 }
                 let (sx0, sy0) = self.to_screen(tx as f64 * span, tz as f64 * span);
@@ -1429,6 +1593,10 @@ impl App {
         let (a, b) = (self.to_block(0.0, 0.0), self.to_block(w, h));
         [self.cx, self.cz, self.scale] = view;
         let mut thumbs: Vec<Key> = Vec::new();
+        let up = (level + THUMB_UP).min(MAX_LEVEL);
+        let n = (span as i64) << (up - level);
+        let at = |v: f64| (v as i64).div_euclid(n);
+        self.want_blocks(me, li, up, (at(a.0), at(a.1), at(b.0), at(b.1)));
         for tz in (a.1 / span).floor() as i64..=(b.1 / span).floor() as i64 {
             for tx in (a.0 / span).floor() as i64..=(b.0 / span).floor() as i64 {
                 if let Some(thumb) = self.thumb((li, level, tx, tz)).filter(|t| !thumbs.contains(t)) {
@@ -2143,7 +2311,7 @@ impl App {
     fn biome_at(&mut self, me: &Rc<RefCell<App>>, x: i64, z: i64) -> String {
         const UNKNOWN: &str = "Not explored yet";
         let (rx, rz) = (x.div_euclid(512), z.div_euclid(512));
-        let here = self.layers.get(self.current).filter(|l| l.levels[0].contains(&(rx, rz)));
+        let here = self.layers.get(self.current).filter(|l| l.may_have(0, rx, rz));
         let Some(layer) = here else { return UNKNOWN.into() };
         // The server lists a region's biomes some seconds after its tiles.
         const LATER: &str = "Biome not known yet";
@@ -2244,7 +2412,7 @@ impl App {
                 None => {
                     let region = (key.0.clone(), x, z);
                     // Asking for a region that isn't there would only get an error.
-                    if !self.layers.iter().any(|l| (l.dim_path == key.0 || l.url_path == key.0) && l.levels[0].contains(&(x, z))) {
+                    if !self.layers.iter().any(|l| (l.dim_path == key.0 || l.url_path == key.0) && l.may_have(0, x, z)) {
                         s.reached.insert((x, z), None);
                         continue;
                     }
@@ -2850,7 +3018,7 @@ pub async fn start() -> Result<(), JsValue> {
     gl.blend_func_separate(GL::SRC_ALPHA, GL::ONE_MINUS_SRC_ALPHA, GL::ONE, GL::ONE_MINUS_SRC_ALPHA);
     gl.uniform1i(gl.get_uniform_location(&prog, "tile").as_ref(), 0);
 
-    let (layers, biomes) = fetch_all().await;
+    let (layers, biomes, config) = fetch_all().await;
     let mut layers: Vec<Layer> = layers.into_iter().map(Layer::new).collect();
     layers.sort_by(|a, b| (&a.server, a.dim as u8, &a.label).cmp(&(&b.server, b.dim as u8, &b.label)));
 
@@ -2897,6 +3065,7 @@ pub async fn start() -> Result<(), JsValue> {
         scale: hash.as_ref().map(|h| 2f64.powf(h.2)).unwrap_or(0.25),
         textures: HashMap::new(),
         versions: HashMap::new(),
+        tiles_base: config.tiles.trim_end_matches('/').to_string(),
         frame: 0,
         dirty: true,
         drawn_at: None,
@@ -3533,8 +3702,9 @@ async fn fetch_region(key: &(String, i64, i64)) -> Option<Cells> {
     Some(Cells::new(serde_json::from_str(&text).ok()?))
 }
 
-async fn fetch_all() -> (Vec<LayerJson>, Vec<BiomesJson>) {
+async fn fetch_all() -> (Vec<LayerJson>, Vec<BiomesJson>, ConfigJson) {
     let layers = fetch_text("/api/layers").await.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
     let biomes = fetch_text("/api/biomes").await.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-    (layers, biomes)
+    let config = fetch_text("/api/config").await.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    (layers, biomes, config)
 }

@@ -38,6 +38,9 @@
 //!   /thumbs/<level>/<folders…>/<x>,<z>.png   a tile of 2^level × 2^level tiles, shrunk to one
 //!   /api/waypoints                   the waypoints of the server on the map
 //!   /api/face/<name>.png             a friend's face, for their marker (see faces.rt)
+//!   /api/config                      {"tiles":"…"}: where the page loads tiles from; "" for here
+//!   /api/blocks/<level>/<layer>/<bx>,<bz>.json   a block manifest: the tiles in 32 × 32 of them,
+//!                                    with their versions (map.rt)
 //!   /api/history                     who has a location history, of which days (see history.rt)
 //!   /api/history/<name>/<day>.txt    one friend's day of it
 //!   /sign-in                         where a sign-in link from the mod leads
@@ -112,6 +115,12 @@ struct Config {
     web: web::Web,
     /// What `jm-map players list` shows to be let in.
     local: String,
+    /// The host name that only serves tiles, through a CDN (TILES_HOST), and the address the page
+    /// loads tiles from (TILES_URL); empty for none.
+    tiles_host: String,
+    tiles_url: String,
+    /// The page that may use tiles from another address (TILES_ORIGIN); "*" for any.
+    tiles_origin: String,
 }
 
 #[derive(Drop)]
@@ -141,8 +150,48 @@ fn json_response(body: Vec<u8>) -> Response {
     Response { status: "200 OK", content_type: "application/json", cache: "no-cache", body }
 }
 
-fn file_response(body: Vec<u8>) -> Response {
-    Response { status: "200 OK", content_type: "image/png", cache: "public, max-age=60", body }
+/// A tile or thumbnail. Asked for with its current version (?v=), it never changes, so any cache
+/// may keep it for good; otherwise it is checked each time.
+fn file_response(body: Vec<u8>, current: bool) -> Response {
+    let cache = if current { "public, max-age=31536000, immutable" } else { "no-cache" };
+    Response { status: "200 OK", content_type: "image/png", cache, body }
+}
+
+/// The value of `v` in a query string.
+fn version_asked(query: &[u8]) -> Option<&[u8]> {
+    query.split(|&c| c == b'&').find_map(|part| part.strip_prefix(b"v="))
+}
+
+/// Whether a path is one that the tiles host serves: tiles, thumbnails and block manifests. They
+/// may be used from any page, as WebGL textures need.
+fn tile_path(path: &[u8]) -> bool {
+    path.starts_with(b"/tiles/") || path.starts_with(b"/thumbs/") || path.starts_with(b"/api/blocks/")
+}
+
+/// /api/blocks/<level>/<folders…>/<bx>,<bz>.json: a block manifest (map.rt).
+#[unconfined]
+fn block(config: &Config, rest: &[u8]) -> Response {
+    let parts: Vec<&[u8]> = rest.split(|&c| c == b'/').collect();
+    if parts.len() < 3 || parts.len() > 9 {
+        return text("404 Not Found", "no such block");
+    }
+    let (Some(first), Some(last)) = (parts.first(), parts.last()) else {
+        return text("404 Not Found", "no such block");
+    };
+    let Some(level) = segment(first).and_then(|l| l.parse::<u32>().ok()).filter(|&l| l <= map::TOP) else {
+        return text("404 Not Found", "no such level");
+    };
+    let mut layer: Vec<String> = Vec::new();
+    for part in parts.iter().skip(1).take(parts.len().saturating_sub(2)) {
+        let Some(folder) = segment(part) else {
+            return text("400 Bad Request", "bad path");
+        };
+        layer.push(folder);
+    }
+    let Some((bx, bz)) = segment(last).and_then(|n| n.strip_suffix(".json").and_then(|n| model::tile_name(format!("{}.png", n).as_str()))) else {
+        return text("404 Not Found", "no such block");
+    };
+    json_response(config.map.block_json(&layer, level, bx, bz))
 }
 
 fn hex_digit(c: u8) -> Option<u8> {
@@ -189,7 +238,7 @@ fn after<'a>(path: &'a [u8], prefix: &[u8]) -> Option<&'a [u8]> {
 
 /// /tiles/<folders…>/<x>,<z>.png
 #[unconfined]
-fn tile(config: &Config, rest: &[u8]) -> Response {
+fn tile(config: &Config, rest: &[u8], asked: Option<&[u8]>) -> Response {
     let mut layer: Vec<String> = Vec::new();
     let mut at: Option<(i64, i64)> = None;
     let parts: Vec<&[u8]> = rest.split(|&c| c == b'/').collect();
@@ -211,14 +260,17 @@ fn tile(config: &Config, rest: &[u8]) -> Response {
         return text("404 Not Found", "no such tile");
     };
     match config.map.shown_tile(&layer, x, z).and_then(|file| fs::read(&file).ok()) {
-        Some(body) => file_response(body),
+        Some(body) => {
+            let current = asked.is_some_and(|v| config.map.version(&layer, x, z).is_some_and(|now| now.as_bytes() == v));
+            file_response(body, current)
+        }
         None => text("404 Not Found", "no such tile"),
     }
 }
 
 /// /thumbs/<level>/<folders…>/<x>,<z>.png
 #[unconfined]
-fn thumb(config: &Config, rest: &[u8]) -> Response {
+fn thumb(config: &Config, rest: &[u8], asked: Option<&[u8]>) -> Response {
     let parts: Vec<&[u8]> = rest.split(|&c| c == b'/').collect();
     if parts.len() < 3 || parts.len() > 9 {
         return text("404 Not Found", "no such tile");
@@ -252,7 +304,10 @@ fn thumb(config: &Config, rest: &[u8]) -> Response {
         return text("404 Not Found", "no such tile");
     };
     match config.thumbs.get(&config.map, &layer, level, x, z) {
-        Some(body) => file_response(body),
+        Some(body) => {
+            let current = asked.is_some_and(|v| config.map.version_at(&layer, level, x, z).is_some_and(|now| now.as_bytes() == v));
+            file_response(body, current)
+        }
         None => text("404 Not Found", "no such tile"),
     }
 }
@@ -281,12 +336,29 @@ fn region(config: &Config, rest: &[u8]) -> Response {
 }
 
 #[unconfined]
-fn route(config: &Config, path: &[u8]) -> Response {
-    // Drop the query string and any fragment.
-    let path = match path.split(|&c| c == b'?' || c == b'#').next() {
+fn route(config: &Config, target: &[u8], tiles_host: bool) -> Response {
+    // Drop the query string and any fragment, keeping the version a tile was asked for with.
+    let path = match target.split(|&c| c == b'?' || c == b'#').next() {
         Some(p) => p,
-        None => path,
+        None => target,
     };
+    let query = target.get(path.len().saturating_add(1)..).unwrap_or(&[]);
+    let query = query.split(|&c| c == b'#').next().unwrap_or(&[]);
+    let asked = version_asked(query);
+    // The tiles host, behind the CDN, serves only tiles.
+    if tiles_host && !tile_path(path) {
+        return text("404 Not Found", "not found");
+    }
+    if path == b"/api/config" {
+        let mut body = Vec::new();
+        json::raw(&mut body, "{\"tiles\":");
+        json::quote(&mut body, config.tiles_url.as_str());
+        json::raw(&mut body, "}");
+        return json_response(body);
+    }
+    if let Some(rest) = after(path, b"/api/blocks/") {
+        return block(config, rest);
+    }
     let page: &[u8] = if path == b"/index.html" { b"/" } else { path };
     if let Some((body, content_type)) = assets::find(page) {
         return Response { status: "200 OK", content_type, cache: "no-cache", body };
@@ -331,10 +403,10 @@ fn route(config: &Config, path: &[u8]) -> Response {
         return region(config, rest);
     }
     if let Some(rest) = after(path, b"/tiles/") {
-        return tile(config, rest);
+        return tile(config, rest, asked);
     }
     if let Some(rest) = after(path, b"/thumbs/") {
-        return thumb(config, rest);
+        return thumb(config, rest, asked);
     }
     text("404 Not Found", "not found")
 }
@@ -427,6 +499,14 @@ fn handle(config: &Config, stream: TcpStream, head: Vec<u8>, rest: Vec<u8>, fron
         (3, Some(&m), Some(&t)) => (m, t),
         _ => (&b""[..], &b""[..]),
     };
+    // The tiles host, behind the CDN, serves only tiles: nothing else is answered there.
+    let host = header(&head, b"host").map(|h| h.split(|&c| c == b':').next().unwrap_or(h).to_ascii_lowercase());
+    let tiles_host = !config.tiles_host.is_empty() && host.as_deref() == Some(config.tiles_host.as_bytes());
+    if tiles_host && !(words.len() == 3 && (method == b"GET" || method == b"HEAD") && tile_path(target)) {
+        let out = Answer::new("404 Not Found").text("Content-Type", "text/plain; charset=utf-8").length(10).text("Cache-Control", "no-store").body(b"not found\n".to_vec());
+        log::note("404 (tiles host)");
+        return Order::Send(stream, out, Then::Close);
+    }
     if let (3, Some(path)) = (words.len(), after(target, b"/api/contribute/")) {
         let request = receive::Request {
             method,
@@ -499,7 +579,7 @@ fn handle(config: &Config, stream: TcpStream, head: Vec<u8>, rest: Vec<u8>, fron
     } else if target.first() != Some(&b'/') {
         (text("400 Bad Request", "bad path"), false)
     } else {
-        (route(config, target), method == b"HEAD")
+        (route(config, target, tiles_host), method == b"HEAD")
     };
 
     let ok = response.status == "200 OK";
@@ -518,6 +598,9 @@ fn handle(config: &Config, stream: TcpStream, head: Vec<u8>, rest: Vec<u8>, fron
         out = out.field("ETag", &tag);
     }
     out = out.text("Cache-Control", response.cache).text("X-Content-Type-Options", "nosniff").text("Referrer-Policy", "no-referrer");
+    if tile_path(bare) {
+        out = out.field("Access-Control-Allow-Origin", config.tiles_origin.as_bytes());
+    }
     if let Ok(p) = String::from_utf8(target.to_vec()) {
         log::note(format!("{} {} {}", status, p, if not_modified { 0 } else { response.body.len() }).as_str());
     }
@@ -832,6 +915,9 @@ fn main() {
             players: players.clone(),
             web: web::Web::new(players),
             local,
+            tiles_host: setting("TILES_HOST", "").to_ascii_lowercase(),
+            tiles_url: setting("TILES_URL", ""),
+            tiles_origin: setting("TILES_ORIGIN", "*"),
         },
         net: net.clone(),
         jobs: jobs.clone(),

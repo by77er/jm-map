@@ -69,6 +69,7 @@ jobs:
           python3 dev/faces_test.py out/jm-map
           python3 dev/history_test.py out/jm-map
           python3 dev/live_test.py out/jm-map
+          python3 dev/cdn_test.py out/jm-map
           cp play/faces.py out/faces.py
 
       # For the machine's daily advisory check: rattle-tls's own lock file and checker, at the very
