@@ -1,6 +1,7 @@
 package sharedmap.upload;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
@@ -478,6 +479,23 @@ class CourierTest {
     assertTrue(server.positions().get(1).contains("\"yaw\":270"));
     until("again while standing still", () -> server.positions().size() == 3);
     assertTrue(courier.status().markers());
+  }
+
+  @Test
+  void theFirstPositionAfterARespawnSaysThePlayerDied() throws InterruptedException {
+    join();
+    courier.position(HERE);
+    until("shown", () -> server.positions().size() == 1);
+    courier.position(new Spot(Dimension.OVERWORLD, 0, 64, 0, 0, true));
+    courier.position(new Spot(Dimension.OVERWORLD, 1, 64, 0, 0)); // before that one went
+    until("back after dying", () -> server.positions().size() == 2);
+    assertTrue(
+        server
+            .positions()
+            .get(1)
+            .endsWith("\"x\":1,\"y\":64,\"z\":0,\"yaw\":0,\"everybody\":true,\"died\":true}"));
+    until("again while standing still", () -> server.positions().size() == 3);
+    assertFalse(server.positions().get(2).contains("died"), "only once");
   }
 
   @Test

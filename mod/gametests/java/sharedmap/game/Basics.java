@@ -2,6 +2,7 @@ package sharedmap.game;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.util.Objects;
 import net.fabricmc.fabric.api.client.gametest.v1.context.TestDedicatedServerContext;
 import sharedmap.testkit.FakeMapServer;
 import sharedmap.upload.Link;
@@ -40,6 +41,7 @@ final class Basics {
       CompareLand.check(server, got);
       Player.check(!Player.isStoredOnDisk(), "nothing was written to disk");
       edits(player, server, map, got);
+      death(player, server, map);
     }
     player.game().waitTicks(20);
     Player.check(!Player.isCollecting(), "nothing is recorded after leaving");
@@ -65,6 +67,24 @@ final class Basics {
     comeBack(map);
     player.until("it arrives later", () -> got.onTop(3, 201, 3, "emerald_block"));
     player.until("the disk is empty again", () -> !Player.isStoredOnDisk());
+  }
+
+  /** The first position after a respawn says that the player died, and only that one. */
+  private static void death(Player player, TestDedicatedServerContext server, FakeMapServer map) {
+    player.until("the marker is on the map", () -> !map.positions().isEmpty());
+    Player.check(map.positions().stream().noneMatch(p -> p.contains("died")), "nobody died yet");
+    server.runCommand("kill @a");
+    player.until(
+        "the player is dead",
+        () -> player.game().computeOnClient(c -> c.player != null && c.player.isDeadOrDying()));
+    player.game().waitTicks(60);
+    player.game().runOnClient(c -> Objects.requireNonNull(c.player).respawn());
+    player.until(
+        "the map hears of it",
+        () -> map.positions().stream().anyMatch(p -> p.contains("\"died\":true")));
+    player.game().waitTicks(300);
+    Player.check(
+        map.positions().stream().filter(p -> p.contains("died")).count() == 1, "only once");
   }
 
   static void comeBack(FakeMapServer map) {

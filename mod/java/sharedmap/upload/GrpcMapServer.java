@@ -127,6 +127,9 @@ final class GrpcMapServer implements MapServer {
             .signed(3, spot.y())
             .signed(4, spot.z())
             .number(5, spot.yaw());
+    if (spot.died()) {
+      position.number(6, 1); // bool died
+    }
     return share(server, key, world).tell(upload(0).message(3, position), true);
   }
 

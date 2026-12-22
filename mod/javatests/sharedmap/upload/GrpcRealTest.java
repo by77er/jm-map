@@ -100,6 +100,9 @@ class GrpcRealTest {
       assertEquals(new Answer.Accepted(), grpc.position(address, key, WORLD, spot));
       until("the marker is on the map", () -> players().contains("\"Tester\""));
       assertTrue(players().contains("\"x\":40"), players());
+      var back = new Spot(Dimension.OVERWORLD, 41, 70, -12, 90, true);
+      assertEquals(new Answer.Accepted(), grpc.position(address, key, WORLD, back), "after dying");
+      until("it moves", () -> players().contains("\"x\":41"));
       assertEquals(new Answer.Accepted(), grpc.dropPosition(address, key, WORLD, GOODBYE));
       until("and it goes", () -> players().equals("[]"));
 
@@ -118,6 +121,10 @@ class GrpcRealTest {
           "Alex", assertInstanceOf(Answer.Welcome.class, json.hello(address, alex)).friend());
       assertEquals(new Answer.Accepted(), grpc.send(address, alex, WORLD, land));
       assertEquals(new Answer.Accepted(), json.send(address, alex, WORLD, land));
+      assertEquals(
+          new Answer.Accepted(),
+          json.position(address, alex, WORLD, new Spot(Dimension.OVERWORLD, 0, 64, 0, 0, true)),
+          "after dying, as JSON");
       assertEquals(new Answer.Accepted(), grpc.position(address, alex, WORLD, spot));
       until("Alex is on the map", () -> players().contains("\"Alex\""));
       assertEquals(new Answer.Accepted(), grpc.dropPosition(address, alex, WORLD, GOODBYE));

@@ -99,6 +99,10 @@ public final class Courier implements AutoCloseable {
   private record Checked(Batch batch, Batch rest) {}
 
   private Optional<Spot> spot = Optional.empty();
+
+  /** The player came back after dying, and the next position sent says so. */
+  private boolean died;
+
   private Optional<Spot> spotSent = Optional.empty();
   private long spotSentAt;
   private long spotQuestion = -1;
@@ -276,12 +280,16 @@ public final class Courier implements AutoCloseable {
           outbox.add(c, now());
         }
       }
-      case Message.Position(Spot s) -> spot = Optional.of(s);
+      case Message.Position(Spot s) -> {
+        died |= s.died();
+        spot = Optional.of(s.withDied(false));
+      }
       case Message.AskSignIn(var answer) -> askSignIn(answer);
       case Message.Configure(Settings s) -> configure(outbox, s);
       case Message.Enter(Optional<WorldCode> w) -> {
         world = w;
         spot = Optional.empty();
+        died = false;
         markerRefused = false;
         told.remove(Notice.Trouble.SERVER_NOT_ACCEPTED);
         told.removeIf(n -> n instanceof Notice.Sharing);
@@ -430,16 +438,20 @@ public final class Courier implements AutoCloseable {
             && spot.isPresent()
             && world.filter(this::isWanted).isPresent();
     if (wanted) {
-      long every = spot.equals(spotSent) ? STILL_EVERY : MOVED_EVERY;
+      long every = spot.equals(spotSent) && !died ? STILL_EVERY : MOVED_EVERY;
       if (spotSent.isEmpty() || now - spotSentAt >= every) {
-        Spot s = spot.get();
+        Spot s = spot.get().withDied(died);
+        died = false;
         WorldCode w = world.get();
         spotSent = spot;
         spotSentAt = now;
         markerIn = world;
         spotQuestion = ask(() -> server.position(address, key, w, s));
       }
-    } else if (markerIn.isPresent()) {
+    } else {
+      died = false; // a death is only news to a map that shows the marker
+    }
+    if (!wanted && markerIn.isPresent()) {
       WorldCode w = markerIn.get();
       markerIn = Optional.empty();
       dropping = Optional.of(w);

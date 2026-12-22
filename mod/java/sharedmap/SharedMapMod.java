@@ -43,6 +43,12 @@ public final class SharedMapMod implements ClientModInitializer {
   private Optional<WorldCode> world = Optional.empty();
   private int ticks;
 
+  /** The player was seen dead, and hasn't come back yet. */
+  private boolean dead;
+
+  /** The player came back after dying, and no position has said so yet. */
+  private boolean respawned;
+
   public SharedMapMod() {
     Path game = FabricLoader.getInstance().getGameDir();
     Path settings = FabricLoader.getInstance().getConfigDir().resolve("sharedmap.json");
@@ -86,9 +92,19 @@ public final class SharedMapMod implements ClientModInitializer {
     if (client.level != null && client.player != null) {
       Optional<WorldCode> recording = recording();
       capture.tick(client.level, client.player, recording);
+      noticeDeath(client.player);
       if (recording.isPresent() && ++ticks % POSITION_EVERY == 0) {
         position(client.level, client.player);
       }
+    }
+  }
+
+  private void noticeDeath(LocalPlayer player) {
+    if (player.isDeadOrDying()) {
+      dead = true;
+    } else if (dead) {
+      dead = false;
+      respawned = true;
     }
   }
 
@@ -96,6 +112,8 @@ public final class SharedMapMod implements ClientModInitializer {
    * Only when the player wants their marker on the map. A record a second costs next to nothing.
    */
   private void position(ClientLevel level, LocalPlayer player) {
+    boolean died = respawned;
+    respawned = false;
     if (!courier.status().settings().shareLocation()) {
       return;
     }
@@ -107,7 +125,8 @@ public final class SharedMapMod implements ClientModInitializer {
               player.getBlockX(),
               player.getBlockY(),
               player.getBlockZ(),
-              Math.round(player.getYRot())));
+              Math.round(player.getYRot()),
+              died));
     }
   }
 
@@ -129,6 +148,8 @@ public final class SharedMapMod implements ClientModInitializer {
         capture.leave();
       }
       connection = now;
+      dead = false;
+      respawned = false;
       world = now.isPresent() ? currentWorld.code(client) : Optional.empty();
       courier.enter(world);
     }
