@@ -59,23 +59,6 @@ rattle_binary(
     ],
 )
 
-# The Python stand-in, serving the same page and viewer from runfiles. Needs python3 on PATH.
-sh_binary(
-    name = "mock",
-    srcs = ["run.sh"],
-    args = [
-        "dev/mock_server.py",
-        "$(rootpath //web:index.html)",
-        "$(rootpaths //viewer)",
-    ],
-    data = [
-        "dev/mock_server.py",
-        "//viewer",
-        "//web:files",
-        "//web:index.html",
-    ],
-)
-
 # Tests of what Rattle doesn't prove of the queue: `bazel run //:queue_test`.
 [genrule(
     name = "queue_test_" + to,

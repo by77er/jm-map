@@ -66,11 +66,6 @@ pub fn read(body: &[u8]) -> Result<Place, &'static str> {
     else {
         return Err("x, y, z and yaw must be whole numbers in range.");
     };
-    // Older mods say whether everybody may see it. Everybody may: what the map shows is public.
-    match value.get("everybody") {
-        None | Some(json::Value::Bool(_)) => {}
-        Some(_) => return Err("everybody must be true or false."),
-    }
     Ok(Place { dimension, x, y, z, yaw })
 }
 
@@ -100,7 +95,7 @@ impl Players {
         self.markers.lock().retain(|m| m.friend.as_str() != friend);
     }
 
-    /// The markers that count now: sent lately, by a friend whose key still works, from a server
+    /// The markers that count now: sent lately, by a friend who may still upload, from a server
     /// that is on the list and on, while uploads are taken.
     #[unconfined]
     pub fn now(&self, dir: &Store, now: i64) -> Vec<Marker> {

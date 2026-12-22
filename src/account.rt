@@ -1,7 +1,7 @@
 //! Signing in on the map's page, so that friends can change waypoints there: map-mod's PROTOCOL.md,
 //! "Sign-in links". Reading the map needs nobody to sign in; only changes do.
 //!
-//! A friend's mod asks for a link with their key. Its secret works once, for 5 minutes, and is kept
+//! A friend's mod asks for a link with the group code and their name. Its secret works once, for 5 minutes, and is kept
 //! only as a hash, in memory. Opening it signs that browser in: it gets a session, a cookie that the
 //! server keeps only the hash of, in uploads/sessions, for 30 days. It ends sooner on signing out,
 //! or when the friend is removed.

@@ -56,8 +56,7 @@ jm-map uploads on
 Everyone uses the one group code, and the mod says the player's Minecraft name with it. A name seen
 this way joins the friends list by itself, with its own land, marker and face; the map only checks
 that it looks like a Minecraft name. `jm-map group-code new` again makes a new code, and the old one
-stops. A friend can still have a key of their own (`jm-map friends add NAME`); with that, the key's
-name counts, and the group code can't use that name.
+stops.
 
 One entry covers the Overworld, the Nether and the End. Land of any server or Realm whose code isn't on
 the list is refused, so nobody's single-player game ends up on the map. Each one's land is kept apart. The
@@ -67,10 +66,9 @@ the same, so run `jm-map servers fresh NAME` then.
 
 | Command | |
 | --- | --- |
-| `jm-map group-code show` / `off` | where the group code is; `off` stops it, and those who came with it |
-| `jm-map friends list` | who can upload, and how much they have sent |
-| `jm-map friends add NAME` | a key of their own, in a file only you can read |
-| `jm-map friends remove NAME` | they can't upload any more, with the group code or a key; what they sent stays |
+| `jm-map group-code show` / `off` | where the group code is; `off` stops all uploads until there is a new one |
+| `jm-map friends list` | who has uploaded, by Minecraft name, and how much |
+| `jm-map friends remove NAME` | they can't upload any more; what they sent stays. Works for a name that hasn't come yet too |
 | `jm-map friends remove NAME --erase` | and what they sent goes too |
 | `jm-map servers list` / `rename NAME NEW` / `on NAME` / `off NAME` | the servers and Realms that land may come from |
 | `jm-map servers remove NAME` | refuse its land from now on; what was sent of it stays |
@@ -112,7 +110,7 @@ The server writes only to its own folder, `~/.local/share/jm-map` (or `DATA_DIR`
 
 | Folder | |
 | --- | --- |
-| `uploads` | friends' keys and Minecraft UUIDs, sign-ins, what they sent, and the waypoints; nothing in it is served. Back this one up |
+| `uploads` | the group code, friends' Minecraft UUIDs, sign-ins, what they sent, and the waypoints; nothing in it is served. Back this one up |
 | `drawn`, `thumbs` | the tiles, and their thumbnails |
 | `faces` | friends' faces, which `play/faces.py` fetches |
 | `biomes` | the biome index |

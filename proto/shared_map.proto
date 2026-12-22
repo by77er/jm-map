@@ -12,7 +12,8 @@ option java_multiple_files = true;
 option optimize_for = LITE_RUNTIME;
 
 // Every call carries this metadata:
-//   authorization: Bearer <key>        the friend's key, as today
+//   authorization: Bearer <code>       the group code, as for JSON
+//   x-player: <Minecraft name>         who is uploading, as X-Player for JSON
 //   x-world: <64 hex digits>           the server or Realm, for Share and SignIn
 //   user-agent: sharedmap/<version>    gRPC adds its own part after it
 service Contribute {

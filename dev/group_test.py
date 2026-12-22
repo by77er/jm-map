@@ -38,7 +38,7 @@ def run(binary, front_binary):
         ca, cert, keyfile = tls_test.make_certs(folder)
         data = os.path.join(folder, "data")
         os.mkdir(data)
-        tester = base.setup(binary, data)
+        base.setup(binary, data)
         port, plain, inner = base.free_port(), base.free_port(), base.free_port()
         server = base.start(binary, data, plain, {"FRONT_PORT": str(inner)})
         log = open(os.path.join(folder, "front.log"), "wb")
@@ -52,9 +52,10 @@ def run(binary, front_binary):
                 time.sleep(0.1)
 
         def ask(method, path, key, player=None, body=b"", extra=b""):
+            extra = b"Authorization: Bearer " + key + b"\r\n" + extra
             if player is not None:
                 extra += b"X-Player: " + player.encode() + b"\r\n"
-            answer = base.ask(plain, base.contribute(method, path, key, len(body) if method != b"GET" else None, extra, body))
+            answer = base.ask(plain, base.contribute(method, path, None, len(body) if method != b"GET" else None, extra, body))
             text = base.body(answer)
             return base.status(answer), (json.loads(text) if text.startswith(b"{") else None)
 
@@ -64,6 +65,7 @@ def run(binary, front_binary):
         def friends():
             return cli(binary, data, "friends", "list")[1]
 
+        rc, said = cli(binary, data, "group-code", "off")
         rc, said = cli(binary, data, "group-code", "show")
         check("show: none", rc == 0 and "no group code" in said, said)
         rc, said = cli(binary, data, "group-code", "new")
@@ -91,11 +93,13 @@ def run(binary, front_binary):
         check("too long a name: 401", s == 401, (s, b))
         s, b = hello(b"smg_" + b"A" * 43, "Steve")
         check("a wrong group code: 401", s == 401, (s, b))
-        s, b = hello(group, "tester")
-        check("a name with a key of its own: 401", s == 401, (s, b))
-        s, b = hello(tester, "Steve")
-        check("a personal key: its own name wins", s == 200 and b["name"] == "tester", (s, b))
-
+        with open(os.path.join(data, "uploads", "friends"), "a") as f:
+            f.write("abcdefgh\t" + "0" * 64 + "\t1\tactive\tby73\n")
+        s, b = hello(group, "BY73")
+        check("an old friend's line: the group code works", s == 200 and b["name"] == "by73", (s, b))
+        s, b = hello(group, "Bob")
+        listed = open(os.path.join(data, "uploads", "friends")).read()
+        check("Bob comes, and the old line keeps its id but not its hash", s == 200 and "abcdefgh\tgroup\t1\tactive\tby73" in listed and "0" * 64 not in listed, (s, b))
         place = json.dumps({"dimension": "minecraft:overworld", "x": 5, "y": 64, "z": 6, "yaw": 0}).encode()
         s, _ = ask(b"POST", b"v1/position", group, "Alex", place, b"Content-Type: application/json\r\n")
         check("a position with the group code", s == 204, s)
@@ -122,16 +126,22 @@ def run(binary, front_binary):
         check("remove Steve", rc == 0, said)
         s, b = hello(group, "Steve")
         check("Steve is kept out", s == 401, (s, b))
-        check("Alex still gets in", hello(group, "Alex")[0] == 200)
+        rc, said = cli(binary, data, "friends", "remove", "ALEX")
+        check("remove, whatever the case", rc == 0 and hello(group, "alex")[0] == 401, said)
+        rc, said = cli(binary, data, "friends", "remove", "Herobrine")
+        check("keep out a name that hasn't come", rc == 0 and hello(group, "herobrine")[0] == 401, said)
+        rc, said = cli(binary, data, "friends", "remove", "no such name")
+        check("remove: not a Minecraft name", rc == 1, said)
+        check("friends add is gone", cli(binary, data, "friends", "add", "Ann")[0] == 2)
+        check("the list holds no hashes", all(l.split("\t")[1] == "group" for l in open(os.path.join(data, "uploads", "friends")).read().splitlines()))
+        check("Bob still gets in", hello(group, "Bob")[0] == 200)
 
         rc, said = cli(binary, data, "group-code", "new")
-        check("a new code: the old one stops", hello(group, "Alex")[0] == 401)
+        check("a new code: the old one stops", hello(group, "Bob")[0] == 401)
         new = open(path).read().strip().encode()
-        check("a new code: it works", hello(new, "Alex")[0] == 200)
-        check("a personal key still works", hello(tester)[0] == 200)
+        check("a new code: it works", hello(new, "Bob")[0] == 200)
         rc, said = cli(binary, data, "group-code", "off")
-        check("off", rc == 0 and not os.path.exists(path) and hello(new, "Alex")[0] == 401, said)
-        check("a personal key works after off", hello(tester)[0] == 200)
+        check("off", rc == 0 and not os.path.exists(path) and hello(new, "Bob")[0] == 401, said)
         check("the map server is still up", server.poll() is None)
         check("the front end is still up", front.poll() is None)
     finally:

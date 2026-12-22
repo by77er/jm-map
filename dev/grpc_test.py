@@ -149,6 +149,8 @@ class Connection:
                    ("content-type", "application/grpc"), ("te", "trailers"), ("user-agent", "sharedmap/test")]
         if key:
             headers.append(("authorization", "Bearer " + key))
+            if not any(k == "x-player" for k, _ in extra):
+                headers.append(("x-player", "tester"))
         if world:
             headers.append(("x-world", world))
         self.conn.send_headers(stream, headers + list(extra))
@@ -268,7 +270,7 @@ def run(binary, front_binary):
         check("Hello answers", code == 0 and reply is not None, (code, fields))
         reply = reply or {}
         check("Hello: protocol 2", one(reply, 1) == 2, reply)
-        check("Hello: whose key", one(reply, 3) == b"tester", reply.get(3))
+        check("Hello: who it is", one(reply, 3) == b"tester", reply.get(3))
         servers = [parse(s) for s in reply.get(4, [])]
         check("Hello: the server on the list", any(one(s, 1) == base.SERVER_CODE.encode() for s in servers), servers)
         features = reply.get(5, [])

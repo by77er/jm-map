@@ -1,6 +1,6 @@
 #!/bin/bash
 # Packs the map's own folder (DATA_DIR) for moving it to another machine: friends, keys, sign-ins,
-# what they sent, waypoints, tiles and faces. Nothing of JourneyMap's is in it.
+# what they sent, waypoints, tiles and faces.
 #
 #   export.sh OUT.tar.gz     writes the archive, and OUT.tar.gz.sha256 with a SHA-256 of every file
 #

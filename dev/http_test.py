@@ -78,18 +78,22 @@ def get(path, extra=b""):
 def contribute(method, path, key=None, length=None, extra=b"", body=b""):
     h = method + b" /api/contribute/" + path + b" HTTP/1.1\r\nHost: test\r\nX-World: " + SERVER_CODE.encode() + b"\r\n"
     if key is not None:
-        h += b"Authorization: Bearer " + key + b"\r\n"
+        h += b"Authorization: Bearer " + key + b"\r\nX-Player: " + PLAYER + b"\r\n"
     if length is not None:
         h += b"Content-Length: " + str(length).encode() + b"\r\n"
     return h + extra + b"\r\n" + body
 
 
+# The name the tests upload as, with the group code.
+PLAYER = b"tester"
+
+
 def setup(binary, data):
+    """Makes the group code and gives it."""
     env = dict(os.environ, DATA_DIR=data)
-    for words in (["friends", "add", "tester"], ["servers", "add", SERVER_CODE, "test"], ["uploads", "on"]):
+    for words in (["group-code", "new"], ["servers", "add", SERVER_CODE, "test"], ["uploads", "on"]):
         subprocess.run([binary] + words, env=env, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    keys = [os.path.join(root, f) for root, _, files in os.walk(data) for f in files if f == "tester.txt"]
-    with open(keys[0], "rb") as f:
+    with open(os.path.join(data, "uploads", "keys", "group-code.txt"), "rb") as f:
         return f.read().strip()
 
 
@@ -170,7 +174,7 @@ def run(binary, dump):
         check("a body that doesn't come whole gets an answer in time", status(a) in (503, 400), a[:300])
         a = keep("delete position", ask(port, contribute(b"DELETE", b"v1/position", key)))
         check("DELETE position is 204", status(a) == 204 and header(a, b"content-length") is None)
-        codes = [status(ask(port, contribute(b"GET", b"v1/hello", b"smk_aaaaaaaa_" + b"x" * 43))) for _ in range(25)]
+        codes = [status(ask(port, contribute(b"GET", b"v1/hello", b"smg_" + b"x" * 43))) for _ in range(25)]
         check("wrong keys are slowed down", codes[0] == 401 and codes[-1] == 429, codes)
 
         server.terminate()

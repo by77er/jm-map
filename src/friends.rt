@@ -7,19 +7,19 @@
 //!                shown=<64 hex>    the server whose land is on the map
 //!   servers    the servers and Realms they may send land of, a line each: code, `on`, `off` or
 //!              `removed`, and the name, with tabs between
-//!   friends    a line each: id, SHA-256 of the key's secret, when added, `active` or `removed`,
-//!              and the name, with tabs between
-//!   keys/<name>.txt   a new friend's key, to send to them; the server never reads it
-//!   group      the group code's SHA-256: one key that everyone may use, saying who they are in
-//!              X-Player. A name seen with it is added to `friends`, marked `group` in place of a
-//!              key's hash, so it has land, a marker and a face of its own, and `remove` keeps it out
+//!   group      the group code's SHA-256. Everyone uploads with the one code, and says who they
+//!              are in X-Player, their Minecraft name
 //!   keys/group-code.txt   the group code, to give out; the server never reads it
+//!   friends    a line each: id, `group`, when added, `active` or `removed`, and the Minecraft name,
+//!              with tabs between. A name is added the first time it comes, so it has land, a
+//!              marker and a face of its own; `friends remove` keeps it out. (The second column
+//!              once held the hash of a key of the friend's own; it is no longer read.)
 //!   land/<code>/   what they sent of each server (uploads.rt)
 //!   archive/<time>/   a server's land from before a fresh start (see `fresh`)
 //!
 //! A server's code is what the mod makes of its address, or of the Realm's number and slot. One entry
 //! covers its Overworld, Nether and End. It keeps land from anywhere else, such as someone's
-//! single-player games, off the map. It is no secret and proves nothing: only the key does.
+//! single-player games, off the map. It is no secret and proves nothing: only the group code does.
 //!
 //! It is managed by running this program with arguments on the server's own machine; `help` below
 //! lists them. Nothing here can be reached from the web. The server looks at these files again for
@@ -36,9 +36,8 @@ use crate::store::{shown, Store};
 #[derive(Drop, Clone)]
 pub struct Friend {
     pub id: String,
-    hash: String,
     added: String,
-    /// Whether their key works. What a removed friend sent stays, unless it was erased too.
+    /// Whether they may upload. What a removed friend sent stays, unless it was erased too.
     pub active: bool,
     pub name: String,
 }
@@ -157,8 +156,8 @@ pub fn list(dir: &Store) -> Vec<Friend> {
     };
     for line in text.lines() {
         let parts: Vec<&str> = line.split('\t').collect();
-        if let (Some(id), Some(hash), Some(added), Some(state), Some(name)) =
-            (parts.first(), parts.get(1), parts.get(2), parts.get(3), parts.get(4))
+        if let (Some(id), Some(added), Some(state), Some(name)) =
+            (parts.first(), parts.get(2), parts.get(3), parts.get(4))
         {
             // The id names folders.
             if id.len() != 8 || !id.as_bytes().iter().all(|&c| (c >= b'a' && c <= b'z') || (c >= b'2' && c <= b'7')) {
@@ -166,7 +165,6 @@ pub fn list(dir: &Store) -> Vec<Friend> {
             }
             out.push(Friend {
                 id: String::from(*id),
-                hash: String::from(*hash),
                 added: String::from(*added),
                 active: *state == "active",
                 name: String::from(*name),
@@ -176,36 +174,14 @@ pub fn list(dir: &Store) -> Vec<Friend> {
     out
 }
 
-/// Whose key an `Authorization` header holds.
-#[unconfined]
-pub fn check(dir: &Store, authorization: &[u8]) -> Option<Friend> {
-    let key = authorization.strip_prefix(b"Bearer smk_")?;
-    let id = key.get(..8)?;
-    let secret = key.get(8..)?.strip_prefix(b"_")?;
-    if secret.len() != 43 {
-        return None;
-    }
-    let hash = sha256::hex(&sha256::hash(secret));
-    let mut found: Option<Friend> = None;
-    for friend in list(dir) {
-        if friend.active && friend.id.as_bytes() == id && sha256::same(friend.hash.as_bytes(), hash.as_bytes()) {
-            found = Some(friend);
-        }
-    }
-    found
-}
-
-/// What a friend who came with the group code has in place of a key's hash.
-const GROUP: &str = "group";
-
 /// A Minecraft name: 1 to 16 letters, digits or _.
 pub fn is_player(name: &[u8]) -> bool {
     !name.is_empty() && name.len() <= 16 && name.iter().all(|&c| c.is_ascii_alphanumeric() || c == b'_')
 }
 
-/// Who uses the group code, by the name in X-Player; a new name is added. None if it isn't the
-/// group code, the name isn't one, it has a key of its own, or it was removed. `writing` keeps two
-/// requests from adding at once.
+/// Who uses the group code, by the name in X-Player, whatever its case; a new name is added. None
+/// if it isn't the group code, the name isn't one, or it was removed. `writing` keeps two requests
+/// from adding at once.
 #[unconfined]
 pub fn by_group(dir: &Store, authorization: &[u8], player: Option<&[u8]>, writing: &std::sync::Mutex<()>) -> Option<Friend> {
     let secret = authorization.strip_prefix(b"Bearer smg_")?;
@@ -226,16 +202,12 @@ pub fn by_group(dir: &Store, authorization: &[u8], player: Option<&[u8]>, writin
     let _one = writing.lock();
     let mut friends = list(dir);
     if let Some(friend) = friends.iter().find(|f| f.name.to_ascii_lowercase() == low) {
-        if friend.active && friend.hash.as_str() == GROUP {
+        if friend.active {
             return Some(friend.clone());
         }
         return None;
     }
-    let id = letters(&random(5)?, b"abcdefghijklmnopqrstuvwxyz234567", 5, 8);
-    if friends.iter().any(|f| f.id == id) {
-        return None;
-    }
-    let friend = Friend { id, hash: String::from(GROUP), added: format!("{}", clock::now()), active: true, name };
+    let friend = new_friend(&friends, name, true)?;
     friends.push(friend.clone());
     if !save_list(dir, &friends) {
         return None;
@@ -276,7 +248,7 @@ fn group_code(dir: &Store, word: &str) -> i32 {
         "off" => {
             dir.remove(&dir.join("group"));
             dir.remove(&file);
-            log::tell("There is no group code now. Friends who came with it can't upload until there is one again.");
+            log::tell("There is no group code now, so nobody can upload until there is one again.");
             0
         }
         _ => help(),
@@ -288,7 +260,7 @@ fn save_list(dir: &Store, friends: &[Friend]) -> bool {
     let mut text = String::new();
     for f in friends.iter() {
         let state = if f.active { "active" } else { "removed" };
-        text.push_str(format!("{}\t{}\t{}\t{}\t{}\n", f.id, f.hash, f.added, state, f.name).as_str());
+        text.push_str(format!("{}\tgroup\t{}\t{}\t{}\n", f.id, f.added, state, f.name).as_str());
     }
     dir.save(&dir.join("friends"), text.as_bytes())
 }
@@ -331,6 +303,7 @@ pub fn letters(bytes: &[u8], alphabet: &[u8], bits: u32, count: usize) -> String
     String::from_utf8(out).unwrap_or(String::new())
 }
 
+/// A server's name.
 fn good_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 32
@@ -341,76 +314,57 @@ fn good_name(name: &str) -> bool {
         })
 }
 
+/// A friend with a new id, or None if there are no random numbers or the id is taken (rarely).
 #[unconfined]
-fn add(dir: &Store, name: &str) -> i32 {
-    if !good_name(name) {
-        log::note("A name is 1 to 32 letters, digits, spaces, - or _.");
-        return 1;
-    }
-    let mut friends = list(dir);
-    if friends.iter().any(|f| f.name.as_str() == name) {
-        log::note(format!("There is already a friend called {}. Remove them with --erase first, or pick another name.", name).as_str());
-        return 1;
-    }
-    let (Some(for_id), Some(for_secret)) = (random(5), random(32)) else {
-        log::note("Can't get random numbers from /dev/urandom.");
-        return 1;
-    };
-    let id = letters(&for_id, b"abcdefghijklmnopqrstuvwxyz234567", 5, 8);
-    let secret = letters(&for_secret, b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_", 6, 43);
+fn new_friend(friends: &[Friend], name: String, active: bool) -> Option<Friend> {
+    let id = letters(&random(5)?, b"abcdefghijklmnopqrstuvwxyz234567", 5, 8);
     if friends.iter().any(|f| f.id == id) {
-        log::note("Please try again.");
-        return 1;
+        return None;
     }
-    let keys = dir.join("keys");
-    let file = keys.join(format!("{}.txt", name).as_str());
-    let key = format!("smk_{}_{}\n", id, secret);
-    if !dir.save(&file, key.as_bytes()) {
-        log::note(format!("Can't write {}.", shown(&file)).as_str());
-        return 1;
-    }
-    let hash = sha256::hex(&sha256::hash(secret.as_bytes()));
-    friends.push(Friend { id, hash, added: format!("{}", clock::now()), active: true, name: String::from(name) });
-    if !save_list(dir, &friends) {
-        dir.remove(&file);
-        log::note("Can't write the list of friends.");
-        return 1;
-    }
-    log::tell(format!("Added {}. Their key is in this file, which only you can read:", name).as_str());
-    log::tell(format!("{}", shown(&file)).as_str());
-    log::tell("Send it to them privately. You can delete the file afterwards; the server doesn't need it.");
-    0
+    Some(Friend { id, added: format!("{}", clock::now()), active, name })
 }
 
 #[unconfined]
 fn remove(dir: &Store, name: &str, erase: bool) -> i32 {
-    let mut friends = list(dir);
-    let Some(at) = friends.iter().position(|f| f.name.as_str() == name) else {
-        log::note(format!("There is no friend called {}.", name).as_str());
+    if !is_player(name.as_bytes()) {
+        log::note("A Minecraft name is 1 to 16 letters, digits or _.");
         return 1;
-    };
+    }
+    let low = name.to_ascii_lowercase();
+    let mut friends = list(dir);
     let mut id = String::new();
-    if let Some(friend) = friends.get_mut(at) {
-        friend.active = false;
-        id = friend.id.clone();
+    let mut known = false;
+    for friend in friends.iter_mut() {
+        if friend.name.to_ascii_lowercase() == low {
+            friend.active = false;
+            id = friend.id.clone();
+            known = true;
+        }
     }
-    // The key stops working first. Once the friend is off the list, the server also ignores and
-    // clears away anything left of theirs, such as an upload that was arriving at that moment.
-    if erase {
-        friends.retain(|f| f.name.as_str() != name);
+    // Someone who hasn't come yet is kept out by a line of their own.
+    if !known {
+        let Some(friend) = new_friend(&friends, String::from(name), false) else {
+            log::note("Please try again.");
+            return 1;
+        };
+        friends.push(friend);
     }
+    // They can't upload first. Once the friend is off the list, the server also ignores and clears
+    // away anything left of theirs, such as an upload that was arriving at that moment. An erased
+    // name stays on the list, removed, so it is still kept out.
     if !save_list(dir, &friends) {
         log::note("Can't write the list of friends. Nothing was changed.");
         return 1;
     }
-    dir.remove(&dir.join("keys").join(format!("{}.txt", name).as_str()));
-    if erase {
+    if !known {
+        log::tell(format!("{} hasn't uploaded. They can't now.", name).as_str());
+    } else if erase {
         for server in servers(dir) {
             crate::uploads::erase(dir, &land(dir, server.code.as_str()), id.as_str());
         }
-        log::tell(format!("{}'s key no longer works, and what they sent is gone. The map redraws in a moment.", name).as_str());
+        log::tell(format!("{} can't upload any more, and what they sent is gone. The map redraws in a moment.", name).as_str());
     } else {
-        log::tell(format!("{}'s key no longer works. What they sent stays on the map; use --erase to take it off too.", name).as_str());
+        log::tell(format!("{} can't upload any more. What they sent stays on the map; use --erase to take it off too.", name).as_str());
     }
     0
 }
@@ -419,7 +373,7 @@ fn remove(dir: &Store, name: &str, erase: bool) -> i32 {
 fn show(dir: &Store) -> i32 {
     let friends = list(dir);
     if friends.is_empty() {
-        log::tell("No friends yet. Add one with: jm-map friends add NAME");
+        log::tell("No friends yet. They are added when they first upload with the group code.");
     }
     for f in friends.iter() {
         let state = if f.active { "can upload" } else { "removed, what they sent is kept" };
@@ -672,9 +626,9 @@ fn help() -> i32 {
     log::note("jm-map                           serve the map");
     log::note("jm-map group-code new|show|off   one code that everyone uploads with, saying their Minecraft");
     log::note("                                 name; it is in a file only you can read");
-    log::note("jm-map friends list");
-    log::note("jm-map friends add NAME          make a key, in a file only you can read");
-    log::note("jm-map friends remove NAME       stop their uploads; --erase also takes theirs off the map");
+    log::note("jm-map friends list              who has uploaded, by Minecraft name");
+    log::note("jm-map friends remove NAME       stop their uploads, or keep out a name that hasn't come yet;");
+    log::note("                                 --erase also takes theirs off the map");
     log::note("jm-map uploads status|on|off     off also takes what was sent off the map, and keeps it");
     log::note("jm-map uploads pause             take no more, but leave what was sent on the map");
     log::note("jm-map servers list");
@@ -698,11 +652,10 @@ pub fn command(dir: &Store, words: &[String]) -> i32 {
     let words: Vec<&str> = words.iter().map(|w| w.as_str()).collect();
     match words.as_slice() {
         ["friends", "list"] => show(dir),
-        ["friends", "add", name] => add(dir, name),
         ["friends", "remove", name] => remove(dir, name, false),
         ["friends", "remove", name, "--erase"] | ["friends", "remove", "--erase", name] => remove(dir, name, true),
         ["uploads", rest @ ..] => uploads(dir, rest),
-        ["servers", rest @ ..] | ["worlds", rest @ ..] => change_servers(dir, rest),
+        ["servers", rest @ ..] => change_servers(dir, rest),
         ["group-code", word] => group_code(dir, word),
         _ => help(),
     }

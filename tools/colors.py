@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Writes src/colors.txt, the colours for drawing uploaded chunks (see src/colors.rt).
 
-Usage: tools/colors.py <map-mod>/shared/colors.json > src/colors.txt
+Usage: bazel build //mod/colors:table && tools/colors.py bazel-bin/mod/colors/colors.json > src/colors.txt
 
-The colours are plain averages of the game's textures, rounded down, which map-mod exports.
+The colours are plain averages of the game's textures, rounded down, which //mod/colors:table works out.
 Where a block's look isn't the average of its textures, such as a chest's, tools/measured.txt has its
 colour, measured on a test world: a block or one of its states, and the colour."""
 import json

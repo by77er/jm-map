@@ -3,7 +3,6 @@
 One workspace builds all of it:
   //:jm_map         the server, a Rattle program (rattle_binary)
   //viewer:viewer   the viewer, Rust compiled to WebAssembly, then wasm-bindgen for the browser
-  //:mock           runs the Python stand-in server over the same page and viewer
   //:queue_test    tests the queue between the server's threads
 """
 

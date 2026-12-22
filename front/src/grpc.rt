@@ -14,7 +14,7 @@
 //!
 //! Chunks and Have get an Ack each, in turn, one at a time; positions never wait behind them, and
 //! when one is still on its way, only the newest after it is sent. A refusal of the whole stream
-//! (a key that doesn't work, a server that isn't on the list, uploads off) ends it with a status and
+//! (a group code or name that doesn't work, a server that isn't on the list, uploads off) ends it with a status and
 //! the trailer `sharedmap-error`, which holds the JSON API's code for it.
 
 use crate::json::{self, Value};

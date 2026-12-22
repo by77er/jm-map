@@ -9,7 +9,7 @@ FRONT_PORT and a fresh DATA_DIR, and FRONT_BINARY on a free port in front of it,
 and then tries hostile clients. Memory is measured before and after the heavy parts.
 
 Needs curl with HTTP/2, openssl, and for the frame-level attacks the Python packages h2, hpack and hyperframe (on
-PYTHONPATH, such as the wheels in ~/.cache/h2-tools). The folder, its keys and the friend's key are deleted at the end.
+PYTHONPATH, such as the wheels in ~/.cache/h2-tools). The folder, its keys and the group code are deleted at the end.
 """
 
 import os
@@ -119,6 +119,7 @@ def contribute_headers(key=None, extra=()):
     h = ["X-World: " + base.SERVER_CODE]
     if key:
         h.append("Authorization: Bearer " + key)
+        h.append("X-Player: tester")
     return h + list(extra)
 
 
@@ -277,7 +278,7 @@ def hostile(port, ca, data, server, key, curl):
     # A body that comes slowly: the upload gets its answer once BODY_TIME has passed, and no worker waits for it.
     s = tls_socket(port, ca, alpn=("http/1.1",))
     s.sendall(("POST /api/contribute/v1/chunks HTTP/1.1\r\nHost: localhost\r\nX-World: " + base.SERVER_CODE +
-               "\r\nAuthorization: Bearer " + key + "\r\nContent-Encoding: gzip\r\nContent-Length: 1000\r\n\r\nxx").encode())
+               "\r\nAuthorization: Bearer " + key + "\r\nX-Player: tester\r\nContent-Encoding: gzip\r\nContent-Length: 1000\r\n\r\nxx").encode())
     t0 = time.time()
     code, *_ = curl("/api/layers")
     check("while an upload drips in, the map still answers", code == 200, code)
@@ -346,7 +347,7 @@ def shutdown(port, ca, front, key):
     place = b'{"dimension":"overworld","x":1.5,"y":64,"z":-3.25,"yaw":90}'
     up = tls_socket(port, ca, alpn=("http/1.1",))
     up.sendall(("POST /api/contribute/v1/position HTTP/1.1\r\nHost: localhost\r\nX-World: " + base.SERVER_CODE +
-                "\r\nAuthorization: Bearer " + key + "\r\nContent-Type: application/json\r\nContent-Length: " +
+                "\r\nAuthorization: Bearer " + key + "\r\nX-Player: tester\r\nContent-Type: application/json\r\nContent-Length: " +
                 str(len(place)) + "\r\n\r\n").encode() + place[:10])
     time.sleep(0.5)
     t0 = time.time()

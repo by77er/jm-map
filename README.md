@@ -18,7 +18,7 @@ the mod in each player's game ──> server (Rattle) ──> viewer (Rust, WebA
 ```
 
 The map starts empty and fills in as players explore. Each of them has the Fabric mod in
-[mod/](mod/README.md), which sends the land they see. That takes a key, and only land of servers and
+[mod/](mod/README.md), which sends the land they see. That takes the group's code, and only land of servers and
 Realms on the map's list is taken. The mod can also share where its player is, skip land the
 server already has, and open a link that signs its player in on the page, to change waypoints.
 Looking at the map needs no sign-in.
@@ -36,8 +36,7 @@ It needs Linux x86-64, Bazel (the version in `.bazelversion`), and a checkout of
 bazel run //:jm_map
 ```
 
-Then open <http://127.0.0.1:8095>. The other settings are at the top of `src/main.rt`. To try the
-viewer without Minecraft, `bazel run //:mock` serves made-up tiles.
+Then open <http://127.0.0.1:8095>. The other settings are at the top of `src/main.rt`.
 
 [play/README.md](play/README.md) covers keeping it running, the tunnel, and friends' uploads.
 
@@ -51,5 +50,5 @@ viewer without Minecraft, `bazel run //:mock` serves made-up tiles.
 | `mod/` | the Fabric mod that sends what players see |
 | `play/` | installing and serving it |
 | `tools/` | block colours, and packing the page into the binary |
-| `dev/` | the stand-in server behind `//:mock`, and tests |
+| `dev/` | tests |
 | `proofs/` | the tactic Rattle proves the server's checks with |

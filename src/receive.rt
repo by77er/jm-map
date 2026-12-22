@@ -63,7 +63,7 @@ impl Bucket {
     }
 }
 
-/// How much has been asked lately. It holds an entry a friend, never one for a wrong key.
+/// How much has been asked lately. It holds an entry a friend, never one for a wrong code or name.
 #[derive(Drop)]
 struct Asked {
     keys: HashMap<String, Bucket>,
@@ -133,7 +133,7 @@ impl Limits {
         wait
     }
 
-    /// One small limit for all wrong keys together. Right ones never touch it.
+    /// One small limit for all wrong codes and names together. Right ones never touch it.
     fn fail(&self, now: i64) -> Option<i64> {
         self.asked.lock().failed.take(now, 20, 3000)
     }
@@ -188,7 +188,7 @@ pub struct Request<'a> {
     pub chunked: bool,
     /// Who asked, as the front end says (X-Peer), if it came by the front end.
     pub peer: Option<&'a [u8]>,
-    /// The player's Minecraft name, which counts with the group code only.
+    /// The player's Minecraft name (X-Player), which goes with the group code.
     pub player: Option<&'a [u8]>,
 }
 
@@ -258,10 +258,7 @@ fn decide(dir: &Store, limits: &Limits, players: &Players, accounts: &Accounts, 
     }
     let settings = friends::settings(dir);
     let friend = match request.authorization {
-        Some(a) => match friends::check(dir, a) {
-            Some(friend) => Some(friend),
-            None => friends::by_group(dir, a, request.player, &limits.writing),
-        },
+        Some(a) => friends::by_group(dir, a, request.player, &limits.writing),
         None => None,
     };
     if !settings.open {
@@ -278,8 +275,8 @@ fn decide(dir: &Store, limits: &Limits, players: &Players, accounts: &Accounts, 
     let now = clock::now();
     let Some(friend) = friend else {
         return Next::Answer(match limits.fail(now) {
-            None => refuse("401 Unauthorized", "bad_key", "This key doesn't work.", 0),
-            Some(wait) => refuse("429 Too Many Requests", "slow_down", "Too many wrong keys. Please wait.", wait),
+            None => refuse("401 Unauthorized", "bad_key", "This code or name doesn't work.", 0),
+            Some(wait) => refuse("429 Too Many Requests", "slow_down", "Too many wrong codes. Please wait.", wait),
         });
     };
     let wait = if path == b"position" { limits.ask_place(friend.id.as_str(), now) } else { limits.ask(friend.id.as_str(), now) };
@@ -445,7 +442,7 @@ fn ask_have(dir: &Store, friend: &str, server: &str, gzip: bool, body: &[u8]) ->
         Err(why) => return refuse("400 Bad Request", "bad_body", why, 0),
     };
     if !welcome(dir, friend) {
-        return refuse("401 Unauthorized", "bad_key", "This key doesn't work.", 0);
+        return refuse("401 Unauthorized", "bad_key", "This code or name doesn't work.", 0);
     }
     if !friends::takes(dir, server.as_bytes()) {
         return refuse("403 Forbidden", "wrong_world", "This map doesn't take land of this server.", 0);
@@ -473,7 +470,7 @@ fn place(dir: &Store, players: &Players, friend: &str, server: &str, body: &[u8]
         Err(why) => return refuse("400 Bad Request", "bad_body", why, 0),
     };
     if !welcome(dir, friend) {
-        return refuse("401 Unauthorized", "bad_key", "This key doesn't work.", 0);
+        return refuse("401 Unauthorized", "bad_key", "This code or name doesn't work.", 0);
     }
     if !friends::takes(dir, server.as_bytes()) {
         return refuse("403 Forbidden", "wrong_world", "This map doesn't take land of this server.", 0);
@@ -491,7 +488,7 @@ fn store(dir: &Store, friend: &str, server: &str, body: &[u8]) -> Answer {
     };
     // The key may have been taken away while the body came in.
     if !welcome(dir, friend) {
-        return refuse("401 Unauthorized", "bad_key", "This key doesn't work.", 0);
+        return refuse("401 Unauthorized", "bad_key", "This code or name doesn't work.", 0);
     }
     // So may the server.
     if !friends::takes(dir, server.as_bytes()) {
