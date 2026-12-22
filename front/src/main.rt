@@ -521,7 +521,8 @@ async fn exchange(front: Arc<Front>, spot: Spot, request: Request, mut body: Bod
         return;
     };
     let is_head = request.get(b":method") == Some(b"HEAD");
-    let length = request.get(b"content-length").and_then(|v| std::str::from_utf8(v).ok()).and_then(|v| v.parse::<usize>().ok());
+    // rattle-h2 has checked it, and resets a stream whose body isn't that long.
+    let length = request.content_length().and_then(|n| usize::try_from(n).ok());
     let Some(mut map) = ask_map(&front, &head).await else {
         send_status(response, b"503");
         return;
