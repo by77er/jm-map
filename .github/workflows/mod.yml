@@ -1,0 +1,74 @@
+# The Fabric mod: build it, run its unit tests, and publish each new version as a release
+# tagged mod-v<version>. The map server's releases are tagged server-v<version>, so an update
+# checker can tell the two apart.
+#
+# The game tests start Minecraft and need a screen and about 9 GB of memory; they run on a
+# developer's computer, as mod/README.md says.
+name: mod
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "mod/**"
+      - "bazel/**"
+      - "MODULE.bazel"
+      - "MODULE.bazel.lock"
+      - ".bazelrc"
+      - ".bazelversion"
+      - ".github/workflows/mod.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mod-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  mod:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Bazel's downloads, kept between runs
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/bazel-repo
+          key: bazel-repo-${{ hashFiles('MODULE.bazel.lock', '.bazelversion') }}
+          restore-keys: bazel-repo-
+
+      - name: Unit tests
+        run: >
+          bazel test //mod:all //mod/colors:all
+          --repository_cache=~/.cache/bazel-repo
+          --test_output=errors
+
+      - name: The jar
+        id: jar
+        run: |
+          bazel build //mod:shared_map --repository_cache=~/.cache/bazel-repo
+          version=$(sed -n 's/^VERSION = "\(.*\)"$/\1/p' mod/version.bzl)
+          test -n "$version"
+          mkdir -p out
+          cp "bazel-bin/mod/shared-map-$version.jar" out/
+          (cd out && sha256sum "shared-map-$version.jar" > "shared-map-$version.jar.sha256")
+          cat out/*.sha256
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: A release, if this version has none yet
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.jar.outputs.version }}
+        run: |
+          tag="mod-v$VERSION"
+          if gh release view "$tag" > /dev/null 2>&1; then
+            echo "$tag is out already; raise VERSION in mod/version.bzl for a new release."
+            exit 0
+          fi
+          gh release create "$tag" out/* \
+            --target "$GITHUB_SHA" \
+            --title "Shared Map $VERSION (mod)" \
+            --notes "The Fabric mod, version $VERSION. Check the jar against its .sha256 file."
