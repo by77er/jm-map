@@ -117,6 +117,8 @@ struct Asker {
     authorization: Option<Vec<u8>>,
     world: Option<Vec<u8>>,
     agent: Option<Vec<u8>>,
+    /// The player's name, for the group code.
+    player: Option<Vec<u8>>,
 }
 
 impl Asker {
@@ -130,6 +132,7 @@ impl Asker {
             authorization: clean(b"authorization"),
             world: clean(b"x-world"),
             agent: clean(b"user-agent"),
+            player: clean(b"x-player"),
         }
     }
 }
@@ -188,6 +191,9 @@ async fn ask(asker: &Asker, method: &[u8], path: &[u8], kind: Option<&[u8]>, gzi
     }
     if let Some(a) = &asker.agent {
         header(&mut head, b"user-agent", a);
+    }
+    if let Some(p) = &asker.player {
+        header(&mut head, b"x-player", p);
     }
     if let Some(kind) = kind {
         header(&mut head, b"content-type", kind);

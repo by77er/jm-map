@@ -417,6 +417,7 @@ fn handle(config: &Config, stream: TcpStream, head: Vec<u8>, rest: Vec<u8>, fron
             encoding: header(&head, b"content-encoding"),
             chunked: header(&head, b"transfer-encoding").is_some(),
             peer: if front { Some(header(&head, b"x-peer").unwrap_or(b"")) } else { None },
+            player: header(&head, b"x-player"),
         };
         return receive::handle(&config.store, &config.limits, &config.players, &config.web.accounts, &request, rest, stream);
     }

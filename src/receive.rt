@@ -82,6 +82,8 @@ pub struct Limits {
     asked: Mutex<Asked>,
     arriving: Arc<AtomicUsize>,
     placing: Arc<AtomicUsize>,
+    /// The list of friends is added to by one request at a time.
+    writing: Mutex<()>,
 }
 
 impl Limits {
@@ -90,6 +92,7 @@ impl Limits {
             asked: Mutex::new(Asked { keys: HashMap::new(), failed: Bucket { left: 0, filled: 0 }, peers: HashMap::new() }),
             arriving: Arc::new(AtomicUsize::new(0)),
             placing: Arc::new(AtomicUsize::new(0)),
+            writing: Mutex::new(()),
         }
     }
 
@@ -185,6 +188,8 @@ pub struct Request<'a> {
     pub chunked: bool,
     /// Who asked, as the front end says (X-Peer), if it came by the front end.
     pub peer: Option<&'a [u8]>,
+    /// The player's Minecraft name, which counts with the group code only.
+    pub player: Option<&'a [u8]>,
 }
 
 #[derive(Drop)]
@@ -253,7 +258,10 @@ fn decide(dir: &Store, limits: &Limits, players: &Players, accounts: &Accounts, 
     }
     let settings = friends::settings(dir);
     let friend = match request.authorization {
-        Some(a) => friends::check(dir, a),
+        Some(a) => match friends::check(dir, a) {
+            Some(friend) => Some(friend),
+            None => friends::by_group(dir, a, request.player, &limits.writing),
+        },
         None => None,
     };
     if !settings.open {

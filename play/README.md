@@ -48,10 +48,16 @@ who sent which land.
 The first time:
 
 ```
-jm-map friends add NAME                          # prints where the key is; send that file's text privately
+jm-map group-code new                            # prints where the code is; give that file's text to everyone
 jm-map servers add CODE The Hood of Sunnyvale    # the code of the server or Realm, which the mod can copy
 jm-map uploads on
 ```
+
+Everyone uses the one group code, and the mod says the player's Minecraft name with it. A name seen
+this way joins the friends list by itself, with its own land, marker and face; the map only checks
+that it looks like a Minecraft name. `jm-map group-code new` again makes a new code, and the old one
+stops. A friend can still have a key of their own (`jm-map friends add NAME`); with that, the key's
+name counts, and the group code can't use that name.
 
 One entry covers the Overworld, the Nether and the End. Land of any server or Realm whose code isn't on
 the list is refused, so nobody's single-player game ends up on the map. Each one's land is kept apart. The
@@ -61,8 +67,10 @@ the same, so run `jm-map servers fresh NAME` then.
 
 | Command | |
 | --- | --- |
+| `jm-map group-code show` / `off` | where the group code is; `off` stops it, and those who came with it |
 | `jm-map friends list` | who can upload, and how much they have sent |
-| `jm-map friends remove NAME` | their key stops working at once; what they sent stays |
+| `jm-map friends add NAME` | a key of their own, in a file only you can read |
+| `jm-map friends remove NAME` | they can't upload any more, with the group code or a key; what they sent stays |
 | `jm-map friends remove NAME --erase` | and what they sent goes too |
 | `jm-map servers list` / `rename NAME NEW` / `on NAME` / `off NAME` | the servers and Realms that land may come from |
 | `jm-map servers remove NAME` | refuse its land from now on; what was sent of it stays |

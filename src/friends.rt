@@ -10,6 +10,10 @@
 //!   friends    a line each: id, SHA-256 of the key's secret, when added, `active` or `removed`,
 //!              and the name, with tabs between
 //!   keys/<name>.txt   a new friend's key, to send to them; the server never reads it
+//!   group      the group code's SHA-256: one key that everyone may use, saying who they are in
+//!              X-Player. A name seen with it is added to `friends`, marked `group` in place of a
+//!              key's hash, so it has land, a marker and a face of its own, and `remove` keeps it out
+//!   keys/group-code.txt   the group code, to give out; the server never reads it
 //!   land/<code>/   what they sent of each server (uploads.rt)
 //!   archive/<time>/   a server's land from before a fresh start (see `fresh`)
 //!
@@ -189,6 +193,94 @@ pub fn check(dir: &Store, authorization: &[u8]) -> Option<Friend> {
         }
     }
     found
+}
+
+/// What a friend who came with the group code has in place of a key's hash.
+const GROUP: &str = "group";
+
+/// A Minecraft name: 1 to 16 letters, digits or _.
+pub fn is_player(name: &[u8]) -> bool {
+    !name.is_empty() && name.len() <= 16 && name.iter().all(|&c| c.is_ascii_alphanumeric() || c == b'_')
+}
+
+/// Who uses the group code, by the name in X-Player; a new name is added. None if it isn't the
+/// group code, the name isn't one, it has a key of its own, or it was removed. `writing` keeps two
+/// requests from adding at once.
+#[unconfined]
+pub fn by_group(dir: &Store, authorization: &[u8], player: Option<&[u8]>, writing: &std::sync::Mutex<()>) -> Option<Friend> {
+    let secret = authorization.strip_prefix(b"Bearer smg_")?;
+    if secret.len() != 43 {
+        return None;
+    }
+    let known = fs::read_to_string(dir.join("group")).ok()?;
+    let hash = sha256::hex(&sha256::hash(secret));
+    if !sha256::same(known.trim().as_bytes(), hash.as_bytes()) {
+        return None;
+    }
+    let player = player?;
+    if !is_player(player) {
+        return None;
+    }
+    let name = String::from_utf8(player.to_vec()).ok()?;
+    let low = name.to_ascii_lowercase();
+    let _one = writing.lock();
+    let mut friends = list(dir);
+    if let Some(friend) = friends.iter().find(|f| f.name.to_ascii_lowercase() == low) {
+        if friend.active && friend.hash.as_str() == GROUP {
+            return Some(friend.clone());
+        }
+        return None;
+    }
+    let id = letters(&random(5)?, b"abcdefghijklmnopqrstuvwxyz234567", 5, 8);
+    if friends.iter().any(|f| f.id == id) {
+        return None;
+    }
+    let friend = Friend { id, hash: String::from(GROUP), added: format!("{}", clock::now()), active: true, name };
+    friends.push(friend.clone());
+    if !save_list(dir, &friends) {
+        return None;
+    }
+    log::note(format!("{} came with the group code.", friend.name).as_str());
+    Some(friend)
+}
+
+#[unconfined]
+fn group_code(dir: &Store, word: &str) -> i32 {
+    let file = dir.join("keys").join("group-code.txt");
+    match word {
+        "new" => {
+            let Some(bytes) = random(32) else {
+                log::note("Can't get random numbers from /dev/urandom.");
+                return 1;
+            };
+            let secret = letters(&bytes, b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_", 6, 43);
+            let hash = sha256::hex(&sha256::hash(secret.as_bytes()));
+            if !dir.save(&file, format!("smg_{}\n", secret).as_bytes()) || !dir.save(&dir.join("group"), format!("{}\n", hash).as_bytes()) {
+                log::note("Can't write the group code.");
+                return 1;
+            }
+            log::tell("There is a new group code; the old one, if any, no longer works. It is in this file, which only you can read:");
+            log::tell(shown(&file).as_str());
+            0
+        }
+        "show" => {
+            if fs::metadata(dir.join("group")).is_err() {
+                log::tell("There is no group code. Make one with: jm-map group-code new");
+            } else if fs::metadata(&file).is_ok() {
+                log::tell(format!("There is a group code, in {}.", shown(&file)).as_str());
+            } else {
+                log::tell("There is a group code, but its file is gone. Make a new one with: jm-map group-code new");
+            }
+            0
+        }
+        "off" => {
+            dir.remove(&dir.join("group"));
+            dir.remove(&file);
+            log::tell("There is no group code now. Friends who came with it can't upload until there is one again.");
+            0
+        }
+        _ => help(),
+    }
 }
 
 #[unconfined]
@@ -578,6 +670,8 @@ fn finish(dir: &Store, settings: &Settings, done: &str) -> i32 {
 #[unconfined]
 fn help() -> i32 {
     log::note("jm-map                           serve the map");
+    log::note("jm-map group-code new|show|off   one code that everyone uploads with, saying their Minecraft");
+    log::note("                                 name; it is in a file only you can read");
     log::note("jm-map friends list");
     log::note("jm-map friends add NAME          make a key, in a file only you can read");
     log::note("jm-map friends remove NAME       stop their uploads; --erase also takes theirs off the map");
@@ -609,6 +703,7 @@ pub fn command(dir: &Store, words: &[String]) -> i32 {
         ["friends", "remove", name, "--erase"] | ["friends", "remove", "--erase", name] => remove(dir, name, true),
         ["uploads", rest @ ..] => uploads(dir, rest),
         ["servers", rest @ ..] | ["worlds", rest @ ..] => change_servers(dir, rest),
+        ["group-code", word] => group_code(dir, word),
         _ => help(),
     }
 }
