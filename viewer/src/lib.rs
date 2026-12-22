@@ -2432,9 +2432,13 @@ impl App {
         self.dirty = true;
         let el: Element = element("overlay");
         let _ = el.set_attribute("data-track-seek", &found.2.to_string());
-        if let Ok(event) = web_sys::Event::new("track-seek") {
-            let _ = el.dispatch_event(&event);
-        }
+        // Told once this event is done with the app: web/history.js answers with "track" at once,
+        // whose listener needs the app, which the pointer's handler still holds.
+        wasm_bindgen_futures::spawn_local(async move {
+            if let Ok(event) = web_sys::Event::new("track-seek") {
+                let _ = el.dispatch_event(&event);
+            }
+        });
         true
     }
 
@@ -3327,6 +3331,7 @@ pub async fn start() -> Result<(), JsValue> {
                     a.cx -= (sx - px) / scale;
                     a.cz -= (sy - py) / scale;
                     a.moved += (sx - px).abs() + (sy - py).abs();
+                    a.track_hover = None;
                     a.dirty = true;
                 } else {
                     let (_, x0, y0) = a.pointers[0];
@@ -3607,6 +3612,8 @@ pub async fn start() -> Result<(), JsValue> {
         let a2 = app.clone();
         listen(&overlay, "goto", true, move |_: web_sys::Event| {
             let mut a = a2.borrow_mut();
+            // The label was where the path was on screen.
+            a.track_hover = None;
             let el: Element = element("overlay");
             let to = el.get_attribute("data-goto").unwrap_or_default();
             let parts: Vec<&str> = to.split(',').collect();
