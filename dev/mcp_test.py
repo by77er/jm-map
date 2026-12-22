@@ -136,7 +136,7 @@ def run(binary):
 
         error, got, text, _ = call("find", {"dimension": "overworld", "x": 100, "z": 0, "radius": 200, "fluid": "lava"})
         near = got["nearest"] if got else []
-        check("find lava: one cluster of 16 columns, west of the point", len(near) == 1 and near[0]["columns"] == 16 and near[0]["bearing"] == "west" and near[0]["extent"] == [0, 0, 15, 0], text[:500])
+        check("find lava: one cluster of 16 columns, west of the point", len(near) == 1 and near[0]["columns"] == 16 and near[0]["bearing"] == "west" and near[0]["extent"] == [0, 0, 15, 0] and near[0]["nearest_column"] == [15, 0] and near[0]["distance"] == 85, text[:500])
         check("find lava: its surface and depth", len(near) == 1 and near[0].get("fluid") == "lava" and near[0].get("fluid_surface") == [67, 67] and near[0].get("max_fluid_depth") == 3 and got.get("gap") == 2, text[:500])
         error, got, text, _ = call("find", {"dimension": "overworld", "x": 0, "z": 0, "blocks": ["stone"], "gap": 32})
         check("find with gap 32: one cluster", not error and len(got["nearest"]) == 1 and got["gap"] == 32, text[:300])
