@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.Optional;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -16,6 +17,18 @@ class KeyAndAddressTest {
     assertTrue(Key.parse("smk_abcd2345_" + SECRET).isPresent());
     assertTrue(Key.parse("smk_abcd2345_short").isEmpty());
     assertTrue(Key.parse("").isEmpty());
+  }
+
+  @Test
+  void theGroupsCode() {
+    var group = Key.parse("smg_" + SECRET).orElseThrow();
+    assertTrue(group.isGroup());
+    assertTrue(Key.parse("smg_short").isEmpty());
+    assertEquals("smg_••••••••", group.forPlayer("Alex").toString(), "nothing of it is shown");
+    assertEquals(Optional.of("Alex"), JsonMapServer.playerOf(group.forPlayer("Alex")));
+    assertEquals(Optional.empty(), JsonMapServer.playerOf(group.forPlayer("Al ex\r\nX: y")));
+    var own = Key.parse("smk_abcd2345_" + SECRET).orElseThrow();
+    assertEquals(Optional.empty(), JsonMapServer.playerOf(own.forPlayer("Alex")), "its own name");
   }
 
   @Test

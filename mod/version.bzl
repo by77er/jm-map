@@ -1,3 +1,3 @@
 """The mod's version, for its file name and fabric.mod.json."""
 
-VERSION = "1.3.1"
+VERSION = "1.4.0"

@@ -14,6 +14,7 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import sharedmap.format.Body;
@@ -48,6 +49,7 @@ public final class Courier implements AutoCloseable {
   private final Timing timing;
   private final Consumer<Notice> notices;
   private final MapServer server = new GrpcFirst();
+  private final Supplier<String> player;
   private volatile Status status = Status.AT_START;
 
   /** The question that is out, if any. */
@@ -114,12 +116,24 @@ public final class Courier implements AutoCloseable {
   /**
    * @param folder where unsent chunks go; safe to delete while the game is closed
    * @param notices called on the courier's thread
+   * @param player the player's Minecraft name, which goes along with the group's code
    */
-  public Courier(Path folder, Path settingsFile, Consumer<Notice> notices) {
-    this(folder, settingsFile, notices, Timing.NORMAL);
+  public Courier(
+      Path folder, Path settingsFile, Consumer<Notice> notices, Supplier<String> player) {
+    this(folder, settingsFile, notices, Timing.NORMAL, player);
   }
 
   Courier(Path folder, Path settingsFile, Consumer<Notice> notices, Timing timing) {
+    this(folder, settingsFile, notices, timing, () -> "");
+  }
+
+  Courier(
+      Path folder,
+      Path settingsFile,
+      Consumer<Notice> notices,
+      Timing timing,
+      Supplier<String> player) {
+    this.player = player;
     this.folder = folder;
     this.settingsFile = new SettingsFile(settingsFile);
     this.notices = notices;
@@ -319,6 +333,11 @@ public final class Courier implements AutoCloseable {
     }
   }
 
+  /** The key as typed, with the player's name for the map in case it is the group's code. */
+  private Optional<Key> key() {
+    return settings.parsedKey().map(k -> k.forPlayer(player.get()));
+  }
+
   /** Does whatever is due and says how long until something else may be. */
   private long act(Outbox outbox) throws IOException {
     long now = now();
@@ -327,7 +346,7 @@ public final class Courier implements AutoCloseable {
       outbox.saveSent();
     }
     Optional<ServerAddress> address = settings.parsedAddress();
-    Optional<Key> key = settings.parsedKey();
+    Optional<Key> key = key();
     if (address.isEmpty()) {
       link = new Link.BadAddress();
     } else if (settings.key().isEmpty()) {
@@ -431,7 +450,7 @@ public final class Courier implements AutoCloseable {
   /** Takes the marker away when the game ends, if there is time. */
   private void goodbye() {
     Optional<ServerAddress> address = settings.parsedAddress();
-    Optional<Key> key = settings.parsedKey();
+    Optional<Key> key = key();
     if (markerIn.isEmpty() || address.isEmpty() || key.isEmpty()) {
       return;
     }
@@ -519,7 +538,7 @@ public final class Courier implements AutoCloseable {
    */
   private void askSignIn(CompletableFuture<SignIn> answer) {
     Optional<ServerAddress> address = settings.parsedAddress();
-    Optional<Key> key = settings.parsedKey();
+    Optional<Key> key = key();
     Optional<WorldCode> from =
         world
             .filter(known.worlds()::containsKey)

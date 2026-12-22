@@ -33,6 +33,9 @@ public final class FakeMapServer implements AutoCloseable {
   /** Made up, and only ever used here. */
   public static final String KEY = "smk_testtest_" + "A".repeat(43);
 
+  /** The group's code, made up too. */
+  public static final String GROUP = "smg_" + "G".repeat(43);
+
   /** What to say instead of dealing with a request. */
   public record Refusal(int status, String code) {}
 
@@ -163,17 +166,33 @@ public final class FakeMapServer implements AutoCloseable {
         x.getResponseHeaders().add("Retry-After", "1");
         x.getResponseHeaders().add("Location", address() + "/api/contribute/v1/stolen");
         refuse(x, no.status, no.code);
-      } else if (!("Bearer " + KEY).equals(x.getRequestHeaders().getFirst("Authorization"))) {
+      } else if (playerOf(x).isEmpty()) {
         refuse(x, 401, "bad_key");
       } else {
-        route(x, body);
+        route(x, body, playerOf(x).get());
       }
     }
   }
 
-  private void route(HttpExchange x, byte[] body) throws IOException {
+  /**
+   * Who is asking: the friend with the key, or with the group's code the player named in X-Player.
+   * Empty when neither.
+   */
+  private static Optional<String> playerOf(HttpExchange x) {
+    String auth = x.getRequestHeaders().getFirst("Authorization");
+    String named = x.getRequestHeaders().getFirst("X-Player");
+    if (("Bearer " + KEY).equals(auth)) {
+      return Optional.of("Tester");
+    }
+    if (("Bearer " + GROUP).equals(auth) && named != null && named.matches("[A-Za-z0-9_]{1,16}")) {
+      return Optional.of(named);
+    }
+    return Optional.empty();
+  }
+
+  private void route(HttpExchange x, byte[] body, String player) throws IOException {
     switch (x.getRequestURI().getPath()) {
-      case "/api/contribute/v1/hello" -> answer(x, 200, hello());
+      case "/api/contribute/v1/hello" -> answer(x, 200, hello(player));
       case "/api/contribute/v1/chunks" -> receive(x, body);
       case "/api/contribute/v1/position" -> position(x, body);
       case "/api/contribute/v1/have" -> have(x, body);
@@ -186,7 +205,7 @@ public final class FakeMapServer implements AutoCloseable {
     }
   }
 
-  private String hello() {
+  private String hello(String player) {
     String list =
         worlds.stream()
             .map(w -> "{\"code\":\"" + w.hex() + "\",\"name\":\"Test World\"}")
@@ -195,7 +214,9 @@ public final class FakeMapServer implements AutoCloseable {
     // "later" stands for anything a later version may add, which the mod has to pass over
     return "{\"protocol\":1,\"later\":{\"x\":[1]},\"features\":["
         + offered
-        + "],\"name\":\"Tester\","
+        + "],\"name\":\""
+        + player
+        + "\","
         + "\"map\":\"Test Map\",\"maxBody\":2097152,\"maxChunks\":64,\"worlds\":["
         + list
         + "]}";

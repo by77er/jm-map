@@ -46,7 +46,12 @@ public final class SharedMapMod implements ClientModInitializer {
   public SharedMapMod() {
     Path game = FabricLoader.getInstance().getGameDir();
     Path settings = FabricLoader.getInstance().getConfigDir().resolve("sharedmap.json");
-    courier = new Courier(game.resolve("sharedmap"), settings, Notices::show);
+    courier =
+        new Courier(
+            game.resolve("sharedmap"),
+            settings,
+            Notices::show,
+            () -> Minecraft.getInstance().getUser().getName());
     scanner = new Scanner(courier);
     capture = new Capture(scanner);
   }

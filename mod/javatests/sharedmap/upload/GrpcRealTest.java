@@ -106,6 +106,28 @@ class GrpcRealTest {
         assertTrue(link.link().toString().startsWith(address.uri() + "/sign-in#"));
       }
 
+      // The group's code, with the player's own name
+      command("group-code", "new");
+      var group =
+          new Key(Files.readString(folder.resolve("own/uploads/keys/group-code.txt")).strip());
+      var alex = group.forPlayer("Alex");
+      var greeted = assertInstanceOf(Answer.Welcome.class, grpc.hello(address, alex));
+      assertEquals("Alex", greeted.friend());
+      var json = new JsonMapServer(Optional.of(tls));
+      assertEquals(
+          "Alex", assertInstanceOf(Answer.Welcome.class, json.hello(address, alex)).friend());
+      assertEquals(new Answer.Accepted(), grpc.send(address, alex, WORLD, land));
+      assertEquals(new Answer.Accepted(), json.send(address, alex, WORLD, land));
+      assertEquals(new Answer.Accepted(), grpc.position(address, alex, WORLD, spot));
+      until("Alex is on the map", () -> players().contains("\"Alex\""));
+      assertEquals(new Answer.Accepted(), grpc.dropPosition(address, alex, WORLD, GOODBYE));
+      assertEquals(
+          new Answer.Stop(Link.Reason.BAD_KEY),
+          grpc.hello(address, group.forPlayer("Tester")),
+          "not a name with a key of its own");
+      assertEquals(
+          new Answer.Stop(Link.Reason.BAD_KEY), json.hello(address, group), "not without a name");
+
       // The map restarts: what is under way fails, and the next stream works
       assertEquals(new Answer.Accepted(), grpc.send(address, key, WORLD, land));
       stop();

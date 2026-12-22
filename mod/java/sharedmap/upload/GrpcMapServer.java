@@ -204,6 +204,7 @@ final class GrpcMapServer implements MapServer {
             .header("authorization", "Bearer " + key.secret())
             .header("user-agent", "sharedmap");
     world.ifPresent(w -> b.header("x-world", w.hex()));
+    JsonMapServer.playerOf(key).ifPresent(name -> b.header("x-player", name));
     return b;
   }
 

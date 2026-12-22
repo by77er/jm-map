@@ -155,11 +155,24 @@ final class JsonMapServer implements MapServer {
     return exchange(request, _ -> new Answer.Accepted());
   }
 
+  /** With the group's code, the name the player goes by on the map. */
+  private static final Pattern PLAYER = Pattern.compile("[A-Za-z0-9_]{1,16}");
+
+  static Optional<String> playerOf(Key key) {
+    // Only a name of the shape Minecraft gives: anything else could break the request
+    return key.isGroup() && PLAYER.matcher(key.player()).matches()
+        ? Optional.of(key.player())
+        : Optional.empty();
+  }
+
   private static HttpRequest.Builder request(ServerAddress server, Key key, String path) {
-    return HttpRequest.newBuilder(server.at(path))
-        .timeout(ANSWER)
-        .header("Authorization", "Bearer " + key.secret())
-        .header("User-Agent", "sharedmap");
+    var b =
+        HttpRequest.newBuilder(server.at(path))
+            .timeout(ANSWER)
+            .header("Authorization", "Bearer " + key.secret())
+            .header("User-Agent", "sharedmap");
+    playerOf(key).ifPresent(name -> b.header("X-Player", name));
+    return b;
   }
 
   private interface Reading {

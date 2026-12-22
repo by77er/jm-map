@@ -71,6 +71,24 @@ class CourierTest {
     courier.configure(Settings.DEFAULT.withAddress(server.address()).withKey(key));
   }
 
+  @Test
+  void withTheGroupsCodeThePlayerIsNamed() throws InterruptedException {
+    courier.close();
+    courier =
+        new Courier(
+            folder.resolve("sharedmap"),
+            folder.resolve("settings.json"),
+            this::told,
+            QuickTiming.QUICK,
+            () -> "Alex");
+    courier.start();
+    configure(FakeMapServer.GROUP);
+    courier.enter(Optional.of(Samples.WORLD));
+    until("connected", () -> courier.status().link() instanceof Link.Connected);
+    assertEquals(new Link.Connected("Test Map", "Alex"), courier.status().link());
+    assertEquals(List.of(), notices);
+  }
+
   private void join() throws InterruptedException {
     configure(FakeMapServer.KEY);
     courier.enter(Optional.of(Samples.WORLD));
