@@ -8,6 +8,7 @@ use std::net::TcpStream;
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::AtomicUsize;
 
+use crate::answer;
 use crate::batch;
 use crate::batch::Refusal;
 use crate::clock;
@@ -67,7 +68,14 @@ impl Bucket {
 struct Asked {
     keys: HashMap<String, Bucket>,
     failed: Bucket,
+    /// Each address that asked by the front end, right key or not. What comes through the tunnel
+    /// seems to come from one address, so it has none.
+    peers: HashMap<Vec<u8>, Bucket>,
 }
+
+/// How many addresses are kept. Past that, all start again full, which gives no one more than a new
+/// address would.
+const MOST_PEERS: usize = 10_000;
 
 #[derive(Drop)]
 pub struct Limits {
@@ -79,7 +87,7 @@ pub struct Limits {
 impl Limits {
     pub fn new() -> Limits {
         Limits {
-            asked: Mutex::new(Asked { keys: HashMap::new(), failed: Bucket { left: 0, filled: 0 } }),
+            asked: Mutex::new(Asked { keys: HashMap::new(), failed: Bucket { left: 0, filled: 0 }, peers: HashMap::new() }),
             arriving: Arc::new(AtomicUsize::new(0)),
             placing: Arc::new(AtomicUsize::new(0)),
         }
@@ -103,6 +111,22 @@ impl Limits {
         };
         let wait = bucket.take(now, most, every);
         asked.keys.insert(key, bucket);
+        wait
+    }
+
+    /// Takes one request from an address: 60 at once, then four a second. That is more than a
+    /// friend's own limits allow, so only someone without a key, or with many keys, meets it.
+    fn ask_peer(&self, peer: &[u8], now: i64) -> Option<i64> {
+        let mut asked = self.asked.lock();
+        if asked.peers.len() >= MOST_PEERS && !asked.peers.contains_key(peer) {
+            asked.peers = HashMap::new();
+        }
+        let mut bucket = match asked.peers.get(peer) {
+            Some(&b) => b,
+            None => Bucket { left: 60, filled: now },
+        };
+        let wait = bucket.take(now, 60, 250);
+        asked.peers.insert(peer.to_vec(), bucket);
         wait
     }
 
@@ -130,21 +154,15 @@ fn refuse(status: &'static str, code: &str, message: &str, wait: i64) -> Answer 
     Answer { status, wait, body }
 }
 
-fn written(answer: &Answer) -> Vec<u8> {
-    let mut out = Vec::new();
-    json::raw(&mut out, "HTTP/1.1 ");
-    json::raw(&mut out, answer.status);
+fn written(answer: &Answer) -> answer::Answer {
+    let mut out = answer::Answer::new(answer.status);
     if answer.status != "204 No Content" {
-        json::raw(&mut out, "\r\nContent-Type: application/json\r\nContent-Length: ");
-        json::int(&mut out, i64::try_from(answer.body.len()).unwrap_or(0));
+        out = out.text("Content-Type", "application/json").length(answer.body.len());
     }
     if answer.wait > 0 {
-        json::raw(&mut out, "\r\nRetry-After: ");
-        json::int(&mut out, answer.wait);
+        out = out.number("Retry-After", answer.wait);
     }
-    json::raw(&mut out, "\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n");
-    out.extend_from_slice(&answer.body);
-    out
+    out.text("Cache-Control", "no-store").text("X-Content-Type-Options", "nosniff").body(answer.body.clone())
 }
 
 #[unconfined]
@@ -165,6 +183,8 @@ pub struct Request<'a> {
     pub length: Option<&'a [u8]>,
     pub encoding: Option<&'a [u8]>,
     pub chunked: bool,
+    /// Who asked, as the front end says (X-Peer), if it came by the front end.
+    pub peer: Option<&'a [u8]>,
 }
 
 #[derive(Drop)]
@@ -225,6 +245,12 @@ fn digits(b: &[u8]) -> Option<usize> {
 /// Everything that is settled before any of the body is read.
 #[unconfined]
 fn decide(dir: &Store, limits: &Limits, players: &Players, accounts: &Accounts, request: &Request) -> Next {
+    // Before anything else is looked at, the key too.
+    if let Some(peer) = request.peer {
+        if let Some(wait) = limits.ask_peer(peer, clock::now()) {
+            return Next::Answer(refuse("429 Too Many Requests", "slow_down", "Too many requests from here. Please wait.", wait));
+        }
+    }
     let settings = friends::settings(dir);
     let friend = match request.authorization {
         Some(a) => friends::check(dir, a),

@@ -1,0 +1,1000 @@
+//! jm-map's front end: HTTPS for the map, with no proxy in front of it. It takes TLS 1.3 (rustls with
+//! AWS-LC, by rattle-tls), then HTTP/2 (rattle-h2) or HTTP/1.1, and passes each request on to the map
+//! server (src/) over plain HTTP/1.1 on 127.0.0.1, on the map's FRONT_PORT, adding X-Peer: who asked.
+//!
+//! The map server's own code is proved never to panic. The libraries here aren't, so they run in
+//! this program of their own: should one fail, the map goes on, and so do its tunnel and its data.
+//!
+//! Settings come from the environment:
+//!   FRONT_LISTEN   addresses to listen on, with commas between (default [::]:443)
+//!   FRONT_CERT     the certificate chain, PEM: the server's own first
+//!   FRONT_KEY      its private key, PEM
+//!   FRONT_BACKEND  where the map server's FRONT_PORT is (default 127.0.0.1:8096)
+//!   FRONT_THREADS  threads of the runtime (default 2)
+//!
+//! Limits, since nothing stands in front:
+//!   - connections in all (MOST_OPEN), and from one address (MOST_FROM_ONE); an IPv6 address counts
+//!     by its /64, since one client often has a whole /64
+//!   - handshakes at once (MOST_SHAKING), each within SHAKE_TIME; rattle-tls bounds a handshake's bytes
+//!   - a connection on which no byte moves for IDLE ends, as does a write that waits that long, and an
+//!     HTTP/2 connection with no stream open for IDLE
+//!   - HTTP/2's own, which rattle-h2 keeps: 100 streams at once, 64 KiB of fields, early resets
+//!     (Rapid Reset), and how much it holds for a peer that doesn't read
+//!   - live streams (/api/events) from one address (MOST_STREAMS_FROM_ONE)
+//!   - the map server's own: bodies, times, how much it does at once, and rate limits on the upload
+//!     API, by friend and, from what X-Peer says, by address
+//!
+//! The certificate's files are looked at every RELOAD_EVERY, and taken again when they change, so a
+//! renewed certificate needs no restart. Connections that are open keep the one they began with.
+//!
+//! SIGTERM or SIGINT stops it cleanly: it takes no new connections or requests (HTTP/2 connections get
+//! GOAWAY), answers those it has, ends live streams at once (the page connects again), and exits once
+//! every connection is gone, or after STOP_TIME. Stop it before the map server, which it needs.
+
+#![targets("x86_64-linux")]
+
+use rattle_async::net::TcpStream;
+use rattle_async::time::timeout;
+use rattle_async::{Handle, Runtime};
+use rattle_h2::{Body, Field, Patience, Request, Response, Server, Stop};
+use rattle_tls::{Acceptor, Alarm, Clients, Clock, Limited, TlsStream, Transport};
+use std::boxed::Box;
+use std::collections::HashMap;
+use std::future::{Future, poll_fn};
+use std::net::{IpAddr, Shutdown, SocketAddr};
+use std::os::unix::fs::MetadataExt;
+use std::pin::Pin;
+use std::signal::{Signal, Signals};
+use std::string::String;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+use std::vec::Vec;
+use std::{env, eprintln, format, fs, io};
+
+/// How many connections may be open at once, in all and from one address.
+const MOST_OPEN: usize = 8000;
+const MOST_FROM_ONE: usize = 48;
+/// How many handshakes may be under way at once, and how long one may take.
+const MOST_SHAKING: usize = 128;
+const SHAKE_TIME: u64 = 10_000;
+/// A connection on which no byte moves for this long ends, as does a write that waits this long.
+const IDLE: u64 = 60_000;
+/// How many live streams one address may have open.
+const MOST_STREAMS_FROM_ONE: usize = 8;
+/// How often the certificate's files are looked at.
+const RELOAD_EVERY: u64 = 60_000;
+/// How long the map server may take to take a connection.
+const CONNECT_TIME: u64 = 5_000;
+/// How long a request's head may take to come, and the map's answer's head. The map gives up on a
+/// body after 30 s and on its own answer after 60, so this is never what ends a request in order.
+const HEAD_TIME: u64 = 10_000;
+const ANSWER_TIME: u64 = 90_000;
+/// How long a body may take to come, up to the map's own 30 s and a little.
+const BODY_TIME: u64 = 35_000;
+/// How long one read or write of an answer may wait. A live stream sends something every 20 s.
+/// rattle-h2 resets a stream whose answer can't move for this long.
+const STEP_TIME: u64 = 60_000;
+/// How long a stop waits for requests in flight. An upload has 35 s for its body, and then a moment.
+const STOP_TIME: u64 = 40_000;
+/// The longest head, as the map server takes it.
+const MOST_HEAD: usize = 16 * 1024;
+
+fn ms(n: u64) -> Duration {
+    Duration::from_millis(n)
+}
+
+/// Where a client is, for limits: an IPv4 address, or the first 64 bits of an IPv6 one.
+#[derive(Drop, Clone, Copy, PartialEq, Eq, Hash)]
+struct Spot([u8; 16]);
+
+impl Spot {
+    #[partial]
+    #[unconfined]
+    fn of(address: IpAddr) -> Spot {
+        match address {
+            IpAddr::V4(v4) => Spot::four(v4.octets()),
+            IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+                Some(v4) => Spot::four(v4.octets()),
+                None => {
+                    let mut bytes = v6.octets();
+                    for b in bytes.iter_mut().skip(8) {
+                        *b = 0;
+                    }
+                    Spot(bytes)
+                }
+            },
+        }
+    }
+
+    fn four(octets: [u8; 4]) -> Spot {
+        let [a, b, c, d] = octets;
+        Spot([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, a, b, c, d])
+    }
+
+    /// As X-Peer says it: 32 hexadecimal digits.
+    #[partial]
+    #[unconfined]
+    fn hex(&self) -> Vec<u8> {
+        let digits = b"0123456789abcdef";
+        let mut out = Vec::new();
+        for &b in self.0.iter() {
+            out.push(digits[usize::from(b >> 4)]);
+            out.push(digits[usize::from(b & 15)]);
+        }
+        out
+    }
+}
+
+/// Counts what is open from each address: connections, and live streams.
+type Counts = Arc<Mutex<HashMap<Spot, (usize, usize)>>>;
+
+/// One of an address's places, for a connection (`stream` false) or a live stream. Its drop gives it back.
+struct Place {
+    from: Counts,
+    spot: Spot,
+    stream: bool,
+}
+
+impl Place {
+    #[partial]
+    #[unconfined]
+    fn take(from: &Counts, spot: Spot, stream: bool) -> Option<Place> {
+        let mut all = from.lock();
+        let (open, streams) = match all.get(&spot) {
+            Some(&n) => n,
+            None => (0, 0),
+        };
+        let now = if stream {
+            if streams >= MOST_STREAMS_FROM_ONE {
+                return None;
+            }
+            (open, streams + 1)
+        } else {
+            if open >= MOST_FROM_ONE {
+                return None;
+            }
+            (open + 1, streams)
+        };
+        all.insert(spot, now);
+        Some(Place { from: from.clone(), spot, stream })
+    }
+}
+
+impl Drop for Place {
+    #[partial]
+    #[unconfined]
+    fn drop(&mut self) {
+        let mut all = self.from.lock();
+        let (open, streams) = match all.get(&self.spot) {
+            Some(&n) => n,
+            None => (0, 0),
+        };
+        let now = if self.stream { (open, streams.saturating_sub(1)) } else { (open.saturating_sub(1), streams) };
+        if now == (0, 0) {
+            all.remove(&self.spot);
+        } else {
+            all.insert(self.spot, now);
+        }
+    }
+}
+
+/// One of a number of places, such as the connections open in all. Its drop gives it back.
+struct Seat(Arc<AtomicUsize>);
+
+impl Seat {
+    #[partial]
+    #[unconfined]
+    fn take(count: &Arc<AtomicUsize>, most: usize) -> Option<Seat> {
+        let seat = Seat(count.clone());
+        if count.fetch_add(1, Ordering::SeqCst) < most { Some(seat) } else { None }
+    }
+}
+
+impl Drop for Seat {
+    #[partial]
+    #[unconfined]
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[derive(Drop)]
+struct Socket(TcpStream);
+
+impl Transport for Socket {
+    #[partial]
+    #[unconfined]
+    fn poll_read(&mut self, context: &mut Context<'_>, buffer: &mut [u8]) -> Poll<io::Result<usize>> {
+        self.0.poll_read(context, buffer)
+    }
+
+    #[partial]
+    #[unconfined]
+    fn poll_write(&mut self, context: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
+        self.0.poll_write(context, bytes)
+    }
+
+    #[partial]
+    #[unconfined]
+    fn poll_flush(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    #[partial]
+    #[unconfined]
+    fn poll_close(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(self.0.shutdown(Shutdown::Write))
+    }
+}
+
+type Stream = TlsStream<Limited<Socket, Ticks>>;
+
+/// The runtime's time, for TLS's limits (Limited) and HTTP/2's idle time alike.
+#[derive(Drop)]
+struct Ticks {
+    handle: Handle,
+    begun: Instant,
+}
+
+impl Clock for Ticks {
+    #[partial]
+    #[unconfined]
+    fn millis(&self) -> u64 {
+        let millis = self.begun.elapsed().as_millis();
+        if millis > u64::MAX as u128 { u64::MAX } else { millis as u64 }
+    }
+
+    #[partial]
+    #[unconfined]
+    fn alarm(&self, millis: u64) -> Option<Alarm> {
+        Some(Box::pin(self.handle.sleep(Duration::from_millis(millis))))
+    }
+}
+
+/// Where the certificate is, and what to listen on.
+#[derive(Drop)]
+struct Settings {
+    listen: Vec<SocketAddr>,
+    chain: String,
+    key: String,
+    backend: SocketAddr,
+    threads: usize,
+}
+
+/// When the certificate's files last changed.
+#[partial]
+#[unconfined]
+fn stamp(settings: &Settings) -> Vec<(i64, i64, u64)> {
+    let mut out = Vec::new();
+    for path in [&settings.chain, &settings.key] {
+        out.push(match fs::metadata(path) {
+            Ok(meta) => (meta.mtime(), meta.mtime_nsec(), meta.ino()),
+            Err(_) => (0, 0, 0),
+        });
+    }
+    out
+}
+
+/// Reads the certificate and key. An error never shows what is in the key.
+#[partial]
+#[unconfined]
+fn load(settings: &Settings) -> Result<Acceptor, String> {
+    let Ok(chain) = fs::read(&settings.chain) else {
+        return Err(String::from("can't read the certificate"));
+    };
+    let Ok(key) = fs::read(&settings.key) else {
+        return Err(String::from("can't read the key"));
+    };
+    match Acceptor::new(&chain, &key, Clients::Unknown, &[b"h2", b"http/1.1"]) {
+        Ok(acceptor) => Ok(acceptor),
+        Err(_) => Err(String::from("the certificate or key isn't right, or they don't belong together")),
+    }
+}
+
+/// What the tasks share.
+#[derive(Drop)]
+struct Front {
+    handle: Handle,
+    backend: SocketAddr,
+    acceptor: RwLock<Arc<Acceptor>>,
+    open: Arc<AtomicUsize>,
+    shaking: Arc<AtomicUsize>,
+    from: Counts,
+    stop: Stop,
+}
+
+/// Runs `work` until it ends, or until the front end stops; none if it stopped first.
+#[partial]
+#[unconfined]
+async fn or_stop<F: Future + Drop>(stop: &Stop, work: F) -> Option<F::Output> {
+    let mut work: Pin<Box<F>> = Box::pin(work);
+    let mut stopped = Box::pin(stop.stopped());
+    poll_fn(|context| {
+        if let Poll::Ready(out) = work.as_mut().poll(context) {
+            return Poll::Ready(Some(out));
+        }
+        match stopped.as_mut().poll(context) {
+            Poll::Ready(()) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
+    })
+    .await
+}
+
+fn field(name: &[u8], value: &[u8]) -> Field {
+    Field { name: name.to_vec(), value: value.to_vec() }
+}
+
+#[partial]
+#[unconfined]
+fn lower(bytes: &[u8]) -> Vec<u8> {
+    bytes.iter().map(|&c| if c >= b'A' && c <= b'Z' { c + 32 } else { c }).collect()
+}
+
+/// Whether a name or value could break the head that is made of it.
+#[partial]
+#[unconfined]
+fn is_clean(bytes: &[u8]) -> bool {
+    !bytes.iter().any(|&c| c == b'\r' || c == b'\n' || c == 0)
+}
+
+/// Fields that belong to one HTTP/1.1 connection (RFC 9113, 8.2.2), and the one that only the front
+/// end may set.
+#[partial]
+#[unconfined]
+fn is_ours(name: &[u8]) -> bool {
+    let local: [&[u8]; 7] = [b"connection", b"keep-alive", b"proxy-connection", b"transfer-encoding", b"upgrade", b"te", b"x-peer"];
+    local.iter().any(|&l| l == name)
+}
+
+#[partial]
+#[unconfined]
+fn add(head: &mut Vec<u8>, name: &[u8], value: &[u8]) {
+    head.extend_from_slice(b"\r\n");
+    head.extend_from_slice(name);
+    head.extend_from_slice(b": ");
+    head.extend_from_slice(value);
+}
+
+/// The end of a head that ends in a blank line, looking from a little before `from`.
+#[partial]
+#[unconfined]
+fn find_end(bytes: &[u8], from: usize) -> Option<usize> {
+    let start = from.saturating_sub(3);
+    bytes.get(start..)?.windows(4).position(|w| w == b"\r\n\r\n").map(|at| start + at)
+}
+
+/// The request as the head of an HTTP/1.1 one for the map server. Cookies, which HTTP/2 may split,
+/// are put together again (RFC 9113, 8.2.3). None if it is malformed.
+#[partial]
+#[unconfined]
+fn head_of(request: &Request, spot: Spot) -> Option<Vec<u8>> {
+    let method = request.get(b":method")?;
+    let path = request.get(b":path")?;
+    if !is_clean(method) || !is_clean(path) || method.contains(&b' ') || path.contains(&b' ') {
+        return None;
+    }
+    let mut head = Vec::new();
+    head.extend_from_slice(method);
+    head.push(b' ');
+    head.extend_from_slice(path);
+    head.extend_from_slice(b" HTTP/1.1");
+    if let Some(host) = request.get(b":authority") {
+        if !is_clean(host) {
+            return None;
+        }
+        add(&mut head, b"host", host);
+    }
+    let mut cookies: Vec<u8> = Vec::new();
+    for f in request.fields.iter() {
+        if f.name.first() == Some(&b':') || f.name.as_slice() == b"host" || is_ours(&f.name) {
+            continue;
+        }
+        if !is_clean(&f.name) || !is_clean(&f.value) || f.name.contains(&b':') {
+            return None;
+        }
+        if f.name.as_slice() == b"cookie" {
+            if !cookies.is_empty() {
+                cookies.extend_from_slice(b"; ");
+            }
+            cookies.extend_from_slice(&f.value);
+            continue;
+        }
+        add(&mut head, &f.name, &f.value);
+    }
+    if !cookies.is_empty() {
+        add(&mut head, b"cookie", &cookies);
+    }
+    add(&mut head, b"x-peer", &spot.hex());
+    add(&mut head, b"connection", b"close");
+    head.extend_from_slice(b"\r\n\r\n");
+    Some(head)
+}
+
+/// An HTTP/1.1 request's head from a client, made fit for the map server: without the fields that
+/// only the front end may set, and with X-Peer. None if it is malformed.
+#[partial]
+#[unconfined]
+fn rewrite(head: &[u8], spot: Spot) -> Option<Vec<u8>> {
+    let mut lines = head.split(|&c| c == b'\n');
+    let first = lines.next()?;
+    let mut out = first.strip_suffix(b"\r").unwrap_or(first).to_vec();
+    if !is_clean(&out) {
+        return None;
+    }
+    for line in lines {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() || !is_clean(line) {
+            return None;
+        }
+        let colon = line.iter().position(|&c| c == b':')?;
+        if is_ours(&lower(line.get(..colon)?)) {
+            continue;
+        }
+        out.extend_from_slice(b"\r\n");
+        out.extend_from_slice(line);
+    }
+    add(&mut out, b"x-peer", &spot.hex());
+    add(&mut out, b"connection", b"close");
+    out.extend_from_slice(b"\r\n\r\n");
+    Some(out)
+}
+
+/// What the map answered, read as far as the end of its head.
+#[derive(Drop)]
+struct Answered {
+    status: Vec<u8>,
+    /// Names in lower case.
+    fields: Vec<(Vec<u8>, Vec<u8>)>,
+    /// What came after the head.
+    rest: Vec<u8>,
+}
+
+impl Answered {
+    #[partial]
+    #[unconfined]
+    fn get(&self, name: &[u8]) -> Option<&[u8]> {
+        self.fields.iter().find(|(n, _)| n.as_slice() == name).map(|(_, v)| v.as_slice())
+    }
+
+    #[partial]
+    #[unconfined]
+    fn length(&self) -> Option<usize> {
+        std::str::from_utf8(self.get(b"content-length")?).ok()?.trim().parse().ok()
+    }
+
+    /// Its fields for HTTP/2.
+    #[partial]
+    #[unconfined]
+    fn h2_fields(&self) -> Vec<Field> {
+        let mut out = Vec::new();
+        out.push(field(b":status", &self.status));
+        for (name, value) in self.fields.iter() {
+            if !is_ours(name) {
+                out.push(field(name, value));
+            }
+        }
+        out
+    }
+}
+
+#[partial]
+#[unconfined]
+async fn read_tcp(stream: &mut TcpStream, buffer: &mut [u8]) -> io::Result<usize> {
+    poll_fn(|context| stream.poll_read(context, buffer)).await
+}
+
+/// Reads the map's answer up to the end of its head.
+#[partial]
+#[unconfined]
+async fn read_answer(map: &mut TcpStream) -> Option<Answered> {
+    let mut buffer = [0u8; 16384];
+    let mut all = Vec::new();
+    let end = loop {
+        let before = all.len();
+        let n = read_tcp(map, &mut buffer).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        all.extend_from_slice(buffer.get(..n)?);
+        if let Some(end) = find_end(&all, before) {
+            break end;
+        }
+        if all.len() > MOST_HEAD {
+            return None;
+        }
+    };
+    let rest = all.get(end + 4..)?.to_vec();
+    let head = all.get(..end)?;
+    let mut lines = head.split(|&c| c == b'\n');
+    let first = lines.next()?;
+    let status = first.get(9..12)?.to_vec();
+    if !first.starts_with(b"HTTP/1.1 ") || !status.iter().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let mut fields = Vec::new();
+    for line in lines {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let colon = line.iter().position(|&c| c == b':')?;
+        let value = line.get(colon + 1..)?;
+        let skip = value.iter().take_while(|&&c| c == b' ' || c == b'\t').count();
+        fields.push((lower(line.get(..colon)?), value.get(skip..)?.to_vec()));
+    }
+    Some(Answered { status, fields, rest })
+}
+
+/// A connection to the map server, which has been sent `bytes`.
+#[partial]
+#[unconfined]
+async fn ask_map(front: &Front, bytes: &[u8]) -> Option<TcpStream> {
+    let mut map = timeout(&front.handle, ms(CONNECT_TIME), front.handle.connect(front.backend)).await.ok()?.ok()?;
+    timeout(&front.handle, ms(STEP_TIME), map.write_all(bytes)).await.ok()?.ok()?;
+    Some(map)
+}
+
+#[partial]
+#[unconfined]
+fn send_status(response: Response, status: &[u8]) {
+    let _ = response.send_empty(&[field(b":status", status), field(b"cache-control", b"no-store")]);
+}
+
+/// Passes one HTTP/2 request on to the map, and its answer back.
+#[partial]
+#[unconfined]
+async fn exchange(front: Arc<Front>, spot: Spot, request: Request, mut body: Body, response: Response) {
+    let Some(head) = head_of(&request, spot) else {
+        send_status(response, b"400");
+        return;
+    };
+    let is_head = request.get(b":method") == Some(b"HEAD");
+    // rattle-h2 has checked it, and resets a stream whose body isn't that long.
+    let length = request.content_length().and_then(|n| usize::try_from(n).ok());
+    let Some(mut map) = ask_map(&front, &head).await else {
+        send_status(response, b"503");
+        return;
+    };
+    // The body, as much as was said. The map may answer before it has all of it (a body too large),
+    // and then a write fails, and its answer is read all the same.
+    if let Some(length) = length {
+        let carried = timeout(&front.handle, ms(BODY_TIME), async {
+            let mut sent = 0usize;
+            while sent < length {
+                match body.next().await {
+                    Ok(Some(part)) => {
+                        sent += part.len();
+                        if map.write_all(&part).await.is_err() {
+                            return;
+                        }
+                    }
+                    _ => return,
+                }
+            }
+        })
+        .await;
+        drop(carried);
+    }
+    let Ok(Some(answered)) = timeout(&front.handle, ms(ANSWER_TIME), read_answer(&mut map)).await else {
+        send_status(response, b"502");
+        return;
+    };
+    let empty = is_head || answered.status.as_slice() == b"204" || answered.status.as_slice() == b"304";
+    if empty {
+        let _ = response.send_empty(&answered.h2_fields());
+        return;
+    }
+    let live = answered.get(b"content-type") == Some(b"text/event-stream");
+    let _place = if live {
+        match Place::take(&front.from, spot, true) {
+            Some(place) => Some(place),
+            None => {
+                send_status(response, b"503");
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    let length = answered.length();
+    if !live && length.is_none() {
+        send_status(response, b"502");
+        return;
+    }
+    let Ok(mut out) = response.send(&answered.h2_fields()) else {
+        return;
+    };
+    let mut left = length.unwrap_or(usize::MAX);
+    let mut next = answered.rest;
+    let mut buffer = [0u8; 16384];
+    loop {
+        next.truncate(left);
+        if !next.is_empty() {
+            left -= next.len();
+            if out.send(&next).await.is_err() {
+                return;
+            }
+        }
+        if left == 0 {
+            break;
+        }
+        let read = timeout(&front.handle, ms(STEP_TIME), read_tcp(&mut map, &mut buffer));
+        // A live stream ends when the front end stops; an answer of a known length is finished.
+        let read = if live {
+            match or_stop(&front.stop, read).await {
+                Some(read) => read,
+                None => break,
+            }
+        } else {
+            read.await
+        };
+        match read {
+            Ok(Ok(n)) if n > 0 => next = buffer.get(..n).unwrap_or(&[]).to_vec(),
+            // The map ends a live stream by closing it.
+            Ok(Ok(_)) if live => break,
+            _ => {
+                out.reset(2);
+                return;
+            }
+        }
+    }
+    let _ = out.end(b"").await;
+}
+
+/// Serves an HTTP/2 connection.
+#[partial]
+#[unconfined]
+async fn h2(front: Arc<Front>, spot: Spot, stream: Stream) {
+    let clock = || Ticks { handle: front.handle.clone(), begun: Instant::now() };
+    let mut server = Server::with_clock(stream, Patience::usual(), clock())
+        .idle(IDLE)
+        .stop_with(&front.stop)
+        .stalled(STEP_TIME, clock());
+    while let Some(Ok((request, body, response))) = server.accept().await {
+        let _task = front.handle.spawn(exchange(front.clone(), spot, request, body, response));
+    }
+}
+
+/// A request's head over HTTP/1.1, up to its blank line, and what came after it.
+#[partial]
+#[unconfined]
+async fn read_head(stream: &mut Stream) -> Option<(Vec<u8>, Vec<u8>)> {
+    let mut buffer = [0u8; 4096];
+    let mut all = Vec::new();
+    loop {
+        let before = all.len();
+        match poll_fn(|context| stream.poll_read(context, &mut buffer)).await {
+            Ok(0) | Err(_) => return None,
+            Ok(n) => all.extend_from_slice(buffer.get(..n).unwrap_or(&[])),
+        }
+        if let Some(end) = find_end(&all, before) {
+            let rest = all.get(end + 4..).unwrap_or(&[]).to_vec();
+            all.truncate(end);
+            return Some((all, rest));
+        }
+        if all.len() > MOST_HEAD {
+            return None;
+        }
+    }
+}
+
+/// Bytes on their way in one direction.
+#[derive(Drop)]
+struct Leg {
+    buffer: Vec<u8>,
+    at: usize,
+    /// The reading side has ended.
+    done: bool,
+}
+
+impl Leg {
+    fn new(start: Vec<u8>) -> Leg {
+        Leg { buffer: start, at: 0, done: false }
+    }
+}
+
+/// Moves bytes both ways between the client and the map until the map has said all it will. A step
+/// that can't go on now leaves it to the next wake.
+#[partial]
+#[unconfined]
+fn pump(context: &mut Context<'_>, client: &mut Stream, map: &mut TcpStream, up: &mut Leg, down: &mut Leg) -> Poll<()> {
+    let mut chunk = [0u8; 16384];
+    loop {
+        let mut moved = false;
+        // Down: the map's answer to the client. When the map is done, so is this.
+        if down.at < down.buffer.len() {
+            match client.poll_write(context, down.buffer.get(down.at..).unwrap_or(&[])) {
+                Poll::Ready(Ok(n)) if n > 0 => {
+                    down.at += n;
+                    moved = true;
+                }
+                Poll::Ready(_) => return Poll::Ready(()),
+                Poll::Pending => {}
+            }
+        } else if down.done {
+            return Poll::Ready(());
+        } else {
+            down.buffer.clear();
+            down.at = 0;
+            match map.poll_read(context, &mut chunk) {
+                Poll::Ready(Ok(n)) if n > 0 => {
+                    down.buffer.extend_from_slice(chunk.get(..n).unwrap_or(&[]));
+                    moved = true;
+                }
+                Poll::Ready(_) => {
+                    down.done = true;
+                    moved = true;
+                }
+                Poll::Pending => {}
+            }
+        }
+        // Up: the rest of the request. If the map stops reading, only this side stops.
+        if up.at < up.buffer.len() {
+            match map.poll_write(context, up.buffer.get(up.at..).unwrap_or(&[])) {
+                Poll::Ready(Ok(n)) if n > 0 => {
+                    up.at += n;
+                    moved = true;
+                }
+                Poll::Ready(_) => {
+                    up.done = true;
+                    up.buffer.clear();
+                    up.at = 0;
+                }
+                Poll::Pending => {}
+            }
+        } else if !up.done {
+            up.buffer.clear();
+            up.at = 0;
+            match client.poll_read(context, &mut chunk) {
+                Poll::Ready(Ok(n)) if n > 0 => {
+                    up.buffer.extend_from_slice(chunk.get(..n).unwrap_or(&[]));
+                    moved = true;
+                }
+                Poll::Ready(_) => {
+                    up.done = true;
+                    moved = true;
+                }
+                Poll::Pending => {}
+            }
+        }
+        if !moved {
+            return Poll::Pending;
+        }
+    }
+}
+
+/// Serves one request over HTTP/1.1, and then closes, as the map server does.
+#[partial]
+#[unconfined]
+async fn h1(front: Arc<Front>, spot: Spot, stream: Stream) {
+    let mut client = stream;
+    let Ok(Some((head, rest))) = timeout(&front.handle, ms(HEAD_TIME), read_head(&mut client)).await else {
+        return;
+    };
+    let Some(head) = rewrite(&head, spot) else {
+        let _ = poll_fn(|context| client.poll_write(context, b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")).await;
+        let _ = poll_fn(|context| client.poll_close(context)).await;
+        return;
+    };
+    // A live stream takes one of the address's places for those. It is known by its path; what
+    // else asks for /api/events is answered at once.
+    let live = head.starts_with(b"GET /api/events");
+    let _place = if live {
+        match Place::take(&front.from, spot, true) {
+            Some(place) => Some(place),
+            None => return,
+        }
+    } else {
+        None
+    };
+    let Some(mut map) = ask_map(&front, &head).await else {
+        let _ = poll_fn(|context| client.poll_write(context, b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")).await;
+        let _ = poll_fn(|context| client.poll_close(context)).await;
+        return;
+    };
+    let mut up = Leg::new(rest);
+    let mut down = Leg::new(Vec::new());
+    // Limited ends the connection once nothing moves on it for IDLE, and a live stream says
+    // something every 20 s, so this needs no time limit of its own. A live stream ends when the
+    // front end stops; other answers are finished.
+    let pumping = poll_fn(|context| pump(context, &mut client, &mut map, &mut up, &mut down));
+    if live {
+        let _ = or_stop(&front.stop, pumping).await;
+    } else {
+        pumping.await;
+    }
+    let _ = timeout(&front.handle, ms(STEP_TIME), poll_fn(|context| client.poll_close(context))).await;
+}
+
+/// One connection, from its handshake to its end.
+#[partial]
+#[unconfined]
+async fn talk(front: Arc<Front>, stream: TcpStream, spot: Spot, _open: Seat, _place: Place) {
+    let acceptor = front.acceptor.read().clone();
+    let clock = Ticks { handle: front.handle.clone(), begun: Instant::now() };
+    let below = Limited::new(Socket(stream), ms(IDLE), clock);
+    let shaken = {
+        let Some(_shaking) = Seat::take(&front.shaking, MOST_SHAKING) else {
+            return;
+        };
+        timeout(&front.handle, ms(SHAKE_TIME), acceptor.accept(below)).await
+    };
+    let Ok(Ok(stream)) = shaken else {
+        return;
+    };
+    if stream.protocol() == b"h2" {
+        h2(front, spot, stream).await;
+    } else {
+        h1(front, spot, stream).await;
+    }
+}
+
+/// Takes the connections that come to one address.
+#[partial]
+#[unconfined]
+async fn listen(front: Arc<Front>, listener: rattle_async::net::TcpListener) {
+    let mut listener = listener;
+    loop {
+        let (stream, peer) = match listener.accept().await {
+            Ok(got) => got,
+            // Such as too many open files. That passes.
+            Err(_) => {
+                front.handle.sleep(ms(20)).await;
+                continue;
+            }
+        };
+        // Once stopping, what comes is closed at once.
+        if front.stop.is_stopped() {
+            continue;
+        }
+        let spot = Spot::of(peer.ip());
+        let Some(open) = Seat::take(&front.open, MOST_OPEN) else {
+            continue;
+        };
+        let Some(place) = Place::take(&front.from, spot, false) else {
+            continue;
+        };
+        let _task = front.handle.spawn(talk(front.clone(), stream, spot, open, place));
+    }
+}
+
+/// Takes a renewed certificate once its files change.
+#[partial]
+#[unconfined]
+async fn reload(front: Arc<Front>, settings: Settings) {
+    let mut before = stamp(&settings);
+    loop {
+        front.handle.sleep(ms(RELOAD_EVERY)).await;
+        let now = stamp(&settings);
+        if now == before {
+            continue;
+        }
+        // A renewal may write the two files one after the other, so it is tried until they fit.
+        match load(&settings) {
+            Ok(acceptor) => {
+                *front.acceptor.write() = Arc::new(acceptor);
+                before = now;
+                eprintln!("jm-map-front: took the new certificate");
+            }
+            Err(why) => eprintln!("jm-map-front: kept the old certificate: {}", why),
+        }
+    }
+}
+
+#[partial]
+#[unconfined]
+fn setting(name: &str, default: &str) -> String {
+    match env::var(name) {
+        Ok(value) if !value.is_empty() => value,
+        _ => String::from(default),
+    }
+}
+
+#[partial]
+#[unconfined]
+fn settings() -> Result<Settings, String> {
+    let mut listen = Vec::new();
+    for part in setting("FRONT_LISTEN", "[::]:443").split(',') {
+        match part.trim().parse::<SocketAddr>() {
+            Ok(address) => listen.push(address),
+            Err(_) => return Err(format!("FRONT_LISTEN: not an address: {}", part)),
+        }
+    }
+    let chain = setting("FRONT_CERT", "");
+    let key = setting("FRONT_KEY", "");
+    if chain.is_empty() || key.is_empty() {
+        return Err(String::from("FRONT_CERT and FRONT_KEY must say where the certificate and key are"));
+    }
+    let Ok(backend) = setting("FRONT_BACKEND", "127.0.0.1:8096").parse::<SocketAddr>() else {
+        return Err(String::from("FRONT_BACKEND: not an address"));
+    };
+    let Ok(threads) = setting("FRONT_THREADS", "2").parse::<usize>() else {
+        return Err(String::from("FRONT_THREADS: not a number"));
+    };
+    Ok(Settings { listen, chain, key, backend, threads: threads.max(1) })
+}
+
+/// Waits for the end of every connection, HTTP/2 ones (`Stop::done`) and the rest alike.
+#[partial]
+#[unconfined]
+async fn all_gone(front: &Front) {
+    front.stop.done().await;
+    while front.open.load(Ordering::SeqCst) > 0 {
+        front.handle.sleep(ms(50)).await;
+    }
+}
+
+#[partial]
+#[unconfined]
+fn main() {
+    // Before any thread starts, as each has to leave these signals to the one that waits for them.
+    let Ok(signals) = Signals::new(&[Signal::Terminate, Signal::Interrupt]) else {
+        eprintln!("jm-map-front: can't wait for signals");
+        std::process::exit(1);
+    };
+    let settings = match settings() {
+        Ok(settings) => settings,
+        Err(why) => {
+            eprintln!("jm-map-front: {}", why);
+            std::process::exit(2);
+        }
+    };
+    let acceptor = match load(&settings) {
+        Ok(acceptor) => acceptor,
+        Err(why) => {
+            eprintln!("jm-map-front: {}", why);
+            std::process::exit(1);
+        }
+    };
+    let Ok(runtime) = Runtime::new(settings.threads) else {
+        eprintln!("jm-map-front: can't start the runtime");
+        std::process::exit(1);
+    };
+    let handle = runtime.handle().clone();
+    let mut listeners = Vec::new();
+    for &address in settings.listen.iter() {
+        match handle.listen(address) {
+            Ok(listener) => listeners.push(listener),
+            Err(error) => {
+                eprintln!("jm-map-front: can't listen on {}: {}", address, error);
+                std::process::exit(1);
+            }
+        }
+    }
+    let front = Arc::new(Front {
+        handle: handle.clone(),
+        backend: settings.backend,
+        acceptor: RwLock::new(Arc::new(acceptor)),
+        open: Arc::new(AtomicUsize::new(0)),
+        shaking: Arc::new(AtomicUsize::new(0)),
+        from: Arc::new(Mutex::new(HashMap::new())),
+        stop: Stop::new(),
+    });
+    let stop = front.stop.clone();
+    if std::thread::Builder::new()
+        .spawn(move || {
+            let _ = signals.wait();
+            stop.stop();
+        })
+        .is_err()
+    {
+        eprintln!("jm-map-front: can't start a thread");
+        std::process::exit(1);
+    }
+    let mut tasks = Vec::new();
+    for listener in listeners {
+        tasks.push(handle.spawn(listen(front.clone(), listener)));
+    }
+    eprintln!("jm-map-front: listening on {:?}, passing on to {}", settings.listen, settings.backend);
+    let reloading = handle.spawn(reload(front.clone(), settings));
+    let _ = runtime.run(async move {
+        front.stop.stopped().await;
+        eprintln!("jm-map-front: stopping");
+        match timeout(&front.handle, ms(STOP_TIME), all_gone(&front)).await {
+            Ok(()) => eprintln!("jm-map-front: stopped"),
+            Err(_) => eprintln!("jm-map-front: stopped, though some connections were still open"),
+        }
+        drop(tasks);
+        drop(reloading);
+    });
+}

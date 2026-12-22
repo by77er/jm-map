@@ -18,6 +18,38 @@ local_path_override(
     path = "../ext/rattle/rattle",
 )
 
+# The HTTPS front end (front/): our runtime, HTTP/2 and TLS libraries, and the byte-stream trait and
+# clock they share. Pinned at published commits: rattle-tls and the ones it pins itself, but for rattle-h2,
+# which is newer, for a live stream never closed as idle (/api/events), clean stops and stalled sends.
+# A local checkout can stand in with `common --override_module=NAME=/path` in user.bazelrc.
+bazel_dep(name = "rattle_async")
+git_override(
+    module_name = "rattle_async",
+    commit = "54d335cb3a2d9f800b63e2118ae0c87ec5676227",
+    remote = "https://github.com/by77er/rattle-async.git",
+)
+
+bazel_dep(name = "rattle_h2")
+git_override(
+    module_name = "rattle_h2",
+    commit = "7d7d4e40c80bade67031f1463137db603ae1c4cd",
+    remote = "https://github.com/by77er/rattle-h2.git",
+)
+
+bazel_dep(name = "rattle_transport")
+git_override(
+    module_name = "rattle_transport",
+    commit = "defe5589d9ad3d44cb751a6d877e367ecaa6b927",
+    remote = "https://github.com/by77er/rattle-transport.git",
+)
+
+bazel_dep(name = "rattle_tls")
+git_override(
+    module_name = "rattle_tls",
+    commit = "3d9700bba3a474e5354d36d528fbe8cbd3590396",
+    remote = "https://github.com/by77er/rattle-tls.git",
+)
+
 # Keep these in step with Rattle's MODULE.bazel.
 bazel_dep(name = "rules_rust", version = "0.74.0")
 bazel_dep(name = "rules_shell", version = "0.8.0")
@@ -47,10 +79,10 @@ use_repo(rust, "rust_toolchains")
 
 register_toolchains("@rust_toolchains//:all")
 
-# The viewer's crates, from its Cargo.lock.
+# The viewer's crates, from its Cargo.lock. Not "crates", which rattle-tls names its own.
 crate = use_extension("@rules_rust//crate_universe:extensions.bzl", "crate")
 crate.from_cargo(
-    name = "crates",
+    name = "viewer_crates",
     cargo_lockfile = "//viewer:Cargo.lock",
     manifests = ["//viewer:Cargo.toml"],
     supported_platform_triples = [
@@ -58,7 +90,7 @@ crate.from_cargo(
         "x86_64-unknown-linux-gnu",
     ],
 )
-use_repo(crate, "crates")
+use_repo(crate, "viewer_crates")
 
 # The Fabric mod that friends upload their maps with.
 include("//mod:deps.MODULE.bazel")
