@@ -47,7 +47,7 @@ public final class Courier implements AutoCloseable {
   private final SettingsFile settingsFile;
   private final Timing timing;
   private final Consumer<Notice> notices;
-  private final MapServer server = new MapServer();
+  private final MapServer server = new GrpcFirst();
   private volatile Status status = Status.AT_START;
 
   /** The question that is out, if any. */
@@ -374,8 +374,7 @@ public final class Courier implements AutoCloseable {
     if (askFirst && features.contains("have") && body.length > ASK_FIRST_BYTES) {
       var q = HaveQuestion.of(batch);
       if (!q.isEmpty()) {
-        asked =
-            new Asked.Have(ask(() -> server.have(address, key, batch.world(), q.json())), batch, q);
+        asked = new Asked.Have(ask(() -> server.have(address, key, batch.world(), q)), batch, q);
         return;
       }
     }

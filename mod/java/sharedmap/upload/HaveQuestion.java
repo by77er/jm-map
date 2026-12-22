@@ -7,6 +7,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import sharedmap.format.Chunk;
+import sharedmap.format.Dimension;
 import sharedmap.format.Layer;
 import sharedmap.format.Part;
 
@@ -24,18 +25,29 @@ final class HaveQuestion {
 
   private record Group(int rx, int rz, int kind, int slice) {}
 
+  /**
+   * One layer asked about.
+   *
+   * @param kind 0 for the surface, 1 for a cave slice
+   * @param hash the layer's fingerprint
+   */
+  record Ref(int cx, int cz, int kind, int slice, long hash) {}
+
   private final Batch batch;
   private final List<Asked> asked;
+  private final List<Ref> refs;
   private final String json;
 
-  private HaveQuestion(Batch batch, List<Asked> asked, String json) {
+  private HaveQuestion(Batch batch, List<Asked> asked, List<Ref> refs, String json) {
     this.batch = batch;
     this.asked = List.copyOf(asked);
+    this.refs = List.copyOf(refs);
     this.json = json;
   }
 
   static HaveQuestion of(Batch batch) {
     List<Asked> asked = new ArrayList<>();
+    List<Ref> refs = new ArrayList<>();
     Set<Group> groups = new HashSet<>();
     var json = new StringBuilder();
     json.append("{\"dimension\":\"").append(batch.dimension().id()).append("\",\"layers\":[");
@@ -64,10 +76,11 @@ final class HaveQuestion {
             .append(hex.toHexDigits(layer.fingerprint()))
             .append("\"]");
         asked.add(new Asked(c, l));
+        refs.add(new Ref(chunk.cx(), chunk.cz(), kind, slice, layer.fingerprint()));
       }
     }
     json.append("]}");
-    return new HaveQuestion(batch, asked, json.toString());
+    return new HaveQuestion(batch, asked, refs, json.toString());
   }
 
   boolean isEmpty() {
@@ -80,6 +93,15 @@ final class HaveQuestion {
 
   String json() {
     return json;
+  }
+
+  Dimension dimension() {
+    return batch.dimension();
+  }
+
+  /** The layers asked about, in the question's order. */
+  List<Ref> refs() {
+    return refs;
   }
 
   /**

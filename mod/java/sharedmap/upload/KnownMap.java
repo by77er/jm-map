@@ -28,15 +28,15 @@ record KnownMap(String server, Map<WorldCode, String> worlds) {
     if (!Files.exists(file)) {
       return NONE;
     }
-    return MapServer.json(new String(Files.readAllBytes(file), StandardCharsets.UTF_8))
+    return JsonMapServer.json(new String(Files.readAllBytes(file), StandardCharsets.UTF_8))
         .map(KnownMap::read)
         .orElse(NONE);
   }
 
   private static KnownMap read(JsonObject o) {
     return new KnownMap(
-        MapServer.text(o, "server").orElse(""),
-        MapServer.worlds(o.get("worlds") instanceof JsonArray list ? list : List.of()));
+        JsonMapServer.text(o, "server").orElse(""),
+        JsonMapServer.worlds(o.get("worlds") instanceof JsonArray list ? list : List.of()));
   }
 
   void save(Path file) throws IOException {

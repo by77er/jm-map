@@ -48,6 +48,7 @@ strict_java_library(
     "courier_stress_test": "upload/CourierStressTest.java",
     "courier_test": "upload/CourierTest.java",
     "format_test": "format/FormatTest.java",
+    "grpc_codec_test": "upload/GrpcCodecTest.java",
     "key_and_address_test": "upload/KeyAndAddressTest.java",
     "outbox_test": "upload/OutboxTest.java",
 }.items()]
@@ -110,4 +111,37 @@ fabric_client(
     name = "play",
     game = "@minecraft_newest",
     mods = [":shared_map"],
+)
+
+# The gRPC client against the map server and its TLS front end, from this repository. Needs Linux
+# and openssl, and builds the map server, so CI doesn't run it: bazel test //mod:grpc_real_test
+junit_test(
+    name = "grpc_real_test",
+    size = "medium",
+    srcs = ["javatests/sharedmap/upload/GrpcRealTest.java"],
+    data = [
+        "//:jm_map",
+        "//front:jm_map_front",
+    ],
+    jvm_flags = [
+        "-Dsharedmap.map_server=$(rootpath //:jm_map)",
+        "-Dsharedmap.front=$(rootpath //front:jm_map_front)",
+    ],
+    tags = ["manual"],
+    deps = [
+        ":core",
+        ":testkit",
+    ],
+)
+
+# The same client against a map that already runs, with a test key in a file: see GrpcLiveTest.java.
+junit_test(
+    name = "grpc_live_test",
+    size = "medium",
+    srcs = ["javatests/sharedmap/upload/GrpcLiveTest.java"],
+    tags = [
+        "external",
+        "manual",
+    ],
+    deps = [":core"],
 )
