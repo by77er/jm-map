@@ -66,10 +66,14 @@ final class Waiting {
     return Optional.of(new Batch(start.world(), start.dimension(), chunks));
   }
 
-  /** Forgets what was sent. A chunk that changed in the meantime stays. */
+  /**
+   * Forgets what was sent. A chunk that changed in the meantime stays; one that was only seen again
+   * the same goes too.
+   */
   void sent(Batch b) {
     for (Chunk c : b.chunks()) {
-      entries.computeIfPresent(b.placeOf(c), (_, e) -> e.chunk == c ? null : e);
+      entries.computeIfPresent(
+          b.placeOf(c), (_, e) -> e.chunk.layers().equals(c.layers()) ? null : e);
     }
   }
 

@@ -2,17 +2,39 @@ package sharedmap.ui;
 
 import net.minecraft.ChatFormatting;
 import net.minecraft.client.Minecraft;
+import net.minecraft.network.chat.ClickEvent;
 import net.minecraft.network.chat.Component;
+import net.minecraft.network.chat.Style;
 import sharedmap.upload.Notice;
+import sharedmap.upload.Releases;
 
 /** Lines in the chat that only this player sees. */
 public final class Notices {
   private Notices() {}
 
+  /** That a newer version is out, with a link to its page. May be called on any thread. */
+  public static void newer(Releases.Newer newer) {
+    Component link =
+        Component.translatable("sharedmap.newer.get")
+            .withStyle(
+                Style.EMPTY
+                    .withUnderlined(true)
+                    .withColor(ChatFormatting.AQUA)
+                    .withClickEvent(new ClickEvent.OpenUrl(newer.page())));
+    say(
+        Component.literal("Shared Map: ")
+            .append(Component.translatable("sharedmap.newer", newer.version()))
+            .withStyle(ChatFormatting.GRAY)
+            .append(" ")
+            .append(link));
+  }
+
   /** May be called on any thread. */
   public static void show(Notice notice) {
-    Component line =
-        Component.literal("Shared Map: ").append(text(notice)).withStyle(ChatFormatting.GRAY);
+    say(Component.literal("Shared Map: ").append(text(notice)).withStyle(ChatFormatting.GRAY));
+  }
+
+  private static void say(Component line) {
     Minecraft client = Minecraft.getInstance();
     client.execute(() -> {
       if (client.player != null) {

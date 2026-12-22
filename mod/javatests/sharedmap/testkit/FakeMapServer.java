@@ -80,8 +80,17 @@ public final class FakeMapServer implements AutoCloseable {
     var s = HttpServer.create(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), on), 0);
     s.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
     s.createContext("/api/contribute/v1/", this::handle);
+    s.createContext("/releases", FakeMapServer::releases);
     s.start();
     return s;
+  }
+
+  /** GitHub's list of the mod's tags, with a newer version than any real one. */
+  private static void releases(HttpExchange x) throws IOException {
+    byte[] body = "[{\"ref\":\"refs/tags/mod-v99.0.0\"}]".getBytes(StandardCharsets.UTF_8);
+    x.sendResponseHeaders(200, body.length);
+    x.getResponseBody().write(body);
+    x.close();
   }
 
   public String address() {

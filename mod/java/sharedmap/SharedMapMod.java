@@ -1,6 +1,7 @@
 package sharedmap;
 
 import com.mojang.realmsclient.dto.RealmsServer;
+import java.net.URI;
 import java.nio.file.Path;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicReference;
@@ -24,6 +25,7 @@ import sharedmap.ui.Commands;
 import sharedmap.ui.Notices;
 import sharedmap.ui.SettingsScreen;
 import sharedmap.upload.Courier;
+import sharedmap.upload.Releases;
 import sharedmap.upload.Spot;
 
 /** Starts the mod and connects its parts to the game. */
@@ -48,6 +50,12 @@ public final class SharedMapMod implements ClientModInitializer {
 
   /** The player came back after dying, and no position has said so yet. */
   private boolean respawned;
+
+  /** Whether GitHub was asked for a newer version yet, which happens once, at the first join. */
+  private boolean askedForNewer;
+
+  /** A newer version of the mod, once GitHub has said so. */
+  private volatile Optional<Releases.Newer> newer = Optional.empty();
 
   public SharedMapMod() {
     Path game = FabricLoader.getInstance().getGameDir();
@@ -148,11 +156,41 @@ public final class SharedMapMod implements ClientModInitializer {
         capture.leave();
       }
       connection = now;
+      if (now.isPresent() && !askedForNewer) {
+        askedForNewer = true;
+        lookForNewer();
+      }
       dead = false;
       respawned = false;
       world = now.isPresent() ? currentWorld.code(client) : Optional.empty();
       courier.enter(world);
     }
+  }
+
+  /**
+   * Asks GitHub once. A test may name another list with {@code -Dsharedmap.releases=…}, or switch
+   * it off with {@code off}.
+   */
+  private void lookForNewer() {
+    String list = System.getProperty("sharedmap.releases", Releases.GITHUB.toString());
+    Optional<String> version =
+        FabricLoader.getInstance()
+            .getModContainer("sharedmap")
+            .map(c -> c.getMetadata().getVersion().getFriendlyString());
+    if (list.equals("off") || version.isEmpty()) {
+      return;
+    }
+    var unused =
+        Releases.check(URI.create(list), version.get())
+            .thenAccept(found -> {
+              newer = found;
+              found.ifPresent(Notices::newer);
+            });
+  }
+
+  /** A newer version of the mod, if GitHub has said that there is one. */
+  public Optional<Releases.Newer> newer() {
+    return newer;
   }
 
   public Courier courier() {
@@ -173,6 +211,6 @@ public final class SharedMapMod implements ClientModInitializer {
   }
 
   public Screen settingsScreen(@Nullable Screen parent) {
-    return new SettingsScreen(parent, courier, world);
+    return new SettingsScreen(parent, courier, world, newer);
   }
 }

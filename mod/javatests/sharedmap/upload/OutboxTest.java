@@ -94,6 +94,23 @@ class OutboxTest {
   }
 
   @Test
+  void theSameSeenAgainWhileSendingIsNotSentTwice() throws IOException {
+    try (var o = new Outbox(folder)) {
+      o.add(seen(1, 1, 1), NOW);
+      Batch underWay = next(o);
+      Chunk again = Samples.chunk(1, 1, 1);
+      o.add(
+          new Captured(
+              Samples.WORLD,
+              Dimension.OVERWORLD,
+              new Chunk(1, 1, again.seenAt() + 1000, again.layers())),
+          NOW + 1000);
+      o.done(underWay);
+      assertEquals(0, o.chunks());
+    }
+  }
+
+  @Test
   void aChangeWhileSendingIsKept() throws IOException {
     try (var o = new Outbox(folder)) {
       o.add(seen(1, 1, 1), NOW);

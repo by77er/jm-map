@@ -61,5 +61,8 @@
   "sharedmap.told.full": "your space on the map server is used up. Ask the person who runs it.",
   "sharedmap.told.not_accepted": "this map doesn't accept this server, so nothing is recorded or sent from here.",
   "sharedmap.told.sharing": "sharing terrain with %s.",
-  "sharedmap.told.sharing_unnamed": "sharing terrain with your map."
+  "sharedmap.told.sharing_unnamed": "sharing terrain with your map.",
+  "sharedmap.newer": "version %s is out.",
+  "sharedmap.newer.get": "Get it",
+  "sharedmap.newer.button": "Get version %s of Shared Map"
 }

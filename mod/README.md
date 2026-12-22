@@ -8,7 +8,7 @@ until you paste the group's code, and only on servers and Realms that the map ac
 - Minecraft Java 26.4 or 26.4.1
 - [Fabric Loader](https://fabricmc.net/use/installer/) 0.20.0 or newer
 - [Fabric API](https://modrinth.com/mod/fabric-api) for your version, 0.167.1 or newer
-- `shared-map-1.4.3.jar`, and the group's code, from the person who runs the map
+- `shared-map-1.4.4.jar`, and the group's code, from the person who runs the map
 
 Java comes with Minecraft. Mod Menu, JourneyMap, Sodium and Iris are fine to have and aren't needed.
 
@@ -27,6 +27,10 @@ with your name where you are on the map, which anyone who opens the map can see;
 On slow or metered internet, set an **upload limit**. Everything that is kept on your computer is in the
 `sharedmap` folder beside `mods`. You can delete that folder whenever the game is closed; you only lose
 land that wasn't sent yet.
+
+The first time you join a world after starting the game, the mod asks GitHub whether a newer version is
+out. If one is, the chat says so with a link to it, and so does the settings screen. Nothing about you is
+in that request.
 
 ## What was tried
 

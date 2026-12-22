@@ -51,6 +51,7 @@ strict_java_library(
     "grpc_codec_test": "upload/GrpcCodecTest.java",
     "key_and_address_test": "upload/KeyAndAddressTest.java",
     "outbox_test": "upload/OutboxTest.java",
+    "releases_test": "upload/ReleasesTest.java",
 }.items()]
 
 # What reads the game. Compiled against the oldest version that works.

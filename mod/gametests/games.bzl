@@ -12,6 +12,8 @@ def game_test(name, scenario, game, port = None, mods = [], jvm_flags = [], **kw
             "-Dsharedmap.port=%d" % (port or 25610 + abs(hash(name)) % 1000),
             # Fails loudly if any slow step runs on the game's own thread.
             "-ea:sharedmap...",
+            # No asking GitHub for newer versions, except where a test names its own list.
+            "-Dsharedmap.releases=off",
         ] + jvm_flags,
         mods = [
             "//mod:shared_map",

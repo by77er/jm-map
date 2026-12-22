@@ -25,6 +25,7 @@ import org.jspecify.annotations.Nullable;
 import sharedmap.format.WorldCode;
 import sharedmap.upload.Courier;
 import sharedmap.upload.Key;
+import sharedmap.upload.Releases;
 import sharedmap.upload.Settings;
 import sharedmap.upload.Standing;
 import sharedmap.upload.Status;
@@ -46,6 +47,7 @@ public final class SettingsScreen extends OptionsSubScreen {
 
   private final Courier courier;
   private final Optional<WorldCode> server;
+  private final Optional<Releases.Newer> newer;
   private Settings settings;
   private Settings applied;
   private long changedAt;
@@ -59,12 +61,18 @@ public final class SettingsScreen extends OptionsSubScreen {
    * @param parent the screen to go back to, or null for the game
    * @param server the code of the server or Realm the player is on, if land from there can be
    *     shared
+   * @param newer a newer version of the mod, if there is one
    */
   @SuppressWarnings("NullAway") // the game takes no screen to go back to as "back to the game"
-  public SettingsScreen(@Nullable Screen parent, Courier courier, Optional<WorldCode> server) {
+  public SettingsScreen(
+      @Nullable Screen parent,
+      Courier courier,
+      Optional<WorldCode> server,
+      Optional<Releases.Newer> newer) {
     super(parent, Minecraft.getInstance().options, Component.translatable("sharedmap.title"));
     this.courier = courier;
     this.server = server;
+    this.newer = newer;
     settings = courier.status().settings();
     applied = settings;
   }
@@ -72,6 +80,7 @@ public final class SettingsScreen extends OptionsSubScreen {
   @Override
   protected void addOptions() {
     OptionsList list = Objects.requireNonNull(this.list);
+    newer.ifPresent(n -> list.addBig(getNewer(n)));
     list.addHeader(Component.translatable("sharedmap.section.map"));
     list.addBig(address());
     EditBox key = key();
@@ -186,6 +195,25 @@ public final class SettingsScreen extends OptionsSubScreen {
             })
         .width(SMALL)
         .tooltip(tooltip("sharedmap.sign_in.why"))
+        .build();
+  }
+
+  /** Opens the page of the newer version, after the game's usual question about links. */
+  private Button getNewer(Releases.Newer n) {
+    return Button.builder(
+            Component.translatable("sharedmap.newer.button", n.version()),
+            _ ->
+                minecraft.gui.setScreen(
+                    new ConfirmLinkScreen(
+                        yes -> {
+                          if (yes) {
+                            Browser.open(n.page());
+                          }
+                          minecraft.gui.setScreen(this);
+                        },
+                        n.page(),
+                        true)))
+        .width(BIG)
         .build();
   }
 

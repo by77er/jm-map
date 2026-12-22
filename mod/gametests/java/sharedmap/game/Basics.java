@@ -12,11 +12,17 @@ final class Basics {
   private Basics() {}
 
   static void run(Player player, FakeMapServer map) {
+    System.setProperty("sharedmap.releases", map.address() + "/releases");
     var got = new Received(map);
     player.use(map, "");
     try (var server = player.server(false);
         var me = server.connect()) {
       me.waitForChunksDownload();
+      player.until(
+          "a newer version is found",
+          () -> Player.mod().newer().map(n -> n.version().equals("99.0.0")).orElse(false));
+      player.game().waitTicks(20);
+      player.game().takeScreenshot("newer-version");
       player.game().waitTicks(60);
       Player.check(map.requests() == 0 && !Player.isCollecting(), "nothing happens without a key");
       player.picture("no-key");
