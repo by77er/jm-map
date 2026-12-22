@@ -159,6 +159,9 @@ def run(binary):
         png = base64.b64decode(images[0]["data"]) if images else b""
         width, height = struct.unpack(">II", png[16:24]) if len(png) > 24 else (0, 0)
         check("render gives a PNG and what it shows", images and images[0]["mimeType"] == "image/png" and png[:8] == b"\x89PNG\r\n\x1a\n" and (width, height) == (1024, 1024) and got["pixels_per_block"] == 16, text[:300])
+        _, _, _, plain = call("render", {"dimension": "overworld", "x": 8, "z": 8, "size": 64, "waypoints": False})
+        _, _, _, far = call("render", {"dimension": "overworld", "x": 8, "z": 8, "size": 64, "waypoints": False, "highlights": [{"x": 3000, "z": 8, "label": "far away"}]})
+        check("render leaves out marks outside the picture", plain and far and plain[0]["data"] == far[0]["data"] and plain[0]["data"] != images[0]["data"])
         error, _, text, _ = call("render", {"dimension": "overworld", "x": 0, "z": 0, "size": 1024, "scale": 4})
         check("render over 2048 px is refused", error and "2048" in text, text)
 

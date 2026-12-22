@@ -300,7 +300,8 @@ pub fn draw(map: &Map, path: &[String], x0: i64, z0: i64, w: i64, h: i64, scale:
             gz = gz.saturating_add(g);
         }
     }
-    for m in marks.iter() {
+    // Marks outside the picture are left out, so none seems to be where it isn't.
+    for m in marks.iter().filter(|m| m.x >= x0 && m.x < x0.saturating_add(w) && m.z >= z0 && m.z < z0.saturating_add(h)) {
         let (px, py) = to_px(m.x, m.z);
         let r = text_scale.saturating_mul(5);
         match m.kind {
