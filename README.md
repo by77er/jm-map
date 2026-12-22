@@ -10,6 +10,7 @@ A live web map of a Minecraft server or Realm, drawn from what its players see. 
 - Waypoints that friends set on the page
 - Where players are, by name and face, moving smoothly
 - Updates by itself while someone plays, and works on phones
+- An MCP server at `/mcp`, so AI agents can read, search and draw the map
 
 ## How it works
 

@@ -1,0 +1,1970 @@
+//! The map as an MCP server, for AI agents: POST /mcp, MCP's Streamable HTTP transport, JSON-RPC 2.0
+//! with each answer as application/json. The server never starts a message of its own, so there is
+//! no event stream: GET /mcp is 405.
+//!
+//! Five tools, as map-mod's MCP-TOOLS.md has them (version 3): `read`, `find`, `render` and `people`
+//! read, and are public like the map's page; `mark` changes waypoints, and needs a friend's sign-in:
+//! the page's session cookie, or `Authorization: Bearer <secret>`, the secret of a sign-in link
+//! from the mod (the part after #), which then works for 30 days as a session does.
+//!
+//! The rules (MCP-TOOLS.md): only what players saw, nothing from the seed; ores are not hidden;
+//! live places only of friends who share them; history is public. Sizes are capped so that no tool
+//! is a bulk dump: areas at 1024 × 1024 blocks, searches at a 2048-block radius, pictures at 2048
+//! pixels. Every answer says how fresh what it gives is.
+
+use std::collections::HashMap;
+use std::net::TcpStream;
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+
+use crate::answer;
+use crate::batch::Place;
+use crate::clock;
+use crate::friends;
+use crate::friends::Friend;
+use crate::history;
+use crate::json;
+use crate::json::Value;
+use crate::land::{self, Land};
+use crate::log;
+use crate::map::Map;
+use crate::net::{Kind, Order, Seat, Then, Upload};
+use crate::players::Players;
+use crate::render;
+use crate::store::Store;
+use crate::waypoints;
+use crate::waypoints::{Refusal, Waypoint};
+use crate::web::Web;
+
+/// The longest request body.
+const MOST_BODY: usize = 65_536;
+/// How many requests are worked on at once; more are told to try again.
+const MOST_AT_ONCE: usize = 4;
+/// The protocol versions this server speaks, newest first.
+const VERSIONS: [&str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"];
+/// The caps.
+const MOST_SIDE: i64 = 1024;
+const MOST_RADIUS: i64 = 2048;
+const MOST_POINTS: usize = 64;
+const MOST_CELLS: i64 = 1024;
+const MOST_HITS: usize = 200_000;
+const MOST_DAYS: i64 = 31;
+const DAY: i64 = 86_400_000;
+const HOUR: i64 = 3_600_000;
+/// A gap this long between places ends a time online, in milliseconds (as history.rt has it).
+const GAP: i64 = 120_000;
+
+#[derive(Drop)]
+pub struct Mcp {
+    busy: Arc<AtomicUsize>,
+}
+
+/// What a tool may use.
+#[derive(Drop)]
+pub struct Ctx<'a> {
+    pub store: &'a Store,
+    pub map: &'a Map,
+    pub players: &'a Players,
+    pub web: &'a Web,
+}
+
+/// A request to /mcp as main.rt read it.
+#[derive(Drop)]
+pub struct Asked<'a> {
+    pub method: &'a [u8],
+    pub host: Option<&'a [u8]>,
+    pub origin: Option<&'a [u8]>,
+    pub content_type: Option<&'a [u8]>,
+    pub length: Option<&'a [u8]>,
+    pub encoding: Option<&'a [u8]>,
+    pub chunked: bool,
+    pub cookie: Option<&'a [u8]>,
+    pub authorization: Option<&'a [u8]>,
+}
+
+// ---- Writing JSON ----
+
+fn sep(out: &mut Vec<u8>) {
+    match out.last() {
+        None | Some(b'{') | Some(b'[') | Some(b':') => {}
+        _ => out.push(b','),
+    }
+}
+
+fn key(out: &mut Vec<u8>, k: &str) {
+    sep(out);
+    json::quote(out, k);
+    out.push(b':');
+}
+
+fn ks(out: &mut Vec<u8>, k: &str, v: &str) {
+    key(out, k);
+    json::quote(out, v);
+}
+
+fn ki(out: &mut Vec<u8>, k: &str, v: i64) {
+    key(out, k);
+    json::int(out, v);
+}
+
+fn kb(out: &mut Vec<u8>, k: &str, v: bool) {
+    key(out, k);
+    json::raw(out, if v { "true" } else { "false" });
+}
+
+fn item_s(out: &mut Vec<u8>, v: &str) {
+    sep(out);
+    json::quote(out, v);
+}
+
+fn item_i(out: &mut Vec<u8>, v: i64) {
+    sep(out);
+    json::int(out, v);
+}
+
+fn open(out: &mut Vec<u8>, k: &str, bracket: &str) {
+    key(out, k);
+    json::raw(out, bracket);
+}
+
+fn open_item(out: &mut Vec<u8>) {
+    sep(out);
+    out.push(b'{');
+}
+
+// ---- Time ----
+
+/// A time as ISO 8601 in UTC, such as 2026-12-22T15:04:05Z.
+fn iso(ms: i64) -> String {
+    if ms <= 0 {
+        return String::from("never");
+    }
+    let of_day = ms % DAY;
+    let (h, m, s) = (of_day / HOUR, (of_day % HOUR) / 60_000, (of_day % 60_000) / 1000);
+    format!("{}T{:02}:{:02}:{:02}Z", history::day_of(ms), h, m, s)
+}
+
+/// How long ago a time was, in words.
+fn ago(now: i64, t: i64) -> String {
+    if t <= 0 {
+        return String::from("never");
+    }
+    let d = now.saturating_sub(t);
+    if d < 90_000 {
+        String::from("just now")
+    } else if d < 90 * 60_000 {
+        format!("{} min ago", d / 60_000)
+    } else if d < 36 * HOUR {
+        format!("{} h ago", d / HOUR)
+    } else {
+        format!("{} days ago", d / DAY)
+    }
+}
+
+fn seen(out: &mut Vec<u8>, k: &str, now: i64, t: i64) {
+    ks(out, k, format!("{} ({})", iso(t), ago(now, t)).as_str());
+}
+
+/// Days since 1970 of a date (Howard Hinnant's days-from-civil).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y.saturating_sub(1) } else { y };
+    let era = (if y >= 0 { y } else { y.saturating_sub(399) }) / 400;
+    let yoe = y.saturating_sub(era.saturating_mul(400));
+    let mp = if m > 2 { m.saturating_sub(3) } else { m.saturating_add(9) };
+    let doy = (mp.saturating_mul(153).saturating_add(2) / 5).saturating_add(d.saturating_sub(1));
+    let doe = yoe.saturating_mul(365).saturating_add(yoe / 4).saturating_sub(yoe / 100).saturating_add(doy);
+    era.saturating_mul(146_097).saturating_add(doe).saturating_sub(719_468)
+}
+
+fn digits_at(b: &[u8], from: usize, count: usize) -> Option<i64> {
+    let part = b.get(from..from.checked_add(count)?)?;
+    let mut n: i64 = 0;
+    for &c in part.iter() {
+        if c < b'0' || c > b'9' {
+            return None;
+        }
+        n = n.saturating_mul(10).saturating_add(i64::from(c.wrapping_sub(b'0')));
+    }
+    Some(n)
+}
+
+/// A time an agent gave: Unix milliseconds (or seconds), "now", "24h" or "7d" ago, or an ISO date
+/// or time in UTC such as 2026-12-22 or 2026-12-22T18:30Z.
+fn time_of(v: &Value, now: i64) -> Result<i64, String> {
+    if let Some(n) = v.num() {
+        return Ok(if n.saturating_abs() < 100_000_000_000 { n.saturating_mul(1000) } else { n });
+    }
+    let Some(t) = v.text() else {
+        return Err(String::from("A time is a number of Unix milliseconds, \"now\", \"24h\" (ago), or an ISO time such as 2026-12-22T18:30Z."));
+    };
+    // "7d ago" and "-7d" are "7d".
+    let t = t.trim();
+    let t = t.strip_suffix("ago").unwrap_or(t).trim();
+    let t = t.strip_prefix('-').unwrap_or(t);
+    if t == "now" {
+        return Ok(now);
+    }
+    let b = t.as_bytes();
+    if let Some((&unit, number)) = b.split_last() {
+        let n = std::str::from_utf8(number).ok().map(|s| s.trim_start_matches('-')).and_then(|s| s.parse::<i64>().ok());
+        let per = match unit {
+            b's' => Some(1000i64),
+            b'm' => Some(60_000),
+            b'h' => Some(HOUR),
+            b'd' => Some(DAY),
+            b'w' => Some(DAY.saturating_mul(7)),
+            _ => None,
+        };
+        if let (Some(n), Some(per)) = (n, per) {
+            return Ok(now.saturating_sub(n.saturating_mul(per)));
+        }
+    }
+    let date = (digits_at(b, 0, 4), b.get(4) == Some(&b'-'), digits_at(b, 5, 2), b.get(7) == Some(&b'-'), digits_at(b, 8, 2));
+    let (Some(y), true, Some(mo), true, Some(d)) = date else {
+        return Err(format!("\"{}\" isn't a time I can read: use Unix milliseconds, \"now\", \"24h\", or 2026-12-22T18:30Z.", t));
+    };
+    let mut ms = days_from_civil(y, mo, d).saturating_mul(DAY);
+    if b.len() > 10 {
+        let (Some(h), Some(mi)) = (digits_at(b, 11, 2), digits_at(b, 14, 2)) else {
+            return Err(format!("\"{}\" has a date I can read but not its time: write it as 2026-12-22T18:30Z.", t));
+        };
+        let s = if b.get(16) == Some(&b':') { digits_at(b, 17, 2).unwrap_or(0) } else { 0 };
+        ms = ms.saturating_add(h.saturating_mul(HOUR)).saturating_add(mi.saturating_mul(60_000)).saturating_add(s.saturating_mul(1000));
+    }
+    Ok(ms)
+}
+
+// ---- Geometry ----
+
+fn isqrt(n: i64) -> i64 {
+    if n <= 0 {
+        return 0;
+    }
+    let mut x = n;
+    let mut y = x.saturating_add(1) / 2;
+    while y < x {
+        x = y;
+        y = x.saturating_add(n.checked_div(x).unwrap_or(0)) / 2;
+    }
+    x
+}
+
+fn distance(dx: i64, dz: i64) -> i64 {
+    isqrt(dx.saturating_mul(dx).saturating_add(dz.saturating_mul(dz)))
+}
+
+/// The compass direction of a step: north is -z, east +x.
+fn bearing(dx: i64, dz: i64) -> &'static str {
+    if dx == 0 && dz == 0 {
+        return "here";
+    }
+    let (ax, az) = (dx.saturating_abs(), dz.saturating_abs());
+    if az.saturating_mul(5) > ax.saturating_mul(12) {
+        return if dz < 0 { "north" } else { "south" };
+    }
+    if ax.saturating_mul(5) > az.saturating_mul(12) {
+        return if dx > 0 { "east" } else { "west" };
+    }
+    match (dz < 0, dx > 0) {
+        (true, true) => "northeast",
+        (true, false) => "northwest",
+        (false, true) => "southeast",
+        (false, false) => "southwest",
+    }
+}
+
+fn percent(part: u32, whole: u32) -> i64 {
+    i64::from(part).saturating_mul(100).checked_div(i64::from(whole)).unwrap_or(0)
+}
+
+// ---- Arguments ----
+
+fn num(args: &Value, k: &str) -> Option<i64> {
+    args.get(k).and_then(|v| v.num())
+}
+
+fn text<'a>(args: &'a Value, k: &str) -> Option<&'a str> {
+    args.get(k).and_then(|v| v.text())
+}
+
+fn list<'a>(args: &'a Value, k: &str) -> &'a [Value] {
+    match args.get(k) {
+        Some(Value::Arr(items)) => items.as_slice(),
+        _ => &[],
+    }
+}
+
+fn pair(v: &Value) -> Option<(i64, i64)> {
+    match v {
+        Value::Arr(items) => match (items.first().and_then(|a| a.num()), items.get(1).and_then(|b| b.num()), items.len()) {
+            (Some(a), Some(b), 2) => Some((a, b)),
+            _ => None,
+        },
+        Value::Obj(_) => Some((num(v, "x")?, num(v, "z")?)),
+        _ => None,
+    }
+}
+
+/// A box from [x1, z1, x2, z2], as (x0, z0, width, height).
+fn box_of(v: &Value) -> Option<(i64, i64, i64, i64)> {
+    let Value::Arr(items) = v else {
+        return None;
+    };
+    if items.len() != 4 {
+        return None;
+    }
+    let n: Vec<i64> = items.iter().filter_map(|i| i.num()).collect();
+    let (Some(&a), Some(&b), Some(&c), Some(&d)) = (n.first(), n.get(1), n.get(2), n.get(3)) else {
+        return None;
+    };
+    let (x0, x1, z0, z1) = (a.min(c), a.max(c), b.min(d), b.max(d));
+    Some((x0, z0, x1.saturating_sub(x0).saturating_add(1), z1.saturating_sub(z0).saturating_add(1)))
+}
+
+fn dimension_arg(args: &Value) -> Result<&'static str, String> {
+    match text(args, "dimension") {
+        Some(d) => land::dimension_id(d).ok_or(format!("Unknown dimension \"{}\": use overworld, the_nether or the_end.", d)),
+        None => Err(String::from("Say which dimension: overworld, the_nether or the_end.")),
+    }
+}
+
+fn layer_name(p: Place) -> String {
+    match p {
+        Place::Surface => String::from("surface"),
+        Place::Slice(n) => format!("caves:{}", n.saturating_mul(16)),
+    }
+}
+
+/// The layers an agent named: "surface", "caves" (all bands), "caves:32" (the band from Y 32, or the
+/// one holding Y 40), or "all". `default` when nothing is named.
+#[unconfined]
+fn layers_of(spec: Option<&str>, default: &str, land: &Land) -> Result<Vec<Place>, String> {
+    let spec = spec.unwrap_or(default).trim().to_ascii_lowercase();
+    let slices = land.slices();
+    let named: Vec<String> = slices.iter().map(|&n| layer_name(Place::Slice(n))).collect();
+    let mut out = Vec::new();
+    for part in spec.split(',').map(|p| p.trim()) {
+        match part {
+            "surface" | "day" | "" => out.push(Place::Surface),
+            "all" => {
+                out.push(Place::Surface);
+                out.extend(slices.iter().map(|&n| Place::Slice(n)));
+            }
+            "caves" => out.extend(slices.iter().map(|&n| Place::Slice(n))),
+            _ => {
+                let y = part.strip_prefix("caves:").unwrap_or(part);
+                let y = y.strip_prefix('y').unwrap_or(y);
+                let Ok(y) = y.parse::<i64>() else {
+                    return Err(format!("Unknown layer \"{}\": use surface, caves, caves:<Y>, or all.", part));
+                };
+                let n = y.wrapping_shr(4);
+                if !slices.contains(&n) {
+                    return Err(format!("No cave band holds Y {} here. Explored bands: {}.", y, if named.is_empty() { String::from("none") } else { named.join(", ") }));
+                }
+                out.push(Place::Slice(n));
+            }
+        }
+    }
+    let mut unique: Vec<Place> = Vec::new();
+    for p in out {
+        if !unique.contains(&p) {
+            unique.push(p);
+        }
+    }
+    Ok(unique)
+}
+
+fn fluid_name(f: u8) -> &'static str {
+    match f {
+        1 => "water",
+        2 => "lava",
+        _ => "none",
+    }
+}
+
+/// One explored column, as tools give it.
+fn column_json(out: &mut Vec<u8>, layer: Place, s: &land::Spot, now: i64) {
+    open_item(out);
+    ks(out, "layer", layer_name(layer).as_str());
+    ks(out, "block", s.block.as_str());
+    ki(out, "height", i64::from(s.c.height));
+    ki(out, "ground", i64::from(s.c.ground));
+    if s.c.fluid != 0 {
+        ks(out, "fluid", fluid_name(s.c.fluid));
+        ki(out, "fluid_depth", i64::from(s.c.depth));
+    }
+    ks(out, "biome", s.biome.as_str());
+    ki(out, "block_light", i64::from(s.c.light));
+    seen(out, "seen", now, s.c.time);
+    out.push(b'}');
+}
+
+// ---- The tools' descriptions ----
+
+const INSTRUCTIONS: &str = "A shared Minecraft map of one Realm, built only from what friends' mods saw while they played. It is 2.5D: for each explored block column it keeps the top block, its height, the ground height (ignoring trees), any water or lava and its depth, the biome, the block light and when it was last seen; for the surface, and for 16-block cave bands (caves:<Y>) where players walked underground (flood-filled up to 48 blocks around them). It has only explored land and only the newest look at each column: no seed, nothing predicted, no entities, containers or sign text, no history of changes. Coordinates are block x (east) and z (south) in the named dimension; Nether coordinates are the Nether's own (Overworld ÷ 8). Times are UTC. Start with `read` and no arguments to see what exists. Ores and structures that players uncovered are in the data like any block. Location history is public by the owner's choice.";
+
+const TOOLS: &str = r#"[
+{"name":"read","title":"Read the map","description":"What the map knows at points, along a line, or over a box, in one dimension. With no arguments: an overview (dimensions, explored bounds, cave bands, waypoints, who is online, how fresh it is). Points (up to 64) give each layer's column: top block, height, ground height (ignoring trees), fluid and depth, biome, block light, and when it was last seen. A line (from/to, up to 1024 blocks) gives heights along it, as a vertical cut through what is known. A box (up to 1024 x 1024 blocks, as box or x/z/size) gives a grid of cells (cell = 1..256 blocks, at most 1024 cells) with min/mean/max height, ground range (flatness), the top blocks, water and lava share, the main biome, the share explored, and the oldest and newest seen times; with since, the share seen again since then. Data is 2.5D and only what players saw: an unexplored column is reported as such, never guessed.","inputSchema":{"type":"object","properties":{"dimension":{"type":"string","enum":["overworld","the_nether","the_end"]},"points":{"type":"array","items":{"type":"array","items":{"type":"integer"},"minItems":2,"maxItems":2},"description":"[[x, z], ...], up to 64"},"x":{"type":"integer"},"z":{"type":"integer"},"size":{"type":"integer","description":"With x/z: the side of a box centred there"},"from":{"type":"array","items":{"type":"integer"},"description":"[x, z]: start of a line"},"to":{"type":"array","items":{"type":"integer"},"description":"[x, z]: end of a line"},"box":{"type":"array","items":{"type":"integer"},"minItems":4,"maxItems":4,"description":"[x1, z1, x2, z2], corners included"},"layer":{"type":"string","description":"surface, caves (every band), caves:<Y> (the band holding Y), all, or a comma list. Default: all for points, surface otherwise"},"cell":{"type":"integer","description":"Cell side in blocks for a box: 1, 2, 4, 8, 16 (a chunk), 32, 64, 128 or 256"},"since":{"description":"For a box: a time (ISO such as 2026-12-22T18:00Z, Unix ms, or 24h/7d ago) to count what was seen again since"}}},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
+{"name":"find","title":"Find on the map","description":"Search around a point (radius up to 2048 blocks) for blocks, biomes, fluid, or waypoints, nearest first. Blocks take ids without minecraft:, * wildcards (prismarine*, *_bed) and tags (#logs, #leaves, #ores, #beds, #portal, #village). Matches are grouped into clusters (columns within 2 blocks): centre, extent, count, heights, the blocks in it, distance and compass bearing from the point. Use min_cluster to find structures (an ocean monument is hundreds of prismarine columns; a village has bells, paths and beds). Biomes give patches (4-block cells). fluid alone finds lava or water, e.g. lava near a planned Nether portal (use the caves bands). waypoint searches waypoint names (any dimension when no point is given). Only what players saw: an ore or structure is only here if someone saw its top; 'none found' means none seen, not none there.","inputSchema":{"type":"object","properties":{"dimension":{"type":"string","enum":["overworld","the_nether","the_end"]},"x":{"type":"integer"},"z":{"type":"integer"},"near_player":{"type":"string","description":"Use this player's live position as the point"},"radius":{"type":"integer","description":"Blocks, up to 2048; default 256"},"blocks":{"type":"array","items":{"type":"string"}},"biomes":{"type":"array","items":{"type":"string"}},"fluid":{"type":"string","enum":["lava","water"]},"waypoint":{"type":"string","description":"Part of a waypoint's name"},"layer":{"type":"string","description":"surface, caves, caves:<Y>, all. Default: surface for biomes, all otherwise"},"y_min":{"type":"integer"},"y_max":{"type":"integer"},"min_cluster":{"type":"integer","description":"Columns a cluster needs; default 1"},"limit":{"type":"integer","description":"Clusters to give, up to 50; default 10"}}},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
+{"name":"render","title":"Render a map picture","description":"A PNG of part of the map, as the website draws it, with a labelled coordinate grid (x along the top, z down the left; north is up). Give a centre and size (or a box), up to 1024 x 1024 blocks; the picture is at most 2048 px a side. Layers: surface (day), night, topo (height colours), biomes, or caves:<Y>. Overlays: waypoints (on by default), live players, a player's history path over a time range, and highlights: your own points with labels, such as results of find or a computed portal target. Black is unexplored.","inputSchema":{"type":"object","properties":{"dimension":{"type":"string","enum":["overworld","the_nether","the_end"]},"x":{"type":"integer"},"z":{"type":"integer"},"size":{"type":"integer","description":"Side in blocks, default 256, up to 1024"},"box":{"type":"array","items":{"type":"integer"},"minItems":4,"maxItems":4},"layer":{"type":"string","description":"surface, night, topo, biomes, or caves:<Y>"},"scale":{"type":"integer","description":"Pixels per block, 1 to 16; default fits about 1024 px"},"grid":{"type":"boolean"},"waypoints":{"type":"boolean"},"players":{"type":"boolean"},"path":{"type":"object","properties":{"player":{"type":"string"},"from":{},"to":{}},"description":"Draw where a player went: from/to as times (default the last 24h)"},"highlights":{"type":"array","items":{"type":"object","properties":{"x":{"type":"integer"},"z":{"type":"integer"},"label":{"type":"string"},"color":{"type":"string","description":"rrggbb"}},"required":["x","z"]}}}},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
+{"name":"people","title":"People and their history","description":"Players and where they went. With no arguments, or live: true: who is online now and shares their location, with position and nearest waypoint. With players and/or a time range (from/to: ISO UTC, Unix ms, or 24h/7d ago; default the last 24 hours, at most 31 days): per player, times online, events (joined, left, death, portal with both sides, teleport), stops (stayed 3+ minutes), distance travelled per dimension, and the most-visited places; detail full lists everything. With events: only those kinds, across all players (e.g. who went through a portal to the_end). With box and dimension: who was inside that area and when (visits). History is public by the map owner's choice; only friends who share their location have one.","inputSchema":{"type":"object","properties":{"live":{"type":"boolean"},"players":{"type":"array","items":{"type":"string"}},"from":{},"to":{},"events":{"type":"array","items":{"type":"string","enum":["joined","left","death","portal","teleport"]}},"dimension":{"type":"string","enum":["overworld","the_nether","the_end"]},"box":{"type":"array","items":{"type":"integer"},"minItems":4,"maxItems":4},"detail":{"type":"string","enum":["summary","full"]}}},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
+{"name":"mark","title":"Add, change or delete a waypoint","description":"Changes the map's shared waypoints, which everyone sees. Needs the player's sign-in: connect with the header Authorization: Bearer <secret of a sign-in link from the mod>. add takes name, dimension, x, z, and optional y and color (rrggbb); edit takes id and the same; delete takes id. Find ids with find (waypoint) or read.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["add","edit","delete"]},"id":{"type":"string"},"name":{"type":"string"},"dimension":{"type":"string","enum":["overworld","the_nether","the_end"]},"x":{"type":"integer"},"y":{"type":"integer"},"z":{"type":"integer"},"color":{"type":"string"}},"required":["action"]},"annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":false,"openWorldHint":false}}
+]"#;
+
+// ---- Tools ----
+
+/// What a tool gives: text (JSON), and maybe a picture first.
+#[derive(Drop)]
+struct Given {
+    image: Option<Vec<u8>>,
+    text: Vec<u8>,
+}
+
+fn given(text: Vec<u8>) -> Given {
+    Given { image: None, text }
+}
+
+#[unconfined]
+fn shown_server(ctx: &Ctx) -> Option<(String, String)> {
+    let code = friends::settings(ctx.store).shown;
+    let name = friends::on_map(ctx.store)?;
+    if code.is_empty() { None } else { Some((code, name)) }
+}
+
+#[unconfined]
+fn waypoints_of(ctx: &Ctx) -> Vec<Waypoint> {
+    match shown_server(ctx) {
+        Some((code, _)) => waypoints::all(ctx.store, code.as_str()),
+        None => Vec::new(),
+    }
+}
+
+/// The nearest waypoint in a dimension, within 512 blocks.
+fn near_waypoint(list: &[Waypoint], dimension: &str, x: i64, z: i64) -> Option<(String, i64)> {
+    list.iter()
+        .filter(|w| w.dimension == dimension)
+        .map(|w| (w.name.clone(), distance(w.x.saturating_sub(x), w.z.saturating_sub(z))))
+        .filter(|w| w.1 <= 512)
+        .min_by_key(|w| w.1)
+}
+
+fn near_json(out: &mut Vec<u8>, list: &[Waypoint], dimension: &str, x: i64, z: i64) {
+    if let Some((name, d)) = near_waypoint(list, dimension, x, z) {
+        ks(out, "near_waypoint", format!("{} ({} blocks)", name, d).as_str());
+    }
+}
+
+/// Live places of friends who share them, on the map's server: (name, marker).
+#[unconfined]
+fn live(ctx: &Ctx, now: i64) -> Vec<(String, crate::players::Marker)> {
+    let shown = friends::settings(ctx.store).shown;
+    let friends = friends::list(ctx.store);
+    let mut out = Vec::new();
+    for m in ctx.players.now(ctx.store, now) {
+        if m.server != shown {
+            continue;
+        }
+        if let Some(f) = friends.iter().find(|f| f.id == m.friend && !f.name.is_empty()) {
+            out.push((f.name.clone(), m));
+        }
+    }
+    out
+}
+
+#[unconfined]
+fn tool_read(ctx: &Ctx, args: &Value, now: i64) -> Result<Given, String> {
+    let has_region = args.get("points").is_some() || args.get("x").is_some() || args.get("from").is_some() || args.get("box").is_some();
+    if !has_region {
+        return Ok(given(overview(ctx, now)));
+    }
+    let dimension = dimension_arg(args)?;
+    let mut land = Land::open(ctx.store, dimension).ok_or(String::from("No server is on the map."))?;
+    let mut out = Vec::new();
+    out.push(b'{');
+    ks(&mut out, "dimension", land::folder_of(dimension));
+    seen(&mut out, "as_of", now, now);
+    // A box: by corners, or by a centre and a size.
+    let boxed = match (args.get("box"), num(args, "x"), num(args, "z"), num(args, "size")) {
+        (Some(b), _, _, _) => Some(box_of(b).ok_or(String::from("box is [x1, z1, x2, z2]."))?),
+        (None, Some(x), Some(z), Some(size)) => {
+            let size = size.max(1);
+            Some((x.saturating_sub(size / 2), z.saturating_sub(size / 2), size, size))
+        }
+        _ => None,
+    };
+    if let Some((x0, z0, w, h)) = boxed {
+        if w > MOST_SIDE || h > MOST_SIDE {
+            return Err(format!("That box is {} x {} blocks; read covers at most {} x {}. Read it in parts, or use render to look at it.", w, h, MOST_SIDE, MOST_SIDE));
+        }
+        let layers = layers_of(text(args, "layer"), "surface", &land)?;
+        let Some(&layer) = layers.first() else {
+            return Err(String::from("Name one layer for a box."));
+        };
+        if layers.len() > 1 {
+            return Err(String::from("A box reads one layer at a time: surface or caves:<Y>."));
+        }
+        let since = match args.get("since") {
+            Some(v) => Some(time_of(v, now)?),
+            None => None,
+        };
+        area(&mut out, &mut land, layer, (x0, z0, w, h), num(args, "cell"), since, now)?;
+    } else if let (Some(from), Some(to)) = (args.get("from").and_then(pair), args.get("to").and_then(pair)) {
+        let layers = layers_of(text(args, "layer"), "surface", &land)?;
+        let length = distance(to.0.saturating_sub(from.0), to.1.saturating_sub(from.1));
+        if length > MOST_SIDE {
+            return Err(format!("That line is {} blocks long; read follows at most {}.", length, MOST_SIDE));
+        }
+        let samples = length.min(127).saturating_add(1);
+        ki(&mut out, "length", length);
+        ks(&mut out, "bearing", bearing(to.0.saturating_sub(from.0), to.1.saturating_sub(from.1)));
+        open(&mut out, "line", "[");
+        let mut i: i64 = 0;
+        while i < samples {
+            let x = from.0.saturating_add(to.0.saturating_sub(from.0).saturating_mul(i).checked_div(samples.saturating_sub(1).max(1)).unwrap_or(0));
+            let z = from.1.saturating_add(to.1.saturating_sub(from.1).saturating_mul(i).checked_div(samples.saturating_sub(1).max(1)).unwrap_or(0));
+            open_item(&mut out);
+            ki(&mut out, "x", x);
+            ki(&mut out, "z", z);
+            ki(&mut out, "along", distance(x.saturating_sub(from.0), z.saturating_sub(from.1)));
+            open(&mut out, "layers", "[");
+            for &p in layers.iter() {
+                if let Some(s) = land.spot(p, x, z) {
+                    column_json(&mut out, p, &s, now);
+                }
+            }
+            json::raw(&mut out, "]}");
+            i = i.saturating_add(1);
+        }
+        json::raw(&mut out, "]");
+    } else {
+        let mut points: Vec<(i64, i64)> = list(args, "points").iter().filter_map(pair).collect();
+        if let (Some(x), Some(z)) = (num(args, "x"), num(args, "z")) {
+            points.push((x, z));
+        }
+        if points.is_empty() {
+            return Err(String::from("Give points [[x, z], ...], x and z, a line (from, to), or a box."));
+        }
+        if points.len() > MOST_POINTS {
+            return Err(format!("{} points; read takes at most {} at once.", points.len(), MOST_POINTS));
+        }
+        let layers = layers_of(text(args, "layer"), "all", &land)?;
+        open(&mut out, "points", "[");
+        for &(x, z) in points.iter() {
+            open_item(&mut out);
+            ki(&mut out, "x", x);
+            ki(&mut out, "z", z);
+            open(&mut out, "layers", "[");
+            let mut any = false;
+            for &p in layers.iter() {
+                if let Some(s) = land.spot(p, x, z) {
+                    column_json(&mut out, p, &s, now);
+                    any = true;
+                }
+            }
+            json::raw(&mut out, "]");
+            if !any {
+                ks(&mut out, "explored", "no: nobody has seen this column in these layers");
+            }
+            out.push(b'}');
+        }
+        json::raw(&mut out, "]");
+    }
+    out.push(b'}');
+    Ok(given(out))
+}
+
+#[derive(Drop)]
+struct Cell {
+    n: u32,
+    hmin: i64,
+    hmax: i64,
+    hsum: i64,
+    gmin: i64,
+    gmax: i64,
+    water: u32,
+    lava: u32,
+    depth: i64,
+    light: i64,
+    blocks: Vec<(String, u32)>,
+    biomes: Vec<(String, u32)>,
+    oldest: i64,
+    newest: i64,
+    since: u32,
+}
+
+fn count(list: &mut Vec<(String, u32)>, name: &str) {
+    match list.iter_mut().find(|(n, _)| n.as_str() == name) {
+        Some(entry) => entry.1 = entry.1.saturating_add(1),
+        None => list.push((String::from(name), 1)),
+    }
+}
+
+#[unconfined]
+fn area(out: &mut Vec<u8>, land: &mut Land, layer: Place, (x0, z0, w, h): (i64, i64, i64, i64), cell: Option<i64>, since: Option<i64>, now: i64) -> Result<(), String> {
+    let sizes = [1i64, 2, 4, 8, 16, 32, 64, 128, 256];
+    let cells_for = |c: i64| w.saturating_add(c.saturating_sub(1)).checked_div(c).unwrap_or(0).saturating_mul(h.saturating_add(c.saturating_sub(1)).checked_div(c).unwrap_or(0));
+    let c = match cell {
+        Some(c) if sizes.contains(&c) => c,
+        Some(c) => return Err(format!("cell {} isn't one of 1, 2, 4, 8, 16, 32, 64, 128, 256.", c)),
+        None => sizes.iter().copied().find(|&c| cells_for(c) <= 256).unwrap_or(256),
+    };
+    if cells_for(c) > MOST_CELLS {
+        let fits = sizes.iter().copied().find(|&c| cells_for(c) <= MOST_CELLS).unwrap_or(256);
+        return Err(format!("That is {} cells of {} blocks; at most {} at once. Use cell {} or more.", cells_for(c), c, MOST_CELLS, fits));
+    }
+    ks(out, "layer", layer_name(layer).as_str());
+    open(out, "box", "[");
+    item_i(out, x0);
+    item_i(out, z0);
+    item_i(out, x0.saturating_add(w).saturating_sub(1));
+    item_i(out, z0.saturating_add(h).saturating_sub(1));
+    out.push(b']');
+    ki(out, "cell", c);
+    let (mut all_n, mut all_oldest, mut all_newest, mut all_min, mut all_max) = (0u32, 0i64, 0i64, i64::MAX, i64::MIN);
+    open(out, "cells", "[");
+    let mut cz = z0;
+    while cz < z0.saturating_add(h) {
+        let mut cx = x0;
+        while cx < x0.saturating_add(w) {
+            let mut k = Cell { n: 0, hmin: i64::MAX, hmax: i64::MIN, hsum: 0, gmin: i64::MAX, gmax: i64::MIN, water: 0, lava: 0, depth: 0, light: 0, blocks: Vec::new(), biomes: Vec::new(), oldest: 0, newest: 0, since: 0 };
+            let (cw, ch) = (c.min(x0.saturating_add(w).saturating_sub(cx)), c.min(z0.saturating_add(h).saturating_sub(cz)));
+            let mut z = cz;
+            while z < cz.saturating_add(ch) {
+                let mut x = cx;
+                while x < cx.saturating_add(cw) {
+                    let (rx, rz, chunk, at) = land::locate(x, z);
+                    if let Some(sheet) = land.region(layer, rx, rz) {
+                        if let Some(col) = land::column_of(sheet, chunk, at) {
+                            k.n = k.n.saturating_add(1);
+                            let (hh, g) = (i64::from(col.height), i64::from(col.ground));
+                            k.hmin = k.hmin.min(hh);
+                            k.hmax = k.hmax.max(hh);
+                            k.hsum = k.hsum.saturating_add(hh);
+                            k.gmin = k.gmin.min(g);
+                            k.gmax = k.gmax.max(g);
+                            match col.fluid {
+                                1 => k.water = k.water.saturating_add(1),
+                                2 => k.lava = k.lava.saturating_add(1),
+                                _ => {}
+                            }
+                            k.depth = k.depth.max(i64::from(col.depth));
+                            k.light = k.light.max(i64::from(col.light));
+                            if let Some(b) = sheet.blocks.get(usize::from(col.block)) {
+                                count(&mut k.blocks, land::short(b.as_str()));
+                            }
+                            if let Some(b) = sheet.biomes.get(usize::from(col.biome)) {
+                                count(&mut k.biomes, land::short(b.as_str()));
+                            }
+                            k.oldest = if k.oldest == 0 { col.time } else { k.oldest.min(col.time) };
+                            k.newest = k.newest.max(col.time);
+                            if since.is_some_and(|s| col.time >= s) {
+                                k.since = k.since.saturating_add(1);
+                            }
+                        }
+                    }
+                    x = x.saturating_add(1);
+                }
+                z = z.saturating_add(1);
+            }
+            let area = u32::try_from(cw.saturating_mul(ch)).unwrap_or(u32::MAX);
+            open_item(out);
+            ki(out, "x", cx);
+            ki(out, "z", cz);
+            ki(out, "explored_pct", percent(k.n, area));
+            if k.n > 0 {
+                all_n = all_n.saturating_add(k.n);
+                all_oldest = if all_oldest == 0 { k.oldest } else { all_oldest.min(k.oldest) };
+                all_newest = all_newest.max(k.newest);
+                all_min = all_min.min(k.hmin);
+                all_max = all_max.max(k.hmax);
+                open(out, "height", "[");
+                item_i(out, k.hmin);
+                item_i(out, k.hsum.checked_div(i64::from(k.n)).unwrap_or(0));
+                item_i(out, k.hmax);
+                out.push(b']');
+                ki(out, "ground_range", k.gmax.saturating_sub(k.gmin));
+                k.blocks.sort_by(|a, b| b.1.cmp(&a.1));
+                open(out, "blocks", "[");
+                for (name, n) in k.blocks.iter().take(3) {
+                    sep(out);
+                    out.push(b'[');
+                    json::quote(out, name.as_str());
+                    out.push(b',');
+                    json::int(out, percent(*n, k.n));
+                    out.push(b']');
+                }
+                out.push(b']');
+                k.biomes.sort_by(|a, b| b.1.cmp(&a.1));
+                if let Some((b, _)) = k.biomes.first() {
+                    ks(out, "biome", b.as_str());
+                }
+                if k.water > 0 {
+                    ki(out, "water_pct", percent(k.water, k.n));
+                }
+                if k.lava > 0 {
+                    ki(out, "lava_pct", percent(k.lava, k.n));
+                }
+                if k.water > 0 || k.lava > 0 {
+                    ki(out, "max_fluid_depth", k.depth);
+                }
+                if k.light > 0 {
+                    ki(out, "max_block_light", k.light);
+                }
+                open(out, "seen", "[");
+                item_s(out, iso(k.oldest).as_str());
+                item_s(out, iso(k.newest).as_str());
+                out.push(b']');
+                if since.is_some() {
+                    ki(out, "seen_since_pct", percent(k.since, k.n));
+                }
+            }
+            out.push(b'}');
+            cx = cx.saturating_add(c);
+        }
+        cz = cz.saturating_add(c);
+    }
+    out.push(b']');
+    open(out, "totals", "{");
+    ki(out, "explored_pct", percent(all_n, u32::try_from(w.saturating_mul(h)).unwrap_or(u32::MAX)));
+    if all_n > 0 {
+        open(out, "height", "[");
+        item_i(out, all_min);
+        item_i(out, all_max);
+        out.push(b']');
+        seen(out, "oldest_seen", now, all_oldest);
+        seen(out, "newest_seen", now, all_newest);
+    }
+    out.push(b'}');
+    Ok(())
+}
+
+#[unconfined]
+fn overview(ctx: &Ctx, now: i64) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.push(b'{');
+    seen(&mut out, "as_of", now, now);
+    let Some((code, name)) = shown_server(ctx) else {
+        ks(&mut out, "map", "No server is on the map yet.");
+        out.push(b'}');
+        return out;
+    };
+    ks(&mut out, "server", name.as_str());
+    ks(&mut out, "about", INSTRUCTIONS);
+    let layers = ctx.map.layers();
+    open(&mut out, "dimensions", "[");
+    for dim in ["overworld", "the_nether", "the_end"] {
+        let of_dim: Vec<&crate::model::Layer> = layers.iter().filter(|l| l.path.get(1).map(|d| d.as_str()) == Some(dim)).collect();
+        if of_dim.is_empty() {
+            continue;
+        }
+        open_item(&mut out);
+        ks(&mut out, "dimension", dim);
+        let (mut x0, mut z0, mut x1, mut z1, mut regions) = (i64::MAX, i64::MAX, i64::MIN, i64::MIN, 0usize);
+        for l in of_dim.iter() {
+            regions = regions.max(l.tiles.len());
+            for &(x, z) in l.tiles.iter() {
+                x0 = x0.min(x);
+                z0 = z0.min(z);
+                x1 = x1.max(x);
+                z1 = z1.max(z);
+            }
+        }
+        open(&mut out, "explored_within", "[");
+        item_i(&mut out, x0.saturating_mul(512));
+        item_i(&mut out, z0.saturating_mul(512));
+        item_i(&mut out, x1.saturating_mul(512).saturating_add(511));
+        item_i(&mut out, z1.saturating_mul(512).saturating_add(511));
+        out.push(b']');
+        ki(&mut out, "regions_512", i64::try_from(regions).unwrap_or(0));
+        if let Some(land) = Land::open(ctx.store, dim) {
+            open(&mut out, "layers", "[");
+            if dim != "the_nether" {
+                item_s(&mut out, "surface");
+            }
+            for n in land.slices() {
+                item_s(&mut out, format!("caves:{} (Y {} to {})", n.saturating_mul(16), n.saturating_mul(16), n.saturating_mul(16).saturating_add(15)).as_str());
+            }
+            out.push(b']');
+        }
+        out.push(b'}');
+    }
+    out.push(b']');
+    let wps = waypoints::all(ctx.store, code.as_str());
+    ki(&mut out, "waypoints", i64::try_from(wps.len()).unwrap_or(0));
+    open(&mut out, "online_now", "[");
+    for (n, m) in live(ctx, now) {
+        item_s(&mut out, format!("{} ({})", n, land::folder_of(m.place.dimension)).as_str());
+    }
+    out.push(b']');
+    open(&mut out, "with_history", "[");
+    for n in names_with_history(ctx, code.as_str()) {
+        item_s(&mut out, n.as_str());
+    }
+    out.push(b']');
+    out.push(b'}');
+    out
+}
+
+// ---- find ----
+
+/// Whether a name matches a pattern with * wildcards.
+fn glob(p: &[u8], s: &[u8]) -> bool {
+    let (mut pi, mut si) = (0usize, 0usize);
+    let mut star: Option<(usize, usize)> = None;
+    let mut steps: usize = 0;
+    while si < s.len() && steps < 100_000 {
+        steps = steps.saturating_add(1);
+        let pc = p.get(pi).copied();
+        if pc == Some(b'*') {
+            star = Some((pi, si));
+            pi = pi.saturating_add(1);
+        } else if pc.is_some() && pc == s.get(si).copied() {
+            pi = pi.saturating_add(1);
+            si = si.saturating_add(1);
+        } else if let Some((sp, ss)) = star {
+            pi = sp.saturating_add(1);
+            si = ss.saturating_add(1);
+            star = Some((sp, si));
+        } else {
+            return false;
+        }
+    }
+    while p.get(pi) == Some(&b'*') {
+        pi = pi.saturating_add(1);
+    }
+    pi >= p.len()
+}
+
+/// The patterns of what an agent asked for, with tags spelled out.
+fn patterns(items: &[Value]) -> Vec<String> {
+    let mut out = Vec::new();
+    for v in items.iter() {
+        let Some(t) = v.text() else {
+            continue;
+        };
+        let t = t.trim().to_ascii_lowercase();
+        let t = String::from(t.strip_prefix("minecraft:").unwrap_or(t.as_str()));
+        let tag: &[&str] = match t.as_str() {
+            "#logs" => &["*_log", "*_wood", "*_stem", "*_hyphae"],
+            "#leaves" => &["*_leaves"],
+            "#ores" => &["*_ore", "ancient_debris"],
+            "#beds" => &["*_bed"],
+            "#planks" => &["*_planks"],
+            "#portal" => &["obsidian", "crying_obsidian", "nether_portal"],
+            "#village" => &["bell", "dirt_path", "hay_block", "composter", "*_bed", "lectern", "smoker", "blast_furnace", "barrel"],
+            _ => &[],
+        };
+        if tag.is_empty() {
+            out.push(t);
+        } else {
+            out.extend(tag.iter().map(|s| String::from(*s)));
+        }
+    }
+    out
+}
+
+fn matches_any(pats: &[String], name: &str) -> bool {
+    let n = land::short(name);
+    pats.iter().any(|p| glob(p.as_bytes(), n.as_bytes()))
+}
+
+#[derive(Drop, Clone)]
+struct Hit {
+    x: i64,
+    z: i64,
+    h: i64,
+    block: usize,
+    biome: usize,
+    time: i64,
+}
+
+#[unconfined]
+fn tool_find(ctx: &Ctx, args: &Value, now: i64) -> Result<Given, String> {
+    let waypoint = text(args, "waypoint");
+    // The point: given, or a player's live place.
+    let mut centre: Option<(i64, i64)> = match (num(args, "x"), num(args, "z")) {
+        (Some(x), Some(z)) => Some((x, z)),
+        _ => None,
+    };
+    let mut dimension = text(args, "dimension").and_then(land::dimension_id);
+    if let Some(p) = text(args, "near_player") {
+        let found = live(ctx, now).into_iter().find(|(n, _)| n.eq_ignore_ascii_case(p));
+        let Some((_, m)) = found else {
+            return Err(format!("{} isn't online and sharing their location now; give x and z instead.", p));
+        };
+        centre = Some((m.place.x, m.place.z));
+        dimension = Some(m.place.dimension);
+    }
+    let mut out = Vec::new();
+    out.push(b'{');
+    seen(&mut out, "as_of", now, now);
+    if let Some(name) = waypoint {
+        let needle = name.to_lowercase();
+        let mut found: Vec<(i64, Waypoint)> = waypoints_of(ctx)
+            .into_iter()
+            .filter(|w| w.name.to_lowercase().contains(needle.as_str()))
+            .filter(|w| centre.is_none() || dimension.is_none_or(|d| w.dimension == d))
+            .map(|w| (centre.map(|(x, z)| distance(w.x.saturating_sub(x), w.z.saturating_sub(z))).unwrap_or(0), w))
+            .collect();
+        found.sort_by_key(|f| f.0);
+        open(&mut out, "waypoints", "[");
+        for (d, w) in found.iter().take(50) {
+            open_item(&mut out);
+            ks(&mut out, "id", w.id.as_str());
+            ks(&mut out, "name", w.name.as_str());
+            ks(&mut out, "dimension", land::folder_of(w.dimension));
+            ki(&mut out, "x", w.x);
+            if let Some(y) = w.y {
+                ki(&mut out, "y", y);
+            }
+            ki(&mut out, "z", w.z);
+            ks(&mut out, "color", w.color.as_str());
+            if let Some((x, z)) = centre {
+                ki(&mut out, "distance", *d);
+                ks(&mut out, "bearing", bearing(w.x.saturating_sub(x), w.z.saturating_sub(z)));
+            }
+            out.push(b'}');
+        }
+        json::raw(&mut out, "]}");
+        return Ok(given(out));
+    }
+    let Some(dimension) = dimension else {
+        return Err(String::from("Say which dimension: overworld, the_nether or the_end."));
+    };
+    let Some((cx, cz)) = centre else {
+        return Err(String::from("Give a point to search around: x and z, or near_player."));
+    };
+    let radius = num(args, "radius").unwrap_or(256).max(1);
+    if radius > MOST_RADIUS {
+        return Err(format!("A radius of {} is too far; find searches at most {} blocks around a point. Search in steps, or nearer.", radius, MOST_RADIUS));
+    }
+    let blocks = patterns(list(args, "blocks"));
+    let biomes = patterns(list(args, "biomes"));
+    let fluid: u8 = match text(args, "fluid") {
+        Some("lava") => 2,
+        Some("water") => 1,
+        Some(other) => return Err(format!("fluid is lava or water, not {}.", other)),
+        None => 0,
+    };
+    if blocks.is_empty() && biomes.is_empty() && fluid == 0 {
+        return Err(String::from("Say what to find: blocks, biomes, fluid, or waypoint."));
+    }
+    let land = Land::open(ctx.store, dimension).ok_or(String::from("No server is on the map."))?;
+    let default = if blocks.is_empty() && fluid == 0 { "surface" } else { "all" };
+    let default = if dimension == "minecraft:the_nether" && default == "surface" { "caves" } else { default };
+    let layers = layers_of(text(args, "layer"), default, &land)?;
+    let (y_min, y_max) = (num(args, "y_min").unwrap_or(i64::MIN), num(args, "y_max").unwrap_or(i64::MAX));
+    let min_cluster = usize::try_from(num(args, "min_cluster").unwrap_or(1).max(1)).unwrap_or(1);
+    let limit = usize::try_from(num(args, "limit").unwrap_or(10).clamp(1, 50)).unwrap_or(10);
+    // Biomes alone go by their 4-block cells.
+    let step: i64 = if blocks.is_empty() && fluid == 0 { 4 } else { 1 };
+    ks(&mut out, "dimension", land::folder_of(dimension));
+    open(&mut out, "around", "[");
+    item_i(&mut out, cx);
+    item_i(&mut out, cz);
+    out.push(b']');
+    ki(&mut out, "radius", radius);
+    let r2 = radius.saturating_mul(radius);
+    let mut names: Vec<String> = Vec::new();
+    let mut ids: HashMap<String, usize> = HashMap::new();
+    let mut intern = |name: &str, names: &mut Vec<String>| -> usize {
+        let short = land::short(name);
+        if let Some(&i) = ids.get(short) {
+            return i;
+        }
+        names.push(String::from(short));
+        let i = names.len().saturating_sub(1);
+        ids.insert(String::from(short), i);
+        i
+    };
+    let mut clusters_out: Vec<(i64, Vec<u8>)> = Vec::new();
+    let (mut total_hits, mut total_clusters, mut cut) = (0usize, 0usize, false);
+    let (mut oldest, mut newest) = (0i64, 0i64);
+    for &layer in layers.iter() {
+        let mut hits: Vec<Hit> = Vec::new();
+        let (rx0, rz0) = (cx.saturating_sub(radius).wrapping_shr(9), cz.saturating_sub(radius).wrapping_shr(9));
+        let (rx1, rz1) = (cx.saturating_add(radius).wrapping_shr(9), cz.saturating_add(radius).wrapping_shr(9));
+        let mut rz = rz0;
+        while rz <= rz1 && !cut {
+            let mut rx = rx0;
+            while rx <= rx1 && !cut {
+                if let Some(sheet) = land.read(layer, rx, rz) {
+                    let block_ok: Vec<bool> = sheet.blocks.iter().map(|b| blocks.is_empty() || matches_any(&blocks, b.as_str())).collect();
+                    let biome_ok: Vec<bool> = sheet.biomes.iter().map(|b| biomes.is_empty() || matches_any(&biomes, b.as_str())).collect();
+                    let block_ids: Vec<usize> = sheet.blocks.iter().map(|b| intern(b.as_str(), &mut names)).collect();
+                    let biome_ids: Vec<usize> = sheet.biomes.iter().map(|b| intern(b.as_str(), &mut names)).collect();
+                    if block_ok.iter().any(|&b| b) && biome_ok.iter().any(|&b| b) {
+                        for (ci, chunk) in sheet.chunks.iter().enumerate() {
+                            let Some(cols) = chunk else {
+                                continue;
+                            };
+                            for (ai, col) in cols.iter().enumerate() {
+                                if col.time == 0 {
+                                    continue;
+                                }
+                                let lx = (ci % 32).wrapping_mul(16).wrapping_add(ai % 16);
+                                let lz = (ci / 32).wrapping_mul(16).wrapping_add(ai / 16);
+                                let x = rx.saturating_mul(512).saturating_add(i64::try_from(lx).unwrap_or(0));
+                                let z = rz.saturating_mul(512).saturating_add(i64::try_from(lz).unwrap_or(0));
+                                if step > 1 && (x % step != 0 || z % step != 0) {
+                                    continue;
+                                }
+                                let (dx, dz) = (x.saturating_sub(cx), z.saturating_sub(cz));
+                                if dx.saturating_mul(dx).saturating_add(dz.saturating_mul(dz)) > r2 {
+                                    continue;
+                                }
+                                let h = i64::from(col.height);
+                                if h < y_min || h > y_max {
+                                    continue;
+                                }
+                                if fluid != 0 && col.fluid != fluid {
+                                    continue;
+                                }
+                                let b = usize::from(col.block);
+                                let bi = usize::from(col.biome);
+                                if !block_ok.get(b).copied().unwrap_or(false) || !biome_ok.get(bi).copied().unwrap_or(false) {
+                                    continue;
+                                }
+                                if hits.len() >= MOST_HITS {
+                                    cut = true;
+                                    break;
+                                }
+                                hits.push(Hit { x, z, h, block: block_ids.get(b).copied().unwrap_or(0), biome: biome_ids.get(bi).copied().unwrap_or(0), time: col.time });
+                            }
+                        }
+                    }
+                }
+                rx = rx.saturating_add(1);
+            }
+            rz = rz.saturating_add(1);
+        }
+        total_hits = total_hits.saturating_add(hits.len());
+        // Clusters: hits within 2 columns (2 cells for biomes) of each other.
+        let mut at: HashMap<(i64, i64), usize> = HashMap::new();
+        for (i, hit) in hits.iter().enumerate() {
+            at.insert((hit.x, hit.z), i);
+        }
+        let mut done = vec![false; hits.len()];
+        for start in 0..hits.len() {
+            if done.get(start).copied().unwrap_or(true) {
+                continue;
+            }
+            if let Some(d) = done.get_mut(start) {
+                *d = true;
+            }
+            let mut queue = vec![start];
+            let mut members: Vec<usize> = Vec::new();
+            while let Some(i) = queue.pop() {
+                members.push(i);
+                let Some(hit) = hits.get(i) else {
+                    continue;
+                };
+                let (hx, hz) = (hit.x, hit.z);
+                let mut oz = -2i64;
+                while oz <= 2 {
+                    let mut ox = -2i64;
+                    while ox <= 2 {
+                        if let Some(&j) = at.get(&(hx.saturating_add(ox.saturating_mul(step)), hz.saturating_add(oz.saturating_mul(step)))) {
+                            if let Some(d) = done.get_mut(j) {
+                                if !*d {
+                                    *d = true;
+                                    queue.push(j);
+                                }
+                            }
+                        }
+                        ox = ox.saturating_add(1);
+                    }
+                    oz = oz.saturating_add(1);
+                }
+            }
+            if members.len() < min_cluster {
+                continue;
+            }
+            total_clusters = total_clusters.saturating_add(1);
+            let (mut sx, mut sz, mut x0, mut z0, mut x1, mut z1, mut h0, mut h1, mut new) = (0i64, 0i64, i64::MAX, i64::MAX, i64::MIN, i64::MIN, i64::MAX, i64::MIN, 0i64);
+            let mut kinds: Vec<(usize, u32)> = Vec::new();
+            let mut biome_kinds: Vec<(usize, u32)> = Vec::new();
+            for &i in members.iter() {
+                let Some(hit) = hits.get(i) else {
+                    continue;
+                };
+                sx = sx.saturating_add(hit.x);
+                sz = sz.saturating_add(hit.z);
+                x0 = x0.min(hit.x);
+                z0 = z0.min(hit.z);
+                x1 = x1.max(hit.x);
+                z1 = z1.max(hit.z);
+                h0 = h0.min(hit.h);
+                h1 = h1.max(hit.h);
+                new = new.max(hit.time);
+                oldest = if oldest == 0 { hit.time } else { oldest.min(hit.time) };
+                newest = newest.max(hit.time);
+                match kinds.iter_mut().find(|k| k.0 == hit.block) {
+                    Some(k) => k.1 = k.1.saturating_add(1),
+                    None => kinds.push((hit.block, 1)),
+                }
+                match biome_kinds.iter_mut().find(|k| k.0 == hit.biome) {
+                    Some(k) => k.1 = k.1.saturating_add(1),
+                    None => biome_kinds.push((hit.biome, 1)),
+                }
+            }
+            let n = i64::try_from(members.len()).unwrap_or(1).max(1);
+            let (mx, mz) = (sx.checked_div(n).unwrap_or(0), sz.checked_div(n).unwrap_or(0));
+            let d = distance(mx.saturating_sub(cx), mz.saturating_sub(cz));
+            kinds.sort_by(|a, b| b.1.cmp(&a.1));
+            biome_kinds.sort_by(|a, b| b.1.cmp(&a.1));
+            let mut c = Vec::new();
+            c.push(b'{');
+            ks(&mut c, "layer", layer_name(layer).as_str());
+            open(&mut c, "centre", "[");
+            item_i(&mut c, mx);
+            item_i(&mut c, mz);
+            c.push(b']');
+            open(&mut c, "extent", "[");
+            for v in [x0, z0, x1, z1] {
+                item_i(&mut c, v);
+            }
+            c.push(b']');
+            ki(&mut c, if step > 1 { "cells_4x4" } else { "columns" }, n);
+            open(&mut c, "height", "[");
+            item_i(&mut c, h0);
+            item_i(&mut c, h1);
+            c.push(b']');
+            ki(&mut c, "distance", d);
+            ks(&mut c, "bearing", bearing(mx.saturating_sub(cx), mz.saturating_sub(cz)));
+            open(&mut c, "blocks", "[");
+            for (b, k) in kinds.iter().take(4) {
+                sep(&mut c);
+                c.push(b'[');
+                json::quote(&mut c, names.get(*b).map(|s| s.as_str()).unwrap_or(""));
+                c.push(b',');
+                json::int(&mut c, i64::from(*k));
+                c.push(b']');
+            }
+            c.push(b']');
+            if let Some((b, _)) = biome_kinds.first() {
+                ks(&mut c, "biome", names.get(*b).map(|s| s.as_str()).unwrap_or(""));
+            }
+            seen(&mut c, "seen", now, new);
+            c.push(b'}');
+            clusters_out.push((d, c));
+        }
+    }
+    clusters_out.sort_by_key(|c| c.0);
+    ki(&mut out, "matching_columns", i64::try_from(total_hits).unwrap_or(0));
+    ki(&mut out, "clusters", i64::try_from(total_clusters).unwrap_or(0));
+    if cut {
+        ks(&mut out, "note", "Too many matches: stopped early. Narrow the search (smaller radius, a layer, y_min/y_max, or min_cluster).");
+    }
+    if total_hits == 0 {
+        ks(&mut out, "note", "None seen. The map has only what players saw, so this means none seen here, not none there.");
+    } else {
+        seen(&mut out, "oldest_seen", now, oldest);
+        seen(&mut out, "newest_seen", now, newest);
+    }
+    open(&mut out, "nearest", "[");
+    for (_, c) in clusters_out.iter().take(limit) {
+        sep(&mut out);
+        out.extend_from_slice(c);
+    }
+    json::raw(&mut out, "]}");
+    Ok(given(out))
+}
+
+// ---- History ----
+
+#[derive(Drop, Clone)]
+struct Step {
+    t: i64,
+    dim: String,
+    x: i64,
+    y: i64,
+    z: i64,
+}
+
+#[derive(Drop, Clone)]
+enum Line {
+    P(Step),
+    B(i64, String),
+}
+
+#[unconfined]
+fn names_with_history(ctx: &Ctx, code: &str) -> Vec<String> {
+    // As the page's list has them, with what waits to be written.
+    let listed = json::parse_whole(&history::list_json(ctx.store, &ctx.players.history, code));
+    let mut out = Vec::new();
+    if let Some(Value::Arr(players)) = listed.as_ref().and_then(|l| l.get("players")) {
+        for p in players.iter() {
+            if let Some(name) = p.get("name").and_then(|n| n.text()) {
+                out.push(String::from(name));
+            }
+        }
+    }
+    out
+}
+
+/// A player's history lines from `from` to `to`.
+#[unconfined]
+fn lines(ctx: &Ctx, code: &str, name: &str, from: i64, to: i64) -> Vec<Line> {
+    let mut out = Vec::new();
+    let mut day = from.saturating_sub(from.rem_euclid(DAY));
+    while day <= to {
+        if let Some(text) = history::day(ctx.store, &ctx.players.history, code, name, history::day_of(day).as_str()) {
+            for line in text.split(|&c| c == b'\n') {
+                let Ok(line) = std::str::from_utf8(line) else {
+                    continue;
+                };
+                let w: Vec<&str> = line.split(' ').filter(|w| !w.is_empty()).collect();
+                let Some(t) = w.get(1).and_then(|t| t.parse::<i64>().ok()) else {
+                    continue;
+                };
+                if t < from || t > to {
+                    continue;
+                }
+                match (w.first().copied(), w.len()) {
+                    (Some("P"), 6) => {
+                        let n: Vec<i64> = w.iter().skip(3).filter_map(|v| v.parse::<i64>().ok()).collect();
+                        if let (Some(&x), Some(&y), Some(&z)) = (n.first(), n.get(1), n.get(2)) {
+                            out.push(Line::P(Step { t, dim: String::from(w.get(2).copied().unwrap_or("")), x, y, z }));
+                        }
+                    }
+                    (Some("B"), 3) => out.push(Line::B(t, String::from(w.get(2).copied().unwrap_or("")))),
+                    _ => {}
+                }
+            }
+        }
+        day = day.saturating_add(DAY);
+    }
+    out
+}
+
+#[derive(Drop, Clone)]
+struct Event {
+    t: i64,
+    kind: &'static str,
+    from: Step,
+    to: Option<Step>,
+}
+
+#[derive(Drop, Clone)]
+struct Stop {
+    at: Step,
+    from: i64,
+    to: i64,
+}
+
+#[derive(Drop)]
+struct Timeline {
+    periods: Vec<(i64, i64)>,
+    events: Vec<Event>,
+    stops: Vec<Stop>,
+    travelled: Vec<(String, i64)>,
+    last: Option<Step>,
+}
+
+fn apart2(a: &Step, b: &Step) -> i64 {
+    let (dx, dz) = (a.x.saturating_sub(b.x), a.z.saturating_sub(b.z));
+    dx.saturating_mul(dx).saturating_add(dz.saturating_mul(dz))
+}
+
+fn timeline(lines: &[Line]) -> Timeline {
+    let mut t = Timeline { periods: Vec::new(), events: Vec::new(), stops: Vec::new(), travelled: Vec::new(), last: None };
+    let mut prev: Option<Step> = None;
+    let mut start: Option<i64> = None;
+    let mut pending: Option<String> = None;
+    let mut anchor: Option<(Step, i64)> = None;
+    let flush = |anchor: &mut Option<(Step, i64)>, stops: &mut Vec<Stop>, until: i64| {
+        if let Some((a, since)) = anchor.take() {
+            if until.saturating_sub(since) >= 180_000 {
+                stops.push(Stop { at: a, from: since, to: until });
+            }
+        }
+    };
+    for line in lines.iter() {
+        match line {
+            Line::P(s) => {
+                let gap = prev.as_ref().is_some_and(|p| s.t.saturating_sub(p.t) > GAP);
+                if start.is_none() || gap {
+                    if let (Some(a), Some(p)) = (start, prev.as_ref()) {
+                        if gap {
+                            t.periods.push((a, p.t));
+                            t.events.push(Event { t: p.t, kind: "left", from: p.clone(), to: None });
+                            flush(&mut anchor, &mut t.stops, p.t);
+                        }
+                    }
+                    start = Some(s.t);
+                    t.events.push(Event { t: s.t, kind: "joined", from: s.clone(), to: None });
+                    pending = None;
+                } else if let (Some(why), Some(p)) = (pending.take(), prev.as_ref()) {
+                    let kind = match why.as_str() {
+                        "died" => "death",
+                        "dimension" => "portal",
+                        "teleport" => "teleport",
+                        _ => "",
+                    };
+                    if !kind.is_empty() {
+                        t.events.push(Event { t: s.t, kind, from: p.clone(), to: Some(s.clone()) });
+                    }
+                    flush(&mut anchor, &mut t.stops, p.t);
+                } else if let Some(p) = prev.as_ref() {
+                    if p.dim == s.dim {
+                        let d = isqrt(apart2(p, s));
+                        match t.travelled.iter_mut().find(|e| e.0 == s.dim) {
+                            Some(e) => e.1 = e.1.saturating_add(d),
+                            None => t.travelled.push((s.dim.clone(), d)),
+                        }
+                    }
+                }
+                // Stops: staying within 24 blocks for 3 minutes or more.
+                let stays = anchor.as_ref().is_some_and(|(a, _)| a.dim == s.dim && apart2(a, s) <= 576);
+                if !stays {
+                    let until = prev.as_ref().map(|p| p.t).unwrap_or(s.t);
+                    flush(&mut anchor, &mut t.stops, until);
+                    anchor = Some((s.clone(), s.t));
+                }
+                prev = Some(s.clone());
+            }
+            Line::B(at, why) => {
+                if why.as_str() == "offline" {
+                    if let (Some(a), Some(p)) = (start.take(), prev.as_ref()) {
+                        t.periods.push((a, p.t));
+                        t.events.push(Event { t: *at, kind: "left", from: p.clone(), to: None });
+                        flush(&mut anchor, &mut t.stops, p.t);
+                    }
+                    pending = None;
+                } else {
+                    pending = Some(why.clone());
+                }
+            }
+        }
+    }
+    if let (Some(a), Some(p)) = (start, prev.as_ref()) {
+        t.periods.push((a, p.t));
+        flush(&mut anchor, &mut t.stops, p.t);
+    }
+    t.last = prev;
+    t
+}
+
+fn step_json(out: &mut Vec<u8>, k: &str, s: &Step, wps: &[Waypoint]) {
+    open(out, k, "{");
+    ks(out, "dimension", s.dim.as_str());
+    ki(out, "x", s.x);
+    ki(out, "y", s.y);
+    ki(out, "z", s.z);
+    near_json(out, wps, format!("minecraft:{}", s.dim).as_str(), s.x, s.z);
+    out.push(b'}');
+}
+
+#[unconfined]
+fn tool_people(ctx: &Ctx, args: &Value, now: i64) -> Result<Given, String> {
+    let Some((code, _)) = shown_server(ctx) else {
+        return Err(String::from("No server is on the map."));
+    };
+    let wps = waypoints_of(ctx);
+    let mut out = Vec::new();
+    out.push(b'{');
+    seen(&mut out, "as_of", now, now);
+    let asked_players: Vec<String> = list(args, "players").iter().filter_map(|v| v.text()).map(String::from).collect();
+    let quiet = asked_players.is_empty() && args.get("from").is_none() && args.get("to").is_none() && args.get("events").is_none() && args.get("box").is_none();
+    if matches!(args.get("live"), Some(Value::Bool(true))) || quiet {
+        open(&mut out, "online_now", "[");
+        for (name, m) in live(ctx, now) {
+            open_item(&mut out);
+            ks(&mut out, "name", name.as_str());
+            ks(&mut out, "dimension", land::folder_of(m.place.dimension));
+            ki(&mut out, "x", m.place.x);
+            ki(&mut out, "y", m.place.y);
+            ki(&mut out, "z", m.place.z);
+            seen(&mut out, "reported", now, m.at);
+            near_json(&mut out, &wps, m.place.dimension, m.place.x, m.place.z);
+            out.push(b'}');
+        }
+        out.push(b']');
+        ks(&mut out, "note", "Only friends who share their location are shown. Ask with players or a time range for history.");
+        open(&mut out, "with_history", "[");
+        for n in names_with_history(ctx, code.as_str()) {
+            item_s(&mut out, n.as_str());
+        }
+        json::raw(&mut out, "]}");
+        return Ok(given(out));
+    }
+    let to = match args.get("to") {
+        Some(v) => time_of(v, now)?,
+        None => now,
+    };
+    let from = match args.get("from") {
+        Some(v) => time_of(v, now)?,
+        None => to.saturating_sub(DAY),
+    };
+    if from > to {
+        return Err(String::from("from is after to."));
+    }
+    if to.saturating_sub(from) > DAY.saturating_mul(MOST_DAYS) {
+        return Err(format!("That is more than {} days; ask for at most {} at once.", MOST_DAYS, MOST_DAYS));
+    }
+    let known = names_with_history(ctx, code.as_str());
+    let players: Vec<String> = if asked_players.is_empty() {
+        known.clone()
+    } else {
+        let mut v = Vec::new();
+        for p in asked_players.iter() {
+            match known.iter().find(|k| k.eq_ignore_ascii_case(p.as_str())) {
+                Some(k) => v.push(k.clone()),
+                None => return Err(format!("{} has no location history here. Players with one: {}.", p, known.join(", "))),
+            }
+        }
+        v
+    };
+    let kinds: Vec<String> = list(args, "events").iter().filter_map(|v| v.text()).map(String::from).collect();
+    let full = text(args, "detail") == Some("full");
+    let area = match args.get("box") {
+        Some(b) => {
+            let dimension = dimension_arg(args)?;
+            Some((land::folder_of(dimension), box_of(b).ok_or(String::from("box is [x1, z1, x2, z2]."))?))
+        }
+        None => None,
+    };
+    open(&mut out, "range", "[");
+    item_s(&mut out, iso(from).as_str());
+    item_s(&mut out, iso(to).as_str());
+    out.push(b']');
+    open(&mut out, "players", "[");
+    for name in players.iter() {
+        let ls = lines(ctx, code.as_str(), name.as_str(), from, to);
+        let t = timeline(&ls);
+        if let Some((dim, (x0, z0, w, h))) = area {
+            // Visits: runs of places inside the box, apart by no more than 5 minutes.
+            let mut visits: Vec<(i64, i64, usize)> = Vec::new();
+            for l in ls.iter() {
+                let Line::P(s) = l else {
+                    continue;
+                };
+                if s.dim.as_str() != dim || s.x < x0 || s.z < z0 || s.x >= x0.saturating_add(w) || s.z >= z0.saturating_add(h) {
+                    continue;
+                }
+                match visits.last_mut() {
+                    Some(v) if s.t.saturating_sub(v.1) <= 300_000 => {
+                        v.1 = s.t;
+                        v.2 = v.2.saturating_add(1);
+                    }
+                    _ => visits.push((s.t, s.t, 1)),
+                }
+            }
+            if visits.is_empty() {
+                continue;
+            }
+            open_item(&mut out);
+            ks(&mut out, "name", name.as_str());
+            open(&mut out, "visits", "[");
+            for (a, b, n) in visits.iter().take(200) {
+                open_item(&mut out);
+                ks(&mut out, "from", iso(*a).as_str());
+                ks(&mut out, "to", iso(*b).as_str());
+                ki(&mut out, "minutes", b.saturating_sub(*a) / 60_000);
+                ki(&mut out, "places_recorded", i64::try_from(*n).unwrap_or(0));
+                out.push(b'}');
+            }
+            json::raw(&mut out, "]}");
+            continue;
+        }
+        let events: Vec<&Event> = t.events.iter().filter(|e| kinds.is_empty() || kinds.iter().any(|k| k.as_str() == e.kind)).collect();
+        if !kinds.is_empty() && events.is_empty() {
+            continue;
+        }
+        open_item(&mut out);
+        ks(&mut out, "name", name.as_str());
+        if kinds.is_empty() {
+            let online: i64 = t.periods.iter().map(|p| p.1.saturating_sub(p.0)).fold(0i64, |a, b| a.saturating_add(b));
+            ki(&mut out, "minutes_online", online / 60_000);
+            open(&mut out, "online", "[");
+            let shown_periods = if full { t.periods.len() } else { 10 };
+            for (a, b) in t.periods.iter().rev().take(shown_periods).rev() {
+                sep(&mut out);
+                out.push(b'[');
+                json::quote(&mut out, iso(*a).as_str());
+                out.push(b',');
+                json::quote(&mut out, iso(*b).as_str());
+                out.push(b']');
+            }
+            out.push(b']');
+            open(&mut out, "travelled_blocks", "{");
+            for (d, n) in t.travelled.iter() {
+                ki(&mut out, d.as_str(), *n);
+            }
+            out.push(b'}');
+            if let Some(last) = t.last.as_ref() {
+                open(&mut out, "last_recorded", "{");
+                ks(&mut out, "at", iso(last.t).as_str());
+                step_json(&mut out, "place", last, &wps);
+                out.push(b'}');
+            }
+            // The places they spent most time at: stops, by 64-block squares.
+            let mut places: Vec<(String, i64, i64, i64, Step)> = Vec::new();
+            for s in t.stops.iter() {
+                let key = (s.at.dim.clone(), s.at.x.wrapping_shr(6), s.at.z.wrapping_shr(6));
+                let len = s.to.saturating_sub(s.from);
+                match places.iter_mut().find(|p| p.0 == key.0 && p.1 == key.1 && p.2 == key.2) {
+                    Some(p) => p.3 = p.3.saturating_add(len),
+                    None => places.push((key.0, key.1, key.2, len, s.at.clone())),
+                }
+            }
+            places.sort_by(|a, b| b.3.cmp(&a.3));
+            open(&mut out, "top_places", "[");
+            for p in places.iter().take(if full { 20 } else { 5 }) {
+                open_item(&mut out);
+                ki(&mut out, "minutes", p.3 / 60_000);
+                step_json(&mut out, "place", &p.4, &wps);
+                out.push(b'}');
+            }
+            out.push(b']');
+            open(&mut out, "stops", "[");
+            for s in t.stops.iter().rev().take(if full { 200 } else { 10 }).rev() {
+                open_item(&mut out);
+                ks(&mut out, "from", iso(s.from).as_str());
+                ki(&mut out, "minutes", s.to.saturating_sub(s.from) / 60_000);
+                step_json(&mut out, "place", &s.at, &wps);
+                out.push(b'}');
+            }
+            out.push(b']');
+        }
+        open(&mut out, "events", "[");
+        let most = if full || !kinds.is_empty() { 300 } else { 30 };
+        for e in events.iter().rev().take(most).rev() {
+            open_item(&mut out);
+            ks(&mut out, "kind", e.kind);
+            ks(&mut out, "at", iso(e.t).as_str());
+            match e.kind {
+                "death" => step_json(&mut out, "died_near", &e.from, &wps),
+                "joined" | "left" => step_json(&mut out, "place", &e.from, &wps),
+                _ => step_json(&mut out, "from", &e.from, &wps),
+            }
+            if let Some(to) = e.to.as_ref() {
+                step_json(&mut out, if e.kind == "death" { "respawned" } else { "to" }, to, &wps);
+            }
+            out.push(b'}');
+        }
+        json::raw(&mut out, "]}");
+    }
+    json::raw(&mut out, "]}");
+    Ok(given(out))
+}
+
+// ---- render ----
+
+fn color_of(text: Option<&str>, default: [u8; 3]) -> [u8; 3] {
+    let Some(t) = text else {
+        return default;
+    };
+    let t = t.trim_start_matches('#');
+    if t.len() != 6 {
+        return default;
+    }
+    let part = |i: usize| t.get(i..i.saturating_add(2)).and_then(|p| u8::from_str_radix(p, 16).ok());
+    match (part(0), part(2), part(4)) {
+        (Some(r), Some(g), Some(b)) => [r, g, b],
+        _ => default,
+    }
+}
+
+#[unconfined]
+fn tool_render(ctx: &Ctx, args: &Value, now: i64) -> Result<Given, String> {
+    let dimension = dimension_arg(args)?;
+    let Some((code, server)) = shown_server(ctx) else {
+        return Err(String::from("No server is on the map."));
+    };
+    let (x0, z0, w, h) = match (args.get("box"), num(args, "x"), num(args, "z")) {
+        (Some(b), _, _) => box_of(b).ok_or(String::from("box is [x1, z1, x2, z2]."))?,
+        (None, Some(x), Some(z)) => {
+            let size = num(args, "size").unwrap_or(256).max(8);
+            (x.saturating_sub(size / 2), z.saturating_sub(size / 2), size, size)
+        }
+        _ => return Err(String::from("Give a centre (x, z, and size) or a box.")),
+    };
+    if w > MOST_SIDE || h > MOST_SIDE {
+        return Err(format!("That is {} x {} blocks; render draws at most {} x {}.", w, h, MOST_SIDE, MOST_SIDE));
+    }
+    let side = w.max(h).max(1);
+    let scale = match num(args, "scale") {
+        Some(s) => s.clamp(1, 16),
+        None => (1024i64.checked_div(side).unwrap_or(1)).clamp(1, 16),
+    };
+    if side.saturating_mul(scale) > render::MOST_PX {
+        return Err(format!("{} blocks at {} px a block is over {} px; use a smaller scale.", side, scale, render::MOST_PX));
+    }
+    let layer = text(args, "layer").unwrap_or("surface").trim().to_ascii_lowercase();
+    let dim_folder = land::folder_of(dimension);
+    let view = match layer.as_str() {
+        "surface" | "day" => String::from(if dim_folder == "the_nether" { "biome" } else { "day" }),
+        "night" | "topo" => layer.clone(),
+        "biome" | "biomes" => String::from("biome"),
+        other => {
+            let y = other.strip_prefix("caves:").unwrap_or(other);
+            let y = y.strip_prefix('y').unwrap_or(y);
+            match y.parse::<i64>() {
+                Ok(y) => format!("{}", y.wrapping_shr(4)),
+                Err(_) => return Err(format!("Unknown layer \"{}\": use surface, night, topo, biomes or caves:<Y>.", other)),
+            }
+        }
+    };
+    let path = vec![server.clone(), String::from(dim_folder), view.clone()];
+    let mut marks: Vec<render::Mark> = Vec::new();
+    if !matches!(args.get("waypoints"), Some(Value::Bool(false))) {
+        for wp in waypoints::all(ctx.store, code.as_str()).iter().filter(|wp| wp.dimension == dimension) {
+            marks.push(render::Mark { x: wp.x, z: wp.z, label: wp.name.clone(), color: color_of(Some(wp.color.as_str()), [224, 160, 48]), kind: 1 });
+        }
+    }
+    if matches!(args.get("players"), Some(Value::Bool(true))) {
+        for (name, m) in live(ctx, now) {
+            if m.place.dimension == dimension {
+                marks.push(render::Mark { x: m.place.x, z: m.place.z, label: name, color: [90, 200, 255], kind: 2 });
+            }
+        }
+    }
+    for hl in list(args, "highlights").iter().take(64) {
+        if let (Some(x), Some(z)) = (num(hl, "x"), num(hl, "z")) {
+            marks.push(render::Mark { x, z, label: String::from(text(hl, "label").unwrap_or("")), color: color_of(text(hl, "color"), [255, 60, 60]), kind: 0 });
+        }
+    }
+    let mut paths: Vec<render::Path> = Vec::new();
+    if let Some(p) = args.get("path") {
+        let Some(name) = text(p, "player") else {
+            return Err(String::from("path needs a player."));
+        };
+        let to = match p.get("to") {
+            Some(v) => time_of(v, now)?,
+            None => now,
+        };
+        let from = match p.get("from") {
+            Some(v) => time_of(v, now)?,
+            None => to.saturating_sub(DAY),
+        };
+        if to.saturating_sub(from) > DAY.saturating_mul(MOST_DAYS) {
+            return Err(format!("A path covers at most {} days.", MOST_DAYS));
+        }
+        let known = names_with_history(ctx, code.as_str());
+        let Some(name) = known.iter().find(|k| k.eq_ignore_ascii_case(name)) else {
+            return Err(format!("{} has no location history here.", name));
+        };
+        let mut piece: Vec<(i64, i64)> = Vec::new();
+        for l in lines(ctx, code.as_str(), name.as_str(), from, to) {
+            match l {
+                Line::P(s) if s.dim.as_str() == dim_folder => piece.push((s.x, s.z)),
+                _ => {
+                    if piece.len() > 1 {
+                        paths.push(render::Path { points: piece.clone(), color: [255, 214, 90] });
+                    }
+                    piece.clear();
+                }
+            }
+        }
+        if piece.len() > 1 {
+            paths.push(render::Path { points: piece, color: [255, 214, 90] });
+        }
+    }
+    let grid = !matches!(args.get("grid"), Some(Value::Bool(false)));
+    let Some(drawn) = render::draw(ctx.map, &path, x0, z0, w, h, scale, grid, &marks, &paths) else {
+        return Err(String::from("The picture couldn't be made."));
+    };
+    let mut out = Vec::new();
+    out.push(b'{');
+    ks(&mut out, "dimension", dim_folder);
+    ks(&mut out, "layer", if view.parse::<i64>().is_ok() { layer.as_str() } else { view.as_str() });
+    open(&mut out, "box", "[");
+    for v in [x0, z0, x0.saturating_add(w).saturating_sub(1), z0.saturating_add(h).saturating_sub(1)] {
+        item_i(&mut out, v);
+    }
+    out.push(b']');
+    ki(&mut out, "pixels_per_block", scale);
+    open(&mut out, "size_px", "[");
+    item_i(&mut out, drawn.width);
+    item_i(&mut out, drawn.height);
+    out.push(b']');
+    ki(&mut out, "grid_blocks", drawn.grid);
+    ks(&mut out, "orientation", "north up; x grows east (right), z grows south (down); pixel (0,0) is the box's first corner");
+    ki(&mut out, "regions_drawn", i64::try_from(drawn.tiles).unwrap_or(0));
+    if drawn.missing > 0 {
+        ki(&mut out, "regions_unexplored", i64::try_from(drawn.missing).unwrap_or(0));
+    }
+    if drawn.newest > 0 {
+        seen(&mut out, "oldest_tile_drawn", now, drawn.oldest);
+        seen(&mut out, "newest_tile_drawn", now, drawn.newest);
+    }
+    ki(&mut out, "marks", i64::try_from(marks.len()).unwrap_or(0));
+    out.push(b'}');
+    Ok(Given { image: Some(render::base64(&drawn.png)), text: out })
+}
+
+// ---- mark ----
+
+#[unconfined]
+fn tool_mark(ctx: &Ctx, args: &Value, friend: Option<Friend>, now: i64) -> Result<Given, String> {
+    let Some(friend) = friend else {
+        return Err(String::from("mark needs a friend's sign-in. Ask the mod for a sign-in link, and connect with the header Authorization: Bearer <the part of the link after #>."));
+    };
+    let Some((code, _)) = shown_server(ctx) else {
+        return Err(String::from("No server is on the map."));
+    };
+    let by = format!("{} {}", friend.id, friend.name);
+    let action = text(args, "action").unwrap_or("");
+    let id = text(args, "id").unwrap_or("");
+    let body = || -> Result<Waypoint, String> {
+        let mut b = Vec::new();
+        b.push(b'{');
+        ks(&mut b, "name", text(args, "name").unwrap_or(""));
+        ks(&mut b, "color", text(args, "color").map(|c| c.trim_start_matches('#')).unwrap_or("e0a030"));
+        ks(&mut b, "dimension", text(args, "dimension").and_then(land::dimension_id).unwrap_or(""));
+        for k in ["x", "y", "z"] {
+            if let Some(n) = num(args, k) {
+                ki(&mut b, k, n);
+            }
+        }
+        b.push(b'}');
+        waypoints::read(&b).map_err(String::from)
+    };
+    let done = match action {
+        "add" => ctx.web.waypoints.add(ctx.store, code.as_str(), by.as_str(), body()?, now).map(Some),
+        "edit" => ctx.web.waypoints.change(ctx.store, code.as_str(), by.as_str(), id, body()?, now).map(Some),
+        "delete" => ctx.web.waypoints.remove(ctx.store, code.as_str(), by.as_str(), id, now).map(|_| None),
+        _ => return Err(String::from("action is add, edit or delete.")),
+    };
+    let mut out = Vec::new();
+    match done {
+        Ok(Some(w)) => {
+            log::note("mcp: a friend changed a waypoint");
+            out.push(b'{');
+            ks(&mut out, "done", if action == "add" { "added" } else { "changed" });
+            key(&mut out, "waypoint");
+            out.extend_from_slice(&waypoints::to_json(&w));
+            out.push(b'}');
+        }
+        Ok(None) => {
+            log::note("mcp: a friend deleted a waypoint");
+            out.extend_from_slice(b"{\"done\":\"deleted\"}");
+        }
+        Err(Refusal::NotFound) => return Err(String::from("No waypoint has that id.")),
+        Err(Refusal::Full) => return Err(String::from("The map has as many waypoints as it can hold.")),
+        Err(Refusal::Bad(why)) => return Err(String::from(why)),
+        Err(Refusal::Failed) => return Err(String::from("The waypoints couldn't be written.")),
+    }
+    Ok(given(out))
+}
+
+// ---- JSON-RPC ----
+
+fn write_id(out: &mut Vec<u8>, id: Option<&Value>) {
+    match id {
+        Some(Value::Num(n)) => json::int(out, *n),
+        Some(Value::Str(s)) => json::quote(out, s.as_str()),
+        _ => json::raw(out, "null"),
+    }
+}
+
+fn rpc_error(id: Option<&Value>, code: i64, message: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    json::raw(&mut out, "{\"jsonrpc\":\"2.0\",\"id\":");
+    write_id(&mut out, id);
+    json::raw(&mut out, ",\"error\":{\"code\":");
+    json::int(&mut out, code);
+    json::raw(&mut out, ",\"message\":");
+    json::quote(&mut out, message);
+    json::raw(&mut out, "}}");
+    out
+}
+
+fn rpc_result(id: Option<&Value>, result: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    json::raw(&mut out, "{\"jsonrpc\":\"2.0\",\"id\":");
+    write_id(&mut out, id);
+    json::raw(&mut out, ",\"result\":");
+    out.extend_from_slice(result);
+    out.push(b'}');
+    out
+}
+
+fn tool_answer(g: Result<Given, String>) -> Vec<u8> {
+    let mut out = Vec::new();
+    json::raw(&mut out, "{\"content\":[");
+    match g {
+        Ok(g) => {
+            if let Some(image) = g.image {
+                json::raw(&mut out, "{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"");
+                out.extend_from_slice(&image);
+                json::raw(&mut out, "\"},");
+            }
+            json::raw(&mut out, "{\"type\":\"text\",\"text\":");
+            json::quote(&mut out, std::str::from_utf8(&g.text).unwrap_or(""));
+            json::raw(&mut out, "}],\"isError\":false}");
+        }
+        Err(why) => {
+            json::raw(&mut out, "{\"type\":\"text\",\"text\":");
+            json::quote(&mut out, why.as_str());
+            json::raw(&mut out, "}],\"isError\":true}");
+        }
+    }
+    out
+}
+
+/// Who a credential belongs to: "c\t<session cookie>" or "b\t<bearer token>".
+#[unconfined]
+fn who(ctx: &Ctx, credential: &str, now: i64) -> Option<Friend> {
+    let (kind, secret) = credential.split_once('\t')?;
+    if secret.is_empty() {
+        return None;
+    }
+    if let Some(f) = ctx.web.accounts.who(ctx.store, secret, now) {
+        return Some(f);
+    }
+    if kind == "b" {
+        return ctx.web.accounts.sign_in_kept(ctx.store, secret, now);
+    }
+    None
+}
+
+/// Answers one JSON-RPC message; None for a notification, which has no answer.
+#[unconfined]
+fn rpc(ctx: &Ctx, body: &[u8], credential: &str) -> Option<Vec<u8>> {
+    let Some(message) = json::parse_whole(body) else {
+        return Some(rpc_error(None, -32700, "That isn't JSON."));
+    };
+    if matches!(message, Value::Arr(_)) {
+        return Some(rpc_error(None, -32600, "Batches aren't taken: send one message at a time."));
+    }
+    let id = message.get("id");
+    let method = message.get("method").and_then(|m| m.text()).unwrap_or("");
+    if id.is_none() {
+        return None;
+    }
+    let params = message.get("params");
+    let now = clock::now();
+    let result: Vec<u8> = match method {
+        "initialize" => {
+            let asked = params.and_then(|p| p.get("protocolVersion")).and_then(|v| v.text()).unwrap_or("");
+            let version = VERSIONS.iter().copied().find(|v| *v == asked).unwrap_or(VERSIONS[0]);
+            let mut r = Vec::new();
+            json::raw(&mut r, "{\"protocolVersion\":");
+            json::quote(&mut r, version);
+            json::raw(&mut r, ",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"jm-map\",\"title\":\"Shared Minecraft map\",\"version\":\"1\"},\"instructions\":");
+            json::quote(&mut r, INSTRUCTIONS);
+            r.push(b'}');
+            r
+        }
+        "ping" => b"{}".to_vec(),
+        "tools/list" => {
+            let mut r = Vec::new();
+            json::raw(&mut r, "{\"tools\":");
+            json::raw(&mut r, TOOLS);
+            r.push(b'}');
+            r
+        }
+        "tools/call" => {
+            let Some(params) = params else {
+                return Some(rpc_error(id, -32602, "tools/call needs params."));
+            };
+            let name = params.get("name").and_then(|n| n.text()).unwrap_or("");
+            let empty = Value::Obj(Vec::new());
+            let args = params.get("arguments").unwrap_or(&empty);
+            if !matches!(args, Value::Obj(_)) {
+                return Some(rpc_error(id, -32602, "arguments is an object."));
+            }
+            let started = clock::steady();
+            let g = match name {
+                "read" => tool_read(ctx, args, now),
+                "find" => tool_find(ctx, args, now),
+                "render" => tool_render(ctx, args, now),
+                "people" => tool_people(ctx, args, now),
+                "mark" => tool_mark(ctx, args, who(ctx, credential, now), now),
+                _ => return Some(rpc_error(id, -32602, format!("No tool is called \"{}\".", name).as_str())),
+            };
+            log::note(format!("mcp: {} in {} ms{}", name, clock::steady().saturating_sub(started), if g.is_err() { " (refused)" } else { "" }).as_str());
+            tool_answer(g)
+        }
+        _ => return Some(rpc_error(id, -32601, format!("No method {}.", method).as_str())),
+    };
+    Some(rpc_result(id, &result))
+}
+
+fn reply(stream: TcpStream, status: &'static str, body: Vec<u8>, then: Then) -> Order {
+    let mut out = answer::Answer::new(status);
+    if status == "405 Method Not Allowed" {
+        out = out.text("Allow", "POST");
+    }
+    out = out.text("Content-Type", "application/json").length(body.len()).text("Cache-Control", "no-store").text("X-Content-Type-Options", "nosniff").body(body);
+    Order::Send(stream, out, then)
+}
+
+fn credential_of(asked: &Asked) -> String {
+    if let Some(a) = asked.authorization.and_then(|a| std::str::from_utf8(a).ok()) {
+        if let Some(token) = a.strip_prefix("Bearer ").or(a.strip_prefix("bearer ")) {
+            return format!("b\t{}", token.trim());
+        }
+    }
+    format!("c\t{}", crate::web::session_of(asked.cookie))
+}
+
+impl Mcp {
+    pub fn new() -> Mcp {
+        Mcp { busy: Arc::new(AtomicUsize::new(0)) }
+    }
+
+    /// Answers a request to /mcp, or has its body read first.
+    #[unconfined]
+    pub fn handle(&self, ctx: &Ctx, asked: &Asked, start: Vec<u8>, stream: TcpStream) -> Order {
+        let has_body = asked.chunked || asked.length.is_some_and(|l| l != b"0");
+        let then = if has_body { Then::Leave } else { Then::Close };
+        if asked.method != b"POST" {
+            log::note("405 /mcp");
+            return reply(stream, "405 Method Not Allowed", rpc_error(None, -32000, "Send JSON-RPC with POST; this server starts no streams."), then);
+        }
+        // Against DNS rebinding: a browser's request must come from this site.
+        if let (Some(origin), Some(host)) = (asked.origin, asked.host) {
+            let ok = origin.strip_prefix(b"https://").or(origin.strip_prefix(b"http://")).is_some_and(|o| o == host);
+            if !ok {
+                return reply(stream, "403 Forbidden", rpc_error(None, -32000, "Requests from other sites aren't taken."), then);
+            }
+        }
+        let length = match asked.length.and_then(|l| std::str::from_utf8(l).ok()).and_then(|l| l.parse::<usize>().ok()) {
+            Some(l) if !asked.chunked => l,
+            _ => return reply(stream, "411 Length Required", rpc_error(None, -32600, "The body needs a Content-Length."), then),
+        };
+        if length > MOST_BODY {
+            return reply(stream, "413 Content Too Large", rpc_error(None, -32600, "The body is too large."), then);
+        }
+        if asked.encoding.is_some() || !asked.content_type.is_some_and(|t| t == b"application/json" || t.starts_with(b"application/json;")) {
+            return reply(stream, "415 Unsupported Media Type", rpc_error(None, -32600, "Send it as application/json, not compressed."), then);
+        }
+        let credential = credential_of(asked);
+        let Some(seat) = Seat::take(&self.busy, MOST_AT_ONCE) else {
+            return reply(stream, "503 Service Unavailable", rpc_error(None, -32000, "The map is busy; try again in a moment."), then);
+        };
+        if start.len() == length {
+            let order = self.answer(ctx, &start, credential.as_str(), stream);
+            drop(seat);
+            return order;
+        }
+        Order::Read(stream, Upload { friend: String::new(), server: credential, seat, kind: Kind::Mcp, gzip: false }, start, length)
+    }
+
+    /// Answers once the body has been read, or didn't come whole.
+    #[unconfined]
+    pub fn arrive(&self, ctx: &Ctx, upload: &Upload, body: Option<Vec<u8>>, stream: TcpStream) -> Order {
+        match body {
+            Some(body) => self.answer(ctx, &body, upload.server.as_str(), stream),
+            None => reply(stream, "408 Request Timeout", rpc_error(None, -32000, "The body didn't come in time."), Then::Close),
+        }
+    }
+
+    #[unconfined]
+    fn answer(&self, ctx: &Ctx, body: &[u8], credential: &str, stream: TcpStream) -> Order {
+        match rpc(ctx, body, credential) {
+            Some(out) => {
+                log::note(format!("200 /mcp {}", out.len()).as_str());
+                reply(stream, "200 OK", out, Then::Close)
+            }
+            None => {
+                let out = answer::Answer::new("202 Accepted").length(0).text("Cache-Control", "no-store");
+                Order::Send(stream, out, Then::Close)
+            }
+        }
+    }
+}

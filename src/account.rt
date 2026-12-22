@@ -118,6 +118,18 @@ impl Accounts {
     /// up, too old, wrong, or its friend was removed.
     #[unconfined]
     pub fn sign_in(&self, dir: &Store, link: &str, now: i64) -> Option<(String, Friend)> {
+        self.start(dir, link, now, false)
+    }
+
+    /// Uses a link as sign_in does, but the link's own secret becomes the session's, for a client
+    /// that can only be given one secret to keep, such as an MCP client's bearer token (mcp.rt).
+    #[unconfined]
+    pub fn sign_in_kept(&self, dir: &Store, link: &str, now: i64) -> Option<Friend> {
+        self.start(dir, link, now, true).map(|(_, f)| f)
+    }
+
+    #[unconfined]
+    fn start(&self, dir: &Store, link: &str, now: i64, keep: bool) -> Option<(String, Friend)> {
         if !well_formed(link) {
             return None;
         }
@@ -132,7 +144,7 @@ impl Accounts {
             found.friend
         };
         let who = friends::list(dir).into_iter().find(|f| f.active && f.id == friend)?;
-        let session = secret()?;
+        let session = if keep { String::from(link) } else { secret()? };
         let _writing = self.writing.lock();
         let mut all = sessions(dir);
         all.retain(|s| s.until > now);

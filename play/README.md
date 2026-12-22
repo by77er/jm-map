@@ -137,6 +137,24 @@ keeps coming (`DRAW_QUIET` and `DRAW_LONGEST`, in milliseconds). An upload that 
 the server stopped is tried again by itself; if the server crashes at that too, it is moved to
 `land/CODE/aside` and left alone.
 
+### The MCP server
+
+`https://<the map>/mcp` is an [MCP](https://modelcontextprotocol.io) server (Streamable HTTP, JSON
+answers), so an AI agent can use the map. In Claude Code:
+
+```sh
+claude mcp add --transport http map https://map.bitcru.sh/mcp
+```
+
+It has five tools: `read` (what is known at points, along a line, or over a box, and an overview),
+`find` (blocks, biomes, lava or water, and waypoints around a point, in clusters), `render` (a PNG
+with a labelled grid and highlights), `people` (who is online, and history: times online, deaths,
+portals, stops, visits to an area) and `mark` (waypoints). Reading is public, like the page.
+`mark` needs a sign-in: ask the mod for a sign-in link and connect with the part after `#` as a
+bearer token (`--header "Authorization: Bearer <secret>"`); it then lasts 30 days, like the page's
+session. Only what players saw is there, nothing from the seed; areas are capped at 1024 × 1024
+blocks, searches at a 2048-block radius, and pictures at 2048 pixels. `dev/mcp_test.py` tests it.
+
 ### Links and compression
 
 The address after `#` is the view and the place in that dimension's own blocks, with the zoom:

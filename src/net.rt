@@ -88,6 +88,8 @@ pub enum Kind {
     Have,
     /// A change from the map's page (web.rt).
     Web,
+    /// A message to the MCP server (mcp.rt).
+    Mcp,
 }
 
 /// What a worker is asked.

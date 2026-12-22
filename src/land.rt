@@ -1,0 +1,151 @@
+//! The land as friends saw it, column by column, for the MCP tools (mcp.rt): everyone's newest look
+//! at each column, gathered from their kept regions as draw.rt gathers them to draw. Only reads.
+//!
+//! Only what players saw is here: no seed, nothing predicted. A column nobody saw has time 0.
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::PathBuf;
+
+use crate::batch::Place;
+use crate::friends;
+use crate::store::Store;
+use crate::uploads::{self, Column, Sheet};
+
+/// How many regions one Land keeps read at once; the rest are read again when asked for.
+const KEEP: usize = 12;
+
+/// The land of one dimension of the server on the map.
+#[derive(Drop)]
+pub struct Land {
+    root: PathBuf,
+    friends: Vec<String>,
+    pub dimension: String,
+    kept: HashMap<(Place, i64, i64), Option<Sheet>>,
+}
+
+/// A column and the names it refers to.
+#[derive(Drop, Clone)]
+pub struct Spot {
+    pub c: Column,
+    pub block: String,
+    pub biome: String,
+}
+
+/// Where column x, z is in its region: (region x, region z, chunk, column of the chunk).
+pub fn locate(x: i64, z: i64) -> (i64, i64, usize, usize) {
+    let (rx, rz) = (x.wrapping_shr(9), z.wrapping_shr(9));
+    let lx = usize::try_from(x & 511).unwrap_or(0);
+    let lz = usize::try_from(z & 511).unwrap_or(0);
+    let chunk = (lz / 16).wrapping_mul(32).wrapping_add(lx / 16);
+    let at = (lz % 16).wrapping_mul(16).wrapping_add(lx % 16);
+    (rx, rz, chunk, at)
+}
+
+/// A column of a sheet, if anyone saw it.
+pub fn column_of(sheet: &Sheet, chunk: usize, at: usize) -> Option<Column> {
+    match sheet.chunks.get(chunk)? {
+        Some(columns) => columns.get(at).copied().filter(|c| c.time != 0),
+        None => None,
+    }
+}
+
+/// A block's name as tools give it: without "minecraft:" and without its state.
+pub fn short(name: &str) -> &str {
+    let name = name.strip_prefix("minecraft:").unwrap_or(name);
+    match name.split_once('[') {
+        Some((id, _)) => id,
+        None => name,
+    }
+}
+
+/// The dimension's id from what an agent wrote: overworld, nether, the_nether, minecraft:the_end…
+pub fn dimension_id(text: &str) -> Option<&'static str> {
+    let t = text.trim();
+    let t = t.strip_prefix("minecraft:").unwrap_or(t);
+    match t.to_ascii_lowercase().as_str() {
+        "overworld" => Some("minecraft:overworld"),
+        "nether" | "the_nether" => Some("minecraft:the_nether"),
+        "end" | "the_end" => Some("minecraft:the_end"),
+        _ => None,
+    }
+}
+
+/// The folder name of a dimension, as kept files have it.
+pub fn folder_of(dimension: &str) -> &str {
+    dimension.strip_prefix("minecraft:").unwrap_or(dimension)
+}
+
+impl Land {
+    /// The land of a dimension of the server on the map; None if no server is on it.
+    #[unconfined]
+    pub fn open(store: &Store, dimension: &str) -> Option<Land> {
+        let settings = friends::settings(store);
+        if settings.shown.is_empty() || !settings.shows {
+            return None;
+        }
+        let friends: Vec<String> = friends::list(store).into_iter().map(|f| f.id).collect();
+        Some(Land { root: friends::land(store, settings.shown.as_str()), friends, dimension: String::from(folder_of(dimension)), kept: HashMap::new() })
+    }
+
+    /// The cave slices anyone sent of this dimension, lowest first, by their number (Y from / 16).
+    #[unconfined]
+    pub fn slices(&self) -> Vec<i64> {
+        let mut out: Vec<i64> = Vec::new();
+        for f in self.friends.iter() {
+            for n in uploads::slices(&self.root, f.as_str(), self.dimension.as_str()) {
+                if !out.contains(&n) {
+                    out.push(n);
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// Everyone's columns of a region, the newest of each, read afresh.
+    #[unconfined]
+    pub fn read(&self, place: Place, rx: i64, rz: i64) -> Option<Sheet> {
+        let kept = self.root.join("kept");
+        let mut out: Option<Sheet> = None;
+        for f in self.friends.iter() {
+            let file = uploads::sheet_file(&kept.join(f.as_str()), self.dimension.as_str(), place, rx, rz);
+            let Ok(bytes) = fs::read(&file) else {
+                continue;
+            };
+            let Some(sheet) = Sheet::read(&bytes) else {
+                continue;
+            };
+            match &mut out {
+                Some(all) => all.lay_all(&sheet),
+                None => out = Some(sheet),
+            }
+        }
+        out
+    }
+
+    /// A region, kept for the next question about it.
+    #[unconfined]
+    pub fn region(&mut self, place: Place, rx: i64, rz: i64) -> Option<&Sheet> {
+        let key = (place, rx, rz);
+        if !self.kept.contains_key(&key) {
+            if self.kept.len() >= KEEP {
+                self.kept.clear();
+            }
+            let sheet = self.read(place, rx, rz);
+            self.kept.insert(key, sheet);
+        }
+        self.kept.get(&key)?.as_ref()
+    }
+
+    /// One column, if anyone saw it.
+    #[unconfined]
+    pub fn spot(&mut self, place: Place, x: i64, z: i64) -> Option<Spot> {
+        let (rx, rz, chunk, at) = locate(x, z);
+        let sheet = self.region(place, rx, rz)?;
+        let c = column_of(sheet, chunk, at)?;
+        let block = sheet.blocks.get(usize::from(c.block)).map(|b| String::from(short(b.as_str()))).unwrap_or(String::new());
+        let biome = sheet.biomes.get(usize::from(c.biome)).map(|b| String::from(short(b.as_str()))).unwrap_or(String::new());
+        Some(Spot { c, block, biome })
+    }
+}

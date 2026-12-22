@@ -44,6 +44,7 @@
 //!   /api/history                     who has a location history, of which days (see history.rt)
 //!   /api/history/<name>/<day>.txt    one friend's day of it
 //!   /api/history/<name>/periods.json when they were online, over all their days
+//!   /mcp                             the MCP server for AI agents, POST only (see mcp.rt)
 //!   /sign-in                         where a sign-in link from the mod leads
 //!   /api/account/…, changes to /api/waypoints/…   what the page may change, when a friend is
 //!                                    signed in there (see web.rt)
@@ -66,19 +67,23 @@ mod clock;
 mod colors;
 mod draw;
 mod faces;
+mod font;
 mod friends;
 mod gzip;
 mod have;
 mod history;
 mod json;
+mod land;
 mod log;
 mod map;
+mod mcp;
 mod model;
 mod net;
 mod players;
 mod png;
 mod queue;
 mod receive;
+mod render;
 mod sha256;
 mod store;
 mod swamp;
@@ -122,6 +127,8 @@ struct Config {
     tiles_url: String,
     /// The page that may use tiles from another address (TILES_ORIGIN); "*" for any.
     tiles_origin: String,
+    /// The MCP server at /mcp (mcp.rt).
+    mcp: mcp::Mcp,
 }
 
 #[derive(Drop)]
@@ -514,6 +521,10 @@ fn matches(if_none_match: &[u8], tag: &[u8]) -> bool {
     false
 }
 
+fn ctx_of(config: &Config) -> mcp::Ctx<'_> {
+    mcp::Ctx { store: &config.store, map: &config.map, players: &config.players, web: &config.web }
+}
+
 #[unconfined]
 fn handle(config: &Config, stream: TcpStream, head: Vec<u8>, rest: Vec<u8>, front: bool) -> Order {
     // The request line: METHOD SP PATH SP VERSION
@@ -552,6 +563,20 @@ fn handle(config: &Config, stream: TcpStream, head: Vec<u8>, rest: Vec<u8>, fron
         Some(p) => p,
         None => target,
     };
+    if words.len() == 3 && bare_path == b"/mcp" {
+        let asked = mcp::Asked {
+            method,
+            host: header(&head, b"host"),
+            origin: header(&head, b"origin"),
+            content_type: header(&head, b"content-type"),
+            length: header(&head, b"content-length"),
+            encoding: header(&head, b"content-encoding"),
+            chunked: header(&head, b"transfer-encoding").is_some(),
+            cookie: header(&head, b"cookie"),
+            authorization: header(&head, b"authorization"),
+        };
+        return config.mcp.handle(&ctx_of(config), &asked, rest, stream);
+    }
     if words.len() == 3 && web::mine(bare_path) && !(method == b"GET" && (bare_path == b"/api/waypoints" || bare_path.starts_with(b"/api/history"))) && method != b"HEAD" {
         let asked = web::Asked {
             method,
@@ -715,6 +740,7 @@ fn work(server: &Server) {
         let order = match job {
             Job::Request(stream, head, rest, front) => handle(&server.config, stream, head, rest, front),
             Job::Upload(stream, upload, body) if upload.kind == net::Kind::Web => server.config.web.arrive(&server.config.store, &upload, body, stream),
+            Job::Upload(stream, upload, body) if upload.kind == net::Kind::Mcp => server.config.mcp.arrive(&ctx_of(&server.config), &upload, body, stream),
             Job::Upload(stream, upload, body) => {
                 let (order, new) = receive::arrive(&server.config.store, &server.config.players, &upload, body, stream);
                 if new {
@@ -965,6 +991,7 @@ fn main() {
             limits: receive::Limits::new(),
             players: players.clone(),
             web: web::Web::new(players),
+            mcp: mcp::Mcp::new(),
             local,
             tiles_host: setting("TILES_HOST", "").to_ascii_lowercase(),
             tiles_url: setting("TILES_URL", ""),

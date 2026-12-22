@@ -1,0 +1,362 @@
+//! Pictures of the map for the MCP tool `render` (mcp.rt): a piece of the drawn tiles, as the page
+//! shows them, with a labelled coordinate grid and what the agent asks to have marked on it.
+
+use std::collections::HashMap;
+use std::fs;
+use std::time::UNIX_EPOCH;
+
+use crate::font;
+use crate::map::Map;
+use crate::png;
+
+/// The largest picture, in pixels a side.
+pub const MOST_PX: i64 = 2048;
+
+/// Something to mark: a point with a label.
+#[derive(Drop, Clone)]
+pub struct Mark {
+    pub x: i64,
+    pub z: i64,
+    pub label: String,
+    pub color: [u8; 3],
+    /// 0 a ring (a highlight), 1 a diamond (a waypoint), 2 a dot (a player now).
+    pub kind: u8,
+}
+
+/// A path to draw, in block coordinates.
+#[derive(Drop, Clone)]
+pub struct Path {
+    pub points: Vec<(i64, i64)>,
+    pub color: [u8; 3],
+}
+
+/// What was drawn, for the text beside the picture.
+#[derive(Drop)]
+pub struct Drawn {
+    pub png: Vec<u8>,
+    pub width: i64,
+    pub height: i64,
+    pub grid: i64,
+    pub tiles: usize,
+    pub missing: usize,
+    /// When the oldest and newest tile used were drawn, in Unix milliseconds; 0 if none.
+    pub oldest: i64,
+    pub newest: i64,
+}
+
+#[derive(Drop)]
+struct Picture {
+    w: i64,
+    h: i64,
+    rgba: Vec<u8>,
+}
+
+const BACKGROUND: [u8; 3] = [22, 24, 30];
+const WHITE: [u8; 3] = [255, 255, 255];
+const INK: [u8; 3] = [12, 13, 16];
+
+fn mix(over: u8, under: u8, alpha: u8) -> u8 {
+    let a = u32::from(alpha);
+    let v = u32::from(over).wrapping_mul(a).wrapping_add(u32::from(under).wrapping_mul(255u32.wrapping_sub(a))) / 255;
+    u8::try_from(v).unwrap_or(255)
+}
+
+impl Picture {
+    fn new(w: i64, h: i64) -> Picture {
+        let n = usize::try_from(w.saturating_mul(h).saturating_mul(4)).unwrap_or(0);
+        let mut rgba = vec![255u8; n];
+        for px in rgba.chunks_mut(4) {
+            for (slot, &c) in px.iter_mut().zip(BACKGROUND.iter()) {
+                *slot = c;
+            }
+        }
+        Picture { w, h, rgba }
+    }
+
+    fn at(&self, x: i64, y: i64) -> Option<usize> {
+        if x < 0 || y < 0 || x >= self.w || y >= self.h {
+            return None;
+        }
+        usize::try_from(y.saturating_mul(self.w).saturating_add(x).saturating_mul(4)).ok()
+    }
+
+    /// Paints a pixel over what is there, `alpha` of 255 opaque.
+    fn put(&mut self, x: i64, y: i64, c: [u8; 3], alpha: u8) {
+        let Some(at) = self.at(x, y) else {
+            return;
+        };
+        if let Some(px) = self.rgba.get_mut(at..at.saturating_add(3)) {
+            for (slot, &v) in px.iter_mut().zip(c.iter()) {
+                *slot = mix(v, *slot, alpha);
+            }
+        }
+    }
+
+    fn rect(&mut self, x: i64, y: i64, w: i64, h: i64, c: [u8; 3], alpha: u8) {
+        let (x0, y0) = (x.max(0), y.max(0));
+        let (x1, y1) = (x.saturating_add(w).min(self.w), y.saturating_add(h).min(self.h));
+        let mut yy = y0;
+        while yy < y1 {
+            let mut xx = x0;
+            while xx < x1 {
+                self.put(xx, yy, c, alpha);
+                xx = xx.saturating_add(1);
+            }
+            yy = yy.saturating_add(1);
+        }
+    }
+
+    fn text(&mut self, x: i64, y: i64, text: &str, scale: i64, c: [u8; 3]) {
+        let mut left = x;
+        for ch in text.chars() {
+            let g = font::glyph(ch);
+            for (col, bits) in g.iter().enumerate() {
+                let cx = left.saturating_add(i64::try_from(col).unwrap_or(0).saturating_mul(scale));
+                for row in 0..7u32 {
+                    if bits.wrapping_shr(row) & 1 == 1 {
+                        self.rect(cx, y.saturating_add(i64::from(row).saturating_mul(scale)), scale, scale, c, 255);
+                    }
+                }
+            }
+            left = left.saturating_add(font::ADVANCE.saturating_mul(scale));
+        }
+    }
+
+    /// Text on a dark box, so that it reads on any land.
+    fn label(&mut self, x: i64, y: i64, text: &str, scale: i64, c: [u8; 3]) {
+        let w = font::width(text, scale).saturating_add(scale.saturating_mul(3));
+        let h = font::HEIGHT.saturating_add(4).saturating_mul(scale);
+        let x = x.min(self.w.saturating_sub(w)).max(0);
+        let y = y.min(self.h.saturating_sub(h)).max(0);
+        self.rect(x, y, w, h, INK, 200);
+        self.text(x.saturating_add(scale.saturating_mul(2)), y.saturating_add(scale.saturating_mul(2)), text, scale, c);
+    }
+
+    fn line(&mut self, a: (i64, i64), b: (i64, i64), c: [u8; 3], width: i64) {
+        let (mut x, mut y) = a;
+        let dx = b.0.saturating_sub(x).saturating_abs();
+        let dy = b.1.saturating_sub(y).saturating_abs().saturating_neg();
+        let sx = if x < b.0 { 1 } else { -1 };
+        let sy = if y < b.1 { 1 } else { -1 };
+        let mut err = dx.saturating_add(dy);
+        let mut steps: i64 = 0;
+        loop {
+            self.rect(x, y, width, width, c, 255);
+            if (x == b.0 && y == b.1) || steps > 10_000 {
+                break;
+            }
+            steps = steps.saturating_add(1);
+            let e2 = err.saturating_mul(2);
+            if e2 >= dy {
+                err = err.saturating_add(dy);
+                x = x.saturating_add(sx);
+            }
+            if e2 <= dx {
+                err = err.saturating_add(dx);
+                y = y.saturating_add(sy);
+            }
+        }
+    }
+
+    fn ring(&mut self, cx: i64, cy: i64, r: i64, c: [u8; 3]) {
+        let mut dy = r.saturating_neg().saturating_sub(2);
+        while dy <= r.saturating_add(2) {
+            let mut dx = r.saturating_neg().saturating_sub(2);
+            while dx <= r.saturating_add(2) {
+                let d = dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy));
+                let inner = r.saturating_sub(2).max(0);
+                if d <= r.saturating_mul(r) && d >= inner.saturating_mul(inner) {
+                    self.put(cx.saturating_add(dx), cy.saturating_add(dy), c, 255);
+                } else if d <= r.saturating_add(1).saturating_mul(r.saturating_add(1)) && d >= inner.saturating_sub(1).max(0).saturating_mul(inner.saturating_sub(1).max(0)) {
+                    self.put(cx.saturating_add(dx), cy.saturating_add(dy), INK, 160);
+                }
+                dx = dx.saturating_add(1);
+            }
+            dy = dy.saturating_add(1);
+        }
+    }
+
+    fn diamond(&mut self, cx: i64, cy: i64, r: i64, c: [u8; 3]) {
+        let mut dy = r.saturating_neg().saturating_sub(1);
+        while dy <= r.saturating_add(1) {
+            let mut dx = r.saturating_neg().saturating_sub(1);
+            while dx <= r.saturating_add(1) {
+                let d = dx.saturating_abs().saturating_add(dy.saturating_abs());
+                if d <= r {
+                    self.put(cx.saturating_add(dx), cy.saturating_add(dy), c, 255);
+                } else if d == r.saturating_add(1) {
+                    self.put(cx.saturating_add(dx), cy.saturating_add(dy), INK, 220);
+                }
+                dx = dx.saturating_add(1);
+            }
+            dy = dy.saturating_add(1);
+        }
+    }
+}
+
+#[unconfined]
+fn changed(path: &std::path::Path) -> i64 {
+    let since = match fs::metadata(path).and_then(|m| m.modified()) {
+        Ok(time) => time.duration_since(UNIX_EPOCH),
+        Err(_) => return 0,
+    };
+    match since {
+        Ok(s) => i64::try_from(s.as_millis()).unwrap_or(0),
+        Err(_) => 0,
+    }
+}
+
+/// The grid's spacing for an area this wide: about 4 to 8 lines.
+fn spacing(blocks: i64) -> i64 {
+    for g in [8i64, 16, 32, 64, 128, 256, 512, 1024] {
+        if blocks.checked_div(g).unwrap_or(0) <= 8 {
+            return g;
+        }
+    }
+    1024
+}
+
+/// Rounds up to a multiple of g (g > 0), for negative numbers too.
+fn next_multiple(n: i64, g: i64) -> i64 {
+    let r = n.checked_rem_euclid(g).unwrap_or(0);
+    if r == 0 { n } else { n.saturating_add(g.saturating_sub(r)) }
+}
+
+/// Draws the blocks x0..x0+w, z0..z0+h of a layer, `scale` pixels a block. `path` is the layer's
+/// folders in the drawn tiles: server, dimension, view.
+#[unconfined]
+pub fn draw(map: &Map, path: &[String], x0: i64, z0: i64, w: i64, h: i64, scale: i64, grid: bool, marks: &[Mark], paths: &[Path]) -> Option<Drawn> {
+    let mut pic = Picture::new(w.saturating_mul(scale), h.saturating_mul(scale));
+    let mut tiles: HashMap<(i64, i64), Option<png::Image>> = HashMap::new();
+    let (mut used, mut missing, mut oldest, mut newest) = (0usize, 0usize, 0i64, 0i64);
+    let (rx0, rz0) = (x0.wrapping_shr(9), z0.wrapping_shr(9));
+    let (rx1, rz1) = (x0.saturating_add(w).saturating_sub(1).wrapping_shr(9), z0.saturating_add(h).saturating_sub(1).wrapping_shr(9));
+    let mut rz = rz0;
+    while rz <= rz1 {
+        let mut rx = rx0;
+        while rx <= rx1 {
+            let image = match map.shown_tile(path, rx, rz) {
+                Some(file) => {
+                    let when = changed(&file);
+                    if when != 0 {
+                        oldest = if oldest == 0 { when } else { oldest.min(when) };
+                        newest = newest.max(when);
+                    }
+                    fs::read(&file).ok().and_then(|b| png::decode(&b))
+                }
+                None => None,
+            };
+            if image.is_some() {
+                used = used.saturating_add(1);
+            } else {
+                missing = missing.saturating_add(1);
+            }
+            tiles.insert((rx, rz), image);
+            rx = rx.saturating_add(1);
+        }
+        rz = rz.saturating_add(1);
+    }
+    let mut bz = z0;
+    while bz < z0.saturating_add(h) {
+        let mut bx = x0;
+        while bx < x0.saturating_add(w) {
+            if let Some(Some(tile)) = tiles.get(&(bx.wrapping_shr(9), bz.wrapping_shr(9))) {
+                let (tx, tz) = (usize::try_from(bx & 511).unwrap_or(0), usize::try_from(bz & 511).unwrap_or(0));
+                let at = tz.wrapping_mul(tile.width).wrapping_add(tx).wrapping_mul(4);
+                if let Some(px) = tile.rgba.get(at..at.saturating_add(4)) {
+                    let (r, g, b, a) = (px.first().copied().unwrap_or(0), px.get(1).copied().unwrap_or(0), px.get(2).copied().unwrap_or(0), px.get(3).copied().unwrap_or(0));
+                    if a > 0 {
+                        let sx = bx.saturating_sub(x0).saturating_mul(scale);
+                        let sy = bz.saturating_sub(z0).saturating_mul(scale);
+                        pic.rect(sx, sy, scale, scale, [r, g, b], a);
+                    }
+                }
+            }
+            bx = bx.saturating_add(1);
+        }
+        bz = bz.saturating_add(1);
+    }
+    let to_px = |x: i64, z: i64| (x.saturating_sub(x0).saturating_mul(scale).saturating_add(scale / 2), z.saturating_sub(z0).saturating_mul(scale).saturating_add(scale / 2));
+    for p in paths.iter() {
+        for pair in p.points.windows(2) {
+            if let (Some(&a), Some(&b)) = (pair.first(), pair.get(1)) {
+                pic.line(to_px(a.0, a.1), to_px(b.0, b.1), p.color, 2);
+            }
+        }
+    }
+    let text_scale: i64 = if pic.w >= 900 || pic.h >= 900 { 2 } else { 1 };
+    let g = spacing(w.max(h));
+    if grid {
+        let mut gx = next_multiple(x0, g);
+        while gx < x0.saturating_add(w) {
+            let sx = gx.saturating_sub(x0).saturating_mul(scale);
+            pic.rect(sx, 0, 1, pic.h, WHITE, 70);
+            gx = gx.saturating_add(g);
+        }
+        let mut gz = next_multiple(z0, g);
+        while gz < z0.saturating_add(h) {
+            let sy = gz.saturating_sub(z0).saturating_mul(scale);
+            pic.rect(0, sy, pic.w, 1, WHITE, 70);
+            gz = gz.saturating_add(g);
+        }
+    }
+    for m in marks.iter() {
+        let (px, py) = to_px(m.x, m.z);
+        let r = text_scale.saturating_mul(5);
+        match m.kind {
+            1 => pic.diamond(px, py, r, m.color),
+            2 => {
+                pic.ring(px, py, r, WHITE);
+                pic.rect(px.saturating_sub(2), py.saturating_sub(2), 5, 5, m.color, 255);
+            }
+            _ => {
+                pic.ring(px, py, r.saturating_mul(2), m.color);
+                pic.rect(px, py, 1, 1, m.color, 255);
+            }
+        }
+        if !m.label.is_empty() {
+            pic.label(px.saturating_add(r).saturating_add(4), py.saturating_sub(r), m.label.as_str(), text_scale, m.color);
+        }
+    }
+    if grid {
+        // Labels last, over everything: x along the top, z down the left.
+        let mut gx = next_multiple(x0, g);
+        while gx < x0.saturating_add(w) {
+            let sx = gx.saturating_sub(x0).saturating_mul(scale);
+            pic.label(sx.saturating_add(2), 0, format!("x {}", gx).as_str(), text_scale, WHITE);
+            gx = gx.saturating_add(g);
+        }
+        let mut gz = next_multiple(z0, g);
+        while gz < z0.saturating_add(h) {
+            let sy = gz.saturating_sub(z0).saturating_mul(scale);
+            if sy > text_scale.saturating_mul(14) {
+                pic.label(0, sy.saturating_add(2), format!("z {}", gz).as_str(), text_scale, WHITE);
+            }
+            gz = gz.saturating_add(g);
+        }
+        let legend = format!("N up, x east, z south, grid {} blocks", g);
+        pic.label(0, pic.h, legend.as_str(), text_scale, WHITE);
+    }
+    let image = png::Image { width: usize::try_from(pic.w).ok()?, height: usize::try_from(pic.h).ok()?, rgba: pic.rgba };
+    let png = png::encode(&image)?;
+    Some(Drawn { png, width: pic.w, height: pic.h, grid: if grid { g } else { 0 }, tiles: used, missing, oldest, newest })
+}
+
+const BASE64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Bytes as standard base64, with padding.
+pub fn base64(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity((bytes.len().saturating_mul(4) / 3).saturating_add(4));
+    for group in bytes.chunks(3) {
+        let b0 = u32::from(group.first().copied().unwrap_or(0));
+        let b1 = u32::from(group.get(1).copied().unwrap_or(0));
+        let b2 = u32::from(group.get(2).copied().unwrap_or(0));
+        let n = b0.wrapping_shl(16) | b1.wrapping_shl(8) | b2;
+        let letter = |shift: u32| BASE64.get(usize::try_from(n.wrapping_shr(shift) & 63).unwrap_or(0)).copied().unwrap_or(b'A');
+        out.push(letter(18));
+        out.push(letter(12));
+        out.push(if group.len() > 1 { letter(6) } else { b'=' });
+        out.push(if group.len() > 2 { letter(0) } else { b'=' });
+    }
+    out
+}

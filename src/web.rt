@@ -109,7 +109,7 @@ fn session_cookie(secret: &str, seconds: i64) -> String {
 }
 
 /// The session's secret from a Cookie header.
-fn session_of(cookie: Option<&[u8]>) -> String {
+pub fn session_of(cookie: Option<&[u8]>) -> String {
     let Some(cookie) = cookie else {
         return String::new();
     };
