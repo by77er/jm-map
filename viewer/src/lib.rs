@@ -1208,13 +1208,18 @@ impl App {
             _ => return,
         }
         let (layer, level, x, z) = key;
-        let url = self.layers[layer].url(level, x, z, self.versions.get(&key).copied());
+        let asked = self.versions.get(&key).copied();
+        let url = self.layers[layer].url(level, x, z, asked);
         let Ok(image) = HtmlImageElement::new() else { return };
         let on_load = {
             let app = me.clone();
             let image = image.clone();
             Closure::once_into_js(move || {
                 let mut a = app.borrow_mut();
+                // A newer one was asked for since.
+                if a.versions.get(&key).copied() != asked {
+                    return;
+                }
                 let Some(texture) = upload(&a.gl, &image) else { return };
                 let used = a.frame;
                 if let Some(Tex { state: TexState::Ready(old), .. }) =
@@ -1245,7 +1250,8 @@ impl App {
 
     fn request(&mut self, me: &Rc<RefCell<App>>, key: Key) {
         let (layer, level, x, z) = key;
-        let url = self.layers[layer].url(level, x, z, self.versions.get(&key).copied());
+        let asked = self.versions.get(&key).copied();
+        let url = self.layers[layer].url(level, x, z, asked);
         self.textures.insert(key, Tex { state: TexState::Loading, used: self.frame });
         let image = match HtmlImageElement::new() {
             Ok(i) => i,
@@ -1263,6 +1269,10 @@ impl App {
                     None => TexState::Missing,
                 };
                 a.textures.insert(key, Tex { state, used });
+                // It changed while it was on its way: this picture is already old.
+                if a.versions.get(&key).copied() != asked {
+                    a.reload(&app, key);
+                }
             })
         };
         let on_error = {
@@ -1270,7 +1280,12 @@ impl App {
             Closure::once_into_js(move || {
                 let mut a = app.borrow_mut();
                 let used = a.frame;
-                a.textures.insert(key, Tex { state: TexState::Missing, used });
+                if a.versions.get(&key).copied() == asked {
+                    a.textures.insert(key, Tex { state: TexState::Missing, used });
+                } else {
+                    // It is there now; the next draw asks again.
+                    a.textures.remove(&key);
+                }
                 a.dirty = true;
             })
         };
