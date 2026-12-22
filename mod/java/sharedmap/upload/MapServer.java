@@ -6,17 +6,21 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParseException;
 import java.io.IOException;
+import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.Executors;
+import java.util.regex.Pattern;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import sharedmap.format.Body;
@@ -58,6 +62,52 @@ final class MapServer {
             .POST(HttpRequest.BodyPublishers.ofByteArray(body))
             .build();
     return exchange(request, _ -> new Answer.Accepted());
+  }
+
+  private static final Pattern SIGN_IN = Pattern.compile("/sign-in#[A-Za-z0-9_-]{43}");
+
+  /** Asks for a link that signs the player in on the map's page. Nothing about it is logged. */
+  Answer signIn(ServerAddress server, Key key, WorldCode world) throws InterruptedException {
+    HttpRequest request =
+        request(server, key, "/sign-in")
+            .header("X-World", world.hex())
+            .POST(HttpRequest.BodyPublishers.noBody())
+            .build();
+    return exchange(request, o -> signInLink(server, o));
+  }
+
+  /** Only a link of the one fixed form, so that an answer can never lead to another site. */
+  static Answer signInLink(ServerAddress server, JsonObject o) {
+    return text(o, "path")
+        .filter(p -> SIGN_IN.matcher(p).matches())
+        .<Answer>map(p -> new Answer.SignInLink(URI.create(server.uri() + p)))
+        .orElse(new Answer.Failed(Link.Problem.NOT_A_MAP));
+  }
+
+  /** Asks which of these layers the map doesn't have yet. */
+  Answer have(ServerAddress server, Key key, WorldCode world, String question)
+      throws InterruptedException {
+    HttpRequest request =
+        request(server, key, "/have")
+            .header("X-World", world.hex())
+            .header("Content-Type", "application/json")
+            .POST(HttpRequest.BodyPublishers.ofString(question))
+            .build();
+    return exchange(request, MapServer::needed);
+  }
+
+  private static Answer needed(JsonObject o) {
+    if (!(o.get("need") instanceof JsonArray list)) {
+      return new Answer.Failed(Link.Problem.NOT_A_MAP);
+    }
+    List<Integer> out = new ArrayList<>();
+    for (JsonElement e : list) {
+      if (!e.isJsonPrimitive() || !e.getAsJsonPrimitive().isNumber()) {
+        return new Answer.Failed(Link.Problem.NOT_A_MAP);
+      }
+      out.add(e.getAsInt());
+    }
+    return new Answer.Needed(out);
   }
 
   /** Puts the player's marker on the map, or moves it. Nothing about it is logged. */

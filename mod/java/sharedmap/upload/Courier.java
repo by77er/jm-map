@@ -4,9 +4,11 @@ import java.io.IOException;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadLocalRandom;
@@ -55,6 +57,8 @@ public final class Courier implements AutoCloseable {
     record Hello(long question) implements Asked {}
 
     record Upload(long question, Batch batch, int bytes) implements Asked {}
+
+    record Have(long question, Batch batch, HaveQuestion layers) implements Asked {}
   }
 
   // From here on, only the courier's own thread. Times are in milliseconds of System.nanoTime.
@@ -80,6 +84,18 @@ public final class Courier implements AutoCloseable {
   // The player's marker. Its requests go beside the others, so that a long upload never holds it
   // up.
   private Set<String> features = Set.of();
+  private Optional<CompletableFuture<SignIn>> signingIn = Optional.empty();
+  private long signInQuestion = -1;
+  // Asking first is worth it only for more than this; it is turned off if the map answers oddly.
+  private static final int ASK_FIRST_BYTES = 2048;
+  private boolean askFirst = true;
+  private Optional<Checked> checked = Optional.empty();
+  private long skippedLayers;
+  private long skippedChunks;
+
+  /** A batch the map was asked about, and what it still needs of it. */
+  private record Checked(Batch batch, Batch rest) {}
+
   private Optional<Spot> spot = Optional.empty();
   private Optional<Spot> spotSent = Optional.empty();
   private long spotSentAt;
@@ -126,6 +142,13 @@ public final class Courier implements AutoCloseable {
   public void take(Captured c) throws InterruptedException {
     room.acquire();
     inbox.add(new Message.Seen(c));
+  }
+
+  /** Asks the map for a sign-in link. The answer comes on the courier's thread. */
+  public CompletableFuture<SignIn> signIn() {
+    var answer = new CompletableFuture<SignIn>();
+    inbox.add(new Message.AskSignIn(answer));
+    return answer;
   }
 
   /** Where the player is. Cheap enough for the game thread, about once a second. */
@@ -239,6 +262,7 @@ public final class Courier implements AutoCloseable {
         }
       }
       case Message.Position(Spot s) -> spot = Optional.of(s);
+      case Message.AskSignIn(var answer) -> askSignIn(answer);
       case Message.Configure(Settings s) -> configure(outbox, s);
       case Message.Enter(Optional<WorldCode> w) -> {
         world = w;
@@ -275,6 +299,7 @@ public final class Courier implements AutoCloseable {
     }
     if (otherServer || otherKey) {
       asked = new Asked.Nothing(); // an answer still under way isn't about these
+      checked = Optional.empty();
       outbox.forgetSent();
     }
     told.clear();
@@ -333,6 +358,12 @@ public final class Courier implements AutoCloseable {
       asked = new Asked.Hello(ask(() -> server.hello(address, key)));
       return;
     }
+    if (checked.isPresent()) {
+      Checked c = checked.get();
+      checked = Optional.empty();
+      upload(outbox, address, key, c.batch(), c.rest());
+      return;
+    }
     Optional<Batch> next =
         outbox.next(now - timing.settle().toMillis(), mostChunks, this::isWanted);
     if (next.isEmpty()) {
@@ -340,11 +371,26 @@ public final class Courier implements AutoCloseable {
     }
     Batch batch = next.get();
     byte[] body = batch.body().packed();
+    if (askFirst && features.contains("have") && body.length > ASK_FIRST_BYTES) {
+      var q = HaveQuestion.of(batch);
+      if (!q.isEmpty()) {
+        asked =
+            new Asked.Have(ask(() -> server.have(address, key, batch.world(), q.json())), batch, q);
+        return;
+      }
+    }
+    upload(outbox, address, key, batch, batch);
+  }
+
+  /** Sends what the map needs of a batch, and then counts the whole of it as done. */
+  private void upload(Outbox outbox, ServerAddress address, Key key, Batch batch, Batch rest)
+      throws IOException {
+    byte[] body = rest.body().packed();
     if (body.length > mostBytes) {
       tooBig(outbox, batch);
       return;
     }
-    long question = ask(() -> server.send(address, key, batch.world(), body));
+    long question = ask(() -> server.send(address, key, rest.world(), body));
     asked = new Asked.Upload(question, batch, body.length);
   }
 
@@ -419,6 +465,18 @@ public final class Courier implements AutoCloseable {
   }
 
   private void answered(Outbox outbox, long question, Answer answer) throws IOException {
+    if (question == signInQuestion) {
+      signInQuestion = -1;
+      SignIn result =
+          switch (answer) {
+            case Answer.SignInLink(var link) -> new SignIn.Ready(link);
+            case Answer.SlowDown _ -> new SignIn.Unavailable(SignIn.Why.TOO_MANY);
+            default -> new SignIn.Unavailable(SignIn.Why.FAILED);
+          };
+      signingIn.ifPresent(f -> f.complete(result));
+      signingIn = Optional.empty();
+      return;
+    }
     if (question == spotQuestion) {
       spotQuestion = -1;
       Optional<WorldCode> dropped = dropping;
@@ -448,7 +506,71 @@ public final class Courier implements AutoCloseable {
         asked = new Asked.Nothing();
         delivered(outbox, batch, bytes, answer);
       }
-      case Asked.Nothing(), Asked.Hello(_), Asked.Upload(_, _, _) -> {}
+      case Asked.Have(long expected, Batch batch, HaveQuestion q) when expected == question -> {
+        asked = new Asked.Nothing();
+        checked(outbox, batch, q, answer);
+      }
+      case Asked.Nothing(), Asked.Hello(_), Asked.Upload(_, _, _), Asked.Have(_, _, _) -> {}
+    }
+  }
+
+  /**
+   * Asks with the server the player is on, or else with any the map takes: the key decides who
+   * signs in, and the map wants to know where from.
+   */
+  private void askSignIn(CompletableFuture<SignIn> answer) {
+    Optional<ServerAddress> address = settings.parsedAddress();
+    Optional<Key> key = settings.parsedKey();
+    Optional<WorldCode> from =
+        world
+            .filter(known.worlds()::containsKey)
+            .or(() -> known.worlds().keySet().stream().findFirst());
+    if (!(link instanceof Link.Connected) || address.isEmpty() || key.isEmpty() || from.isEmpty()) {
+      answer.complete(new SignIn.Unavailable(SignIn.Why.NOT_CONNECTED));
+    } else if (!features.contains("sign-in")) {
+      answer.complete(new SignIn.Unavailable(SignIn.Why.NOT_OFFERED));
+    } else if (signInQuestion >= 0) {
+      signingIn.ifPresent(earlier -> earlier.complete(new SignIn.Unavailable(SignIn.Why.FAILED)));
+      signingIn = Optional.of(answer);
+    } else {
+      signingIn = Optional.of(answer);
+      signInQuestion = ask(() -> server.signIn(address.get(), key.get(), from.get()));
+    }
+  }
+
+  private void checked(Outbox outbox, Batch batch, HaveQuestion q, Answer answer)
+      throws IOException {
+    requests++;
+    switch (answer) {
+      case Answer.Needed(List<Integer> need) -> {
+        Optional<Batch> rest;
+        try {
+          rest = q.rest(need);
+        } catch (IllegalArgumentException e) {
+          LOG.warn("The map server's answer about what it has makes no sense, so it isn't asked");
+          askFirst = false;
+          return;
+        }
+        skippedLayers += q.size() - need.size();
+        failures = 0;
+        if (rest.isEmpty()) {
+          outbox.done(batch); // it has all of it
+          skippedChunks += batch.chunks().size();
+          notBefore = now() + timing.between().toMillis();
+        } else {
+          checked = Optional.of(new Checked(batch, rest.get()));
+        }
+      }
+      case Answer.SlowDown _, Answer.Failed _, Answer.Stop _, Answer.WrongWorld _ ->
+          delivered(outbox, batch, 0, answer);
+      case Answer.Accepted(),
+          Answer.BadBody(),
+          Answer.TooBig(),
+          Answer.Welcome _,
+          Answer.SignInLink _ -> {
+        LOG.warn("The map server can't say what it has, so it isn't asked");
+        askFirst = false; // until the next hello
+      }
     }
   }
 
@@ -456,6 +578,7 @@ public final class Courier implements AutoCloseable {
     switch (answer) {
       case Answer.Welcome(var map, var friend, var worlds, var offered, int chunks, int bytes) -> {
         features = offered;
+        askFirst = true;
         var fresh = new KnownMap(settings.address(), worlds);
         if (!fresh.equals(known)) {
           known = fresh;
@@ -489,7 +612,12 @@ public final class Courier implements AutoCloseable {
         helloDue = true;
         retry(why);
       }
-      case Answer.Accepted(), Answer.BadBody(), Answer.WrongWorld(), Answer.TooBig() -> {
+      case Answer.Accepted(),
+          Answer.BadBody(),
+          Answer.WrongWorld(),
+          Answer.TooBig(),
+          Answer.Needed _,
+          Answer.SignInLink _ -> {
         helloDue = true;
         retry(Link.Problem.NOT_A_MAP);
       }
@@ -521,7 +649,7 @@ public final class Courier implements AutoCloseable {
       case Answer.SlowDown(Duration wait) -> slowDown(wait);
       case Answer.Stop(Link.Reason why) -> stop(why);
       case Answer.Failed(Link.Problem why) -> retry(why);
-      case Answer.Welcome _ -> retry(Link.Problem.NOT_A_MAP);
+      case Answer.Welcome _, Answer.Needed _, Answer.SignInLink _ -> retry(Link.Problem.NOT_A_MAP);
     }
   }
 
@@ -631,10 +759,13 @@ public final class Courier implements AutoCloseable {
             collecting ? world : Optional.empty(),
             known.worlds(),
             features.contains("position"),
+            features.contains("sign-in"),
             outbox.chunks(),
             outbox.diskBytes(),
             sentChunks,
             sentBytes,
-            requests);
+            requests,
+            skippedLayers,
+            skippedChunks);
   }
 }

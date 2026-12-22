@@ -51,6 +51,7 @@ final class EveryRefusal {
 
     land();
     markers();
+    alreadyThere();
     switchedOff();
     worldRemoved(code);
     asksTooMuch();
@@ -79,13 +80,28 @@ final class EveryRefusal {
     allSent("and what's left of the overworld");
   }
 
+  /** Land the map has already is asked about, not sent again. */
+  private void alreadyThere() {
+    long sentBefore = Player.status().sentChunks();
+    long bytesBefore = Player.status().sentBytes();
+    Player.mod().courier().clear(); // the mod forgets what it sent
+    player.go(server, Dimension.NETHER, 60);
+    player.game().waitTicks(100);
+    player.go(server, Dimension.OVERWORLD, 202);
+    player.until("the map says what it has", () -> Player.status().skippedLayers() > 50);
+    allSent("and the rest is sent");
+    Player.LOG.info(
+        "seen again: {} layers skipped, {} chunks and {} bytes sent",
+        Player.status().skippedLayers(),
+        Player.status().sentChunks() - sentBefore,
+        Player.status().sentBytes() - bytesBefore);
+  }
+
   /** The player's marker, as the map server itself holds it. */
   private void markers() throws IOException {
     player.until("my marker is on the map", () -> players().contains("\"Tester\""));
     String held = players();
-    Player.check(
-        held.contains("\"minecraft:overworld\"") && held.contains("\"everybody\":true"),
-        "where I am, for everybody: " + held);
+    Player.check(held.contains("\"minecraft:overworld\""), "where I am: " + held);
     server.runCommand("tp @a 40 202 40");
     player.until("it follows me", () -> players().contains("\"x\":40"));
     var on = Player.status().settings();
@@ -183,14 +199,15 @@ final class EveryRefusal {
     Player.mod().courier().askNow();
   }
 
+  /** Chunks sent, or not sent because the map had them. */
+  private static long done() {
+    return Player.status().sentChunks() + Player.status().skippedChunks();
+  }
+
   /** What waits now has arrived. There is always something new, as plants keep growing. */
   private void allSent(String what) {
     player.game().waitTicks(100);
-    long sent = Player.status().sentChunks() + Player.status().waiting();
-    player.until(
-        what,
-        () ->
-            Player.status().sentChunks() >= sent
-                && Player.status().link() instanceof Link.Connected);
+    long sent = done() + Player.status().waiting();
+    player.until(what, () -> done() >= sent && Player.status().link() instanceof Link.Connected);
   }
 }

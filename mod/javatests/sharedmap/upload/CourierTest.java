@@ -4,11 +4,15 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
+import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.BooleanSupplier;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -514,5 +518,68 @@ class CourierTest {
     server.busyDeletes(1);
     courier.configure(courier.status().settings().withShareLocation(false));
     until("taken away after all", () -> server.positions().getLast().equals("DELETE"));
+  }
+
+  @Test
+  void landTheMapAlreadyHasIsNotSentAgain() throws InterruptedException {
+    server.offer("position", "have");
+    join();
+    see(100);
+    until("all sent", () -> server.chunks().size() == 100 && courier.status().waiting() == 0);
+    courier.clear(); // forgets what was sent
+    until("forgotten", () -> courier.status().diskBytes() == 0);
+    see(100);
+    until("asked", () -> courier.status().skippedLayers() == 100);
+    until("done", () -> courier.status().waiting() == 0);
+    assertEquals(100, server.chunks().size(), "none of it again");
+    for (int i = 0; i < 100; i++) {
+      courier.take(
+          new Captured(
+              Samples.WORLD, Dimension.OVERWORLD, Samples.chunk(i, 0, i < 10 ? i + 1000 : i)));
+    }
+    until("what changed is sent", () -> server.chunks().size() == 110);
+    Thread.sleep(300);
+    assertEquals(110, server.chunks().size());
+  }
+
+  @Test
+  void aMapThatCantSayIsNotAsked() throws InterruptedException {
+    join();
+    see(100);
+    until("all sent", () -> server.chunks().size() == 100 && courier.status().waiting() == 0);
+    assertEquals(0, server.haveQuestions());
+  }
+
+  @Test
+  void aSignInLinkOnlyOnTheMapsOwnAddress()
+      throws InterruptedException, ExecutionException, TimeoutException {
+    server.offer("position", "sign-in");
+    join();
+    assertEquals(
+        new SignIn.Ready(URI.create(server.address() + "/sign-in#" + "B".repeat(43))),
+        courier.signIn().get(5, TimeUnit.SECONDS));
+    for (String odd :
+        List.of(
+            "//elsewhere.example/sign-in#" + "B".repeat(43),
+            "/sign-in#" + "B".repeat(42),
+            "/sign-in#" + "B".repeat(42) + "/",
+            "/sign-in?" + "B".repeat(43))) {
+      server.signInPath(odd);
+      assertEquals(
+          new SignIn.Unavailable(SignIn.Why.FAILED),
+          courier.signIn().get(5, TimeUnit.SECONDS),
+          odd);
+    }
+  }
+
+  @Test
+  void noSignInWhereTheMapHasNone()
+      throws InterruptedException, ExecutionException, TimeoutException {
+    assertEquals(
+        new SignIn.Unavailable(SignIn.Why.NOT_CONNECTED),
+        courier.signIn().get(5, TimeUnit.SECONDS));
+    join();
+    assertEquals(
+        new SignIn.Unavailable(SignIn.Why.NOT_OFFERED), courier.signIn().get(5, TimeUnit.SECONDS));
   }
 }

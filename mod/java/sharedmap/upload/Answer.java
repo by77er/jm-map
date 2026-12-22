@@ -1,6 +1,7 @@
 package sharedmap.upload;
 
 import java.time.Duration;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import sharedmap.format.WorldCode;
@@ -28,6 +29,21 @@ sealed interface Answer {
   }
 
   record Accepted() implements Answer {}
+
+  /** A sign-in link, already checked to be on the map's own address. */
+  record SignInLink(java.net.URI link) implements Answer {
+    @Override
+    public String toString() {
+      return "SignInLink[]";
+    }
+  }
+
+  /** Of the layers asked about, these the map doesn't have yet: indexes, in order. */
+  record Needed(List<Integer> indexes) implements Answer {
+    public Needed {
+      indexes = List.copyOf(indexes);
+    }
+  }
 
   record BadBody() implements Answer {}
 

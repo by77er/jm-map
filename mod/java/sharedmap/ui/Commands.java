@@ -21,7 +21,8 @@ public final class Commands {
         ClientCommands.literal("sharedmap")
             .executes(c -> openSettings(c, mod))
             .then(ClientCommands.literal("status").executes(c -> showStatus(c, mod)))
-            .then(ClientCommands.literal("code").executes(c -> copyCode(c, mod))));
+            .then(ClientCommands.literal("code").executes(c -> copyCode(c, mod)))
+            .then(ClientCommands.literal("signin").executes(c -> signIn(c, mod))));
   }
 
   private static int openSettings(CommandContext<FabricClientCommandSource> c, SharedMapMod mod) {
@@ -33,6 +34,14 @@ public final class Commands {
 
   private static int showStatus(CommandContext<FabricClientCommandSource> c, SharedMapMod mod) {
     c.getSource().sendFeedback(StatusText.of(mod.courier().status()));
+    return DONE;
+  }
+
+  /** The link itself is shown on the game's "open this link?" screen only, never in chat. */
+  private static int signIn(CommandContext<FabricClientCommandSource> c, SharedMapMod mod) {
+    Minecraft client = c.getSource().getClient();
+    c.getSource().sendFeedback(Component.translatable("sharedmap.sign_in.asking"));
+    SignInFlow.start(client, null, mod.courier(), c.getSource()::sendFeedback);
     return DONE;
   }
 

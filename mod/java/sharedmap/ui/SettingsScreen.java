@@ -13,6 +13,7 @@ import net.minecraft.client.gui.components.MultiLineTextWidget;
 import net.minecraft.client.gui.components.OptionsList;
 import net.minecraft.client.gui.components.Tooltip;
 import net.minecraft.client.gui.layouts.LinearLayout;
+import net.minecraft.client.gui.screens.ConfirmLinkScreen;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.gui.screens.options.OptionsSubScreen;
 import net.minecraft.network.chat.CommonComponents;
@@ -51,7 +52,8 @@ public final class SettingsScreen extends OptionsSubScreen {
   private Optional<Live> live = Optional.empty();
 
   /** The widgets that show how things stand right now. */
-  private record Live(MultiLineTextWidget status, CycleButton<Boolean> share, Button clear) {}
+  private record Live(
+      MultiLineTextWidget status, CycleButton<Boolean> share, Button clear, Button signIn) {}
 
   /**
    * @param parent the screen to go back to, or null for the game
@@ -74,6 +76,8 @@ public final class SettingsScreen extends OptionsSubScreen {
     list.addBig(address());
     EditBox key = key();
     list.addSmall(key, removeKey(key));
+    Button signIn = signIn();
+    list.addSmall(signIn, openMap());
     list.addHeader(serverHeading());
     CycleButton<Boolean> share = share();
     list.addSmall(share, copyCode());
@@ -82,7 +86,7 @@ public final class SettingsScreen extends OptionsSubScreen {
     list.addHeader(
         Component.translatable("sharedmap.location.public").withStyle(ChatFormatting.GRAY));
     list.addSmall(uploadLimit(), diskLimit());
-    live = Optional.of(new Live(statusText(), share, clear));
+    live = Optional.of(new Live(statusText(), share, clear, signIn));
     tick();
   }
 
@@ -163,6 +167,51 @@ public final class SettingsScreen extends OptionsSubScreen {
             })
         .width(SMALL)
         .build();
+  }
+
+  private Button signIn() {
+    return Button.builder(
+            Component.translatable("sharedmap.sign_in"),
+            pressed -> {
+              apply();
+              pressed.setMessage(Component.translatable("sharedmap.sign_in.asking"));
+              SignInFlow.start(
+                  minecraft,
+                  this,
+                  courier,
+                  why -> {
+                    pressed.setMessage(Component.translatable("sharedmap.sign_in"));
+                    pressed.setTooltip(Tooltip.create(why));
+                  });
+            })
+        .width(SMALL)
+        .tooltip(tooltip("sharedmap.sign_in.why"))
+        .build();
+  }
+
+  /** The map itself, as anyone sees it. */
+  private Button openMap() {
+    var b =
+        Button.builder(
+                Component.translatable("sharedmap.open_map"),
+                _ ->
+                    settings
+                        .parsedAddress()
+                        .ifPresent(a ->
+                            minecraft.gui.setScreen(
+                                new ConfirmLinkScreen(
+                                    yes -> {
+                                      if (yes) {
+                                        Browser.open(a.uri());
+                                      }
+                                      minecraft.gui.setScreen(this);
+                                    },
+                                    a.uri(),
+                                    true))))
+            .width(SMALL)
+            .build();
+    b.active = settings.parsedAddress().isPresent();
+    return b;
   }
 
   private CycleButton<Boolean> share() {
@@ -276,6 +325,7 @@ public final class SettingsScreen extends OptionsSubScreen {
       l.clear.setMessage(
           Component.translatable("sharedmap.clear", StatusText.megabytes(now.diskBytes())));
       l.clear.active = now.diskBytes() > 0 || now.waiting() > 0;
+      l.signIn.active = now.signIn();
     });
     repositionElements();
   }

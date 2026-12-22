@@ -10,6 +10,9 @@ sealed interface Message {
   /** Where the player is now. */
   record Position(Spot spot) implements Message {}
 
+  /** The player wants a sign-in link. */
+  record AskSignIn(java.util.concurrent.CompletableFuture<SignIn> answer) implements Message {}
+
   record Configure(Settings settings) implements Message {}
 
   /** The player came into a world, or left it; empty where nothing may be recorded. */

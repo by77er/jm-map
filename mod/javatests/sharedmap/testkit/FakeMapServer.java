@@ -8,16 +8,24 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import sharedmap.format.Body;
 import sharedmap.format.Chunk;
 import sharedmap.format.Dimension;
+import sharedmap.format.Layer;
+import sharedmap.format.Part;
 import sharedmap.format.WorldCode;
 
 /** A map server on 127.0.0.1 only. It checks every body as strictly as the protocol says. */
@@ -34,6 +42,10 @@ public final class FakeMapServer implements AutoCloseable {
   private final List<Integer> batches = new CopyOnWriteArrayList<>();
   private final List<String> problems = new CopyOnWriteArrayList<>();
   private final List<String> positions = new CopyOnWriteArrayList<>();
+  private final Map<String, String> held = new ConcurrentHashMap<>();
+  private final AtomicInteger haveQuestions = new AtomicInteger();
+  private final AtomicInteger skipped = new AtomicInteger();
+  private volatile String signInPath = "/sign-in#" + "B".repeat(43);
   private final AtomicInteger busyDeletes = new AtomicInteger();
   private final AtomicInteger requests = new AtomicInteger();
   private volatile List<String> features = List.of("position");
@@ -164,6 +176,9 @@ public final class FakeMapServer implements AutoCloseable {
       case "/api/contribute/v1/hello" -> answer(x, 200, hello());
       case "/api/contribute/v1/chunks" -> receive(x, body);
       case "/api/contribute/v1/position" -> position(x, body);
+      case "/api/contribute/v1/have" -> have(x, body);
+      case "/api/contribute/v1/sign-in" ->
+          answer(x, 200, "{\"path\":\"" + signInPath + "\",\"seconds\":300}");
       default -> {
         problems.add("unexpected path " + x.getRequestURI().getPath());
         refuse(x, 404, "");
@@ -213,9 +228,78 @@ public final class FakeMapServer implements AutoCloseable {
     }
     for (Chunk c : body.chunks()) {
       chunks.add(new Got(world.get(), body.dimension(), c));
+      for (Layer l : c.layers()) {
+        held.put(
+            place(body.dimension().id(), c.cx(), c.cz(), l.part()),
+            HexFormat.of().toHexDigits(l.fingerprint()));
+      }
     }
     batches.add(body.chunks().size());
     answer(x, 200, "{\"accepted\":" + body.chunks().size() + "}");
+  }
+
+  private static String place(String dimension, int cx, int cz, Part part) {
+    int kind = part instanceof Part.Cave ? 1 : 0;
+    int slice = part instanceof Part.Cave(int s) ? s : 0;
+    return place(dimension, cx, cz, kind, slice);
+  }
+
+  private static String place(String dimension, int cx, int cz, int kind, int slice) {
+    return dimension + " " + cx + " " + cz + " " + kind + " " + slice;
+  }
+
+  private static final Pattern DIMENSION = Pattern.compile("\"dimension\":\"([a-z0-9_:/.-]+)\"");
+  private static final Pattern ASKED =
+      Pattern.compile("\\[(-?\\d+),(-?\\d+),([01]),(-?\\d+),\"([0-9a-f]{16})\"\\]");
+
+  /** Says which layers it doesn't have exactly like that, as the real map server does. */
+  private void have(HttpExchange x, byte[] body) throws IOException {
+    haveQuestions.incrementAndGet();
+    var text = new String(body, StandardCharsets.UTF_8);
+    Matcher d = DIMENSION.matcher(text);
+    if (!d.find()) {
+      problems.add("a question without a dimension");
+      refuse(x, 400, "bad_body");
+      return;
+    }
+    List<Integer> need = new ArrayList<>();
+    Matcher m = ASKED.matcher(text);
+    int i = 0;
+    for (; m.find(); i++) {
+      String at =
+          place(
+              d.group(1),
+              Integer.parseInt(m.group(1)),
+              Integer.parseInt(m.group(2)),
+              Integer.parseInt(m.group(3)),
+              Integer.parseInt(m.group(4)));
+      if (m.group(5).equals(held.get(at))) {
+        skipped.incrementAndGet();
+      } else {
+        need.add(i);
+      }
+    }
+    if (i > 1024) {
+      problems.add("asked about " + i + " layers");
+    }
+    answer(
+        x,
+        200,
+        "{\"need\":[" + need.stream().map(String::valueOf).collect(Collectors.joining(",")) + "]}");
+  }
+
+  /** What it answers when asked for a sign-in link. */
+  public void signInPath(String path) {
+    signInPath = path;
+  }
+
+  /** How often it was asked what it has, and how many layers it had. */
+  public int haveQuestions() {
+    return haveQuestions.get();
+  }
+
+  public int skipped() {
+    return skipped.get();
   }
 
   private void position(HttpExchange x, byte[] body) throws IOException {

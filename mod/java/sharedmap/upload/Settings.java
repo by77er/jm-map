@@ -33,7 +33,7 @@ public record Settings(
     uploadLimitKb = Math.max(0, uploadLimitKb);
   }
 
-  Optional<ServerAddress> parsedAddress() {
+  public Optional<ServerAddress> parsedAddress() {
     return ServerAddress.parse(address);
   }
 
