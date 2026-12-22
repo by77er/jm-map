@@ -97,3 +97,6 @@ rattle_binary(
     ],
     deps = ["@rattle//library/std"],
 )
+
+# The front end (front/) reads the map's JSON answers with the same reader.
+exports_files(["src/json.rt"], visibility = ["//front:__pkg__"])

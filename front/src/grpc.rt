@@ -1,0 +1,532 @@
+//! gRPC for the mod's uploads (proto/shared_map.proto). Each message is turned into the request that
+//! the map server's upload API takes today, which it then checks and answers as it always has: the
+//! keys, the list of servers, the limits and the land all stay the map server's. So the two ways in
+//! can't differ in what they let through.
+//!
+//!   Hello    GET    /api/contribute/v1/hello
+//!   SignIn   POST   /api/contribute/v1/sign-in
+//!   Share, a stream of:
+//!     Chunks    POST   /api/contribute/v1/chunks     its body as it is: the gzip of the SMC1 body
+//!     Have      POST   /api/contribute/v1/have       as JSON
+//!     Position  POST   /api/contribute/v1/position   as JSON
+//!     Gone      DELETE /api/contribute/v1/position
+//!     Ping      nothing; it only keeps the stream from going quiet
+//!
+//! Chunks and Have get an Ack each, in turn, one at a time; positions never wait behind them, and
+//! when one is still on its way, only the newest after it is sent. A refusal of the whole stream
+//! (a key that doesn't work, a server that isn't on the list, uploads off) ends it with a status and
+//! the trailer `sharedmap-error`, which holds the JSON API's code for it.
+
+use crate::json::{self, Value};
+use crate::{Answered, Front, STEP_TIME, Spot, ask_map, is_clean, ms, read_answer, read_tcp};
+use protobuf::message::Message as _;
+use protobuf::service::{Closed, Replies, Requests};
+use rattle_async::Handle;
+use rattle_async::time::timeout;
+use rattle_grpc::{Call, Code, Limits, Status, answer_with};
+use rattle_h2::{Body, Request, Response};
+use rattle_service::{Clock, Service};
+use shared_map_proto::{
+    Ack, Ack_Answer, Contribute, Done, HelloReply, HelloRequest, Needed, Refused, Refused_Why, Server, SignInReply,
+    SignInRequest, Upload, Upload_What, serve_contribute,
+};
+use std::boxed::Box;
+use std::future::{Future, poll_fn};
+use std::string::String;
+use std::sync::Arc;
+use std::task::Poll;
+use std::time::Duration;
+use std::vec::Vec;
+use std::format;
+
+/// The version of the protocol that this speaks; the JSON API is 1.
+const PROTOCOL: u32 = 2;
+/// Chunks and Have that the mod may send before their Acks.
+const IN_FLIGHT: u32 = 4;
+/// Chunks and Have waiting for their turn, past which a stream is ended: a mod that keeps to
+/// IN_FLIGHT never comes near it.
+const MOST_WAITING: usize = 16;
+/// How long a Share stream may be quiet: the mod sends a Ping after 30 s of silence.
+const QUIET: u64 = 120;
+/// How long Hello and SignIn may take.
+const ONE_CALL: u64 = 10;
+/// How long a Share stream may last in all: as long as a player stays on a server.
+const STREAM: u64 = 7 * 24 * 3600;
+/// The longest answer from the map server that is read.
+const MOST_ANSWER: usize = 64 * 1024;
+
+/// Whether a request is a gRPC call.
+pub fn is_grpc(request: &Request) -> bool {
+    match request.get(b"content-type") {
+        Some(kind) => kind == b"application/grpc" || kind.starts_with(b"application/grpc+") || kind.starts_with(b"application/grpc;"),
+        None => false,
+    }
+}
+
+#[derive(Clone, Drop)]
+struct Sleeper(Handle);
+
+impl Clock for Sleeper {
+    fn sleep(&self, duration: Duration) -> impl Future<Output = ()> + Drop + Send {
+        self.0.sleep(duration)
+    }
+}
+
+/// Runs one gRPC call to its end.
+#[partial]
+#[unconfined]
+pub async fn call(front: Arc<Front>, spot: Spot, request: Request, body: Body, response: Response) {
+    let share = request.get(b":path") == Some(b"/sharedmap.v1.Contribute/Share");
+    let limits = if share {
+        Limits { time: Duration::from_secs(STREAM), between: Some(Duration::from_secs(QUIET)), ..Limits::new() }
+    } else {
+        Limits { time: Duration::from_secs(ONE_CALL), ..Limits::new() }
+    };
+    let service = Grpc { front: front.clone(), spot };
+    let clock = Sleeper(front.handle.clone());
+    answer_with(&service, &clock, limits, front.stop.stopped(), request, body, response).await;
+}
+
+#[derive(Drop)]
+struct Grpc {
+    front: Arc<Front>,
+    spot: Spot,
+}
+
+impl Service<Arc<Call>> for Grpc {
+    type Response = ();
+    type Error = Status;
+
+    #[partial]
+    #[unconfined]
+    fn call(&self, call: Arc<Call>) -> impl Future<Output = Result<(), Status>> + Drop + Send {
+        async move {
+            match serve_contribute(self, call.path(), &*call).await {
+                Some(result) => result,
+                None => Err(Status::new(Code::Unimplemented, "there is no such method")),
+            }
+        }
+    }
+}
+
+/// Who asks, as the call's metadata says: what goes on to the map server.
+#[derive(Clone, Drop)]
+struct Asker {
+    front: Arc<Front>,
+    spot: Spot,
+    authorization: Option<Vec<u8>>,
+    world: Option<Vec<u8>>,
+    agent: Option<Vec<u8>>,
+}
+
+impl Asker {
+    #[partial]
+    #[unconfined]
+    fn of(grpc: &Grpc, call: &Call) -> Asker {
+        let clean = |name: &[u8]| call.metadata().get(name).filter(|v| is_clean(v) && v.len() <= 512);
+        Asker {
+            front: grpc.front.clone(),
+            spot: grpc.spot,
+            authorization: clean(b"authorization"),
+            world: clean(b"x-world"),
+            agent: clean(b"user-agent"),
+        }
+    }
+}
+
+/// What the map server answered.
+#[derive(Drop)]
+struct Got {
+    status: u16,
+    body: Vec<u8>,
+    /// Retry-After, in milliseconds.
+    wait: u32,
+}
+
+impl Got {
+    #[partial]
+    #[unconfined]
+    fn json(&self) -> Option<Value> {
+        json::parse_whole(&self.body)
+    }
+
+    /// The code and the message of a refusal, as the JSON API gives them.
+    #[partial]
+    #[unconfined]
+    fn refusal(&self) -> (String, String) {
+        let value = self.json();
+        let text = |name: &str| value.as_ref().and_then(|v| v.get(name)).and_then(|v| v.text()).map(String::from);
+        (text("error").unwrap_or(String::new()), text("message").unwrap_or(String::new()))
+    }
+}
+
+#[partial]
+#[unconfined]
+fn header(head: &mut Vec<u8>, name: &[u8], value: &[u8]) {
+    head.extend_from_slice(b"\r\n");
+    head.extend_from_slice(name);
+    head.extend_from_slice(b": ");
+    head.extend_from_slice(value);
+}
+
+/// Asks the map server's upload API, and reads its whole answer. None if it couldn't be asked, or
+/// its answer couldn't be read.
+#[partial]
+#[unconfined]
+async fn ask(asker: &Asker, method: &[u8], path: &[u8], kind: Option<&[u8]>, gzip: bool, body: &[u8]) -> Option<Got> {
+    let mut head = Vec::new();
+    head.extend_from_slice(method);
+    head.extend_from_slice(b" /api/contribute/v1/");
+    head.extend_from_slice(path);
+    head.extend_from_slice(b" HTTP/1.1");
+    header(&mut head, b"host", b"map");
+    if let Some(a) = &asker.authorization {
+        header(&mut head, b"authorization", a);
+    }
+    if let Some(w) = &asker.world {
+        header(&mut head, b"x-world", w);
+    }
+    if let Some(a) = &asker.agent {
+        header(&mut head, b"user-agent", a);
+    }
+    if let Some(kind) = kind {
+        header(&mut head, b"content-type", kind);
+    }
+    if gzip {
+        header(&mut head, b"content-encoding", b"gzip");
+    }
+    if method != b"GET" {
+        header(&mut head, b"content-length", format!("{}", body.len()).as_bytes());
+    }
+    header(&mut head, b"x-peer", &asker.spot.hex());
+    header(&mut head, b"connection", b"close");
+    head.extend_from_slice(b"\r\n\r\n");
+    head.extend_from_slice(body);
+    let front = &asker.front;
+    let mut map = ask_map(front, &head).await?;
+    let answered: Answered = timeout(&front.handle, ms(STEP_TIME), read_answer(&mut map)).await.ok()??;
+    let status = std::str::from_utf8(&answered.status).ok()?.parse::<u16>().ok()?;
+    let wait = answered
+        .get(b"retry-after")
+        .and_then(|v| std::str::from_utf8(v).ok())
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .map(|s| s.saturating_mul(1000))
+        .unwrap_or(0);
+    let length = if status == 204 { 0 } else { answered.length()? };
+    if length > MOST_ANSWER {
+        return None;
+    }
+    let mut body = answered.rest;
+    let mut buffer = [0u8; 16384];
+    while body.len() < length {
+        let n = timeout(&front.handle, ms(STEP_TIME), read_tcp(&mut map, &mut buffer)).await.ok()?.ok()?;
+        if n == 0 {
+            return None;
+        }
+        body.extend_from_slice(buffer.get(..n)?);
+    }
+    body.truncate(length);
+    Some(Got { status, body, wait })
+}
+
+/// A refusal of the whole call: its status, and the JSON API's code for it in `sharedmap-error`.
+#[partial]
+#[unconfined]
+fn ending(code: Code, error: &str, message: &str, wait: u32) -> Status {
+    let mut status = Status::new(code, message);
+    if !error.is_empty() && error.bytes().all(|c| c.is_ascii_lowercase() || c == b'_') {
+        let _ = status.trailers.add(b"sharedmap-error", error.as_bytes());
+    }
+    if wait > 0 {
+        let _ = status.trailers.add(b"retry-after-ms", format!("{}", wait).as_bytes());
+    }
+    status
+}
+
+/// The status that ends a call after this answer, if it does: for a single call, every answer but
+/// success; for a message in a stream, those that are about the stream rather than the message.
+#[partial]
+#[unconfined]
+fn ends(got: &Option<Got>, single: bool) -> Option<Status> {
+    let Some(got) = got else {
+        return Some(Status::new(Code::Unavailable, "the map isn't answering"));
+    };
+    let (error, message) = got.refusal();
+    let code = match got.status {
+        200..=299 => return None,
+        401 => Code::Unauthenticated,
+        403 => Code::PermissionDenied,
+        404 | 426 => Code::FailedPrecondition,
+        429 if single => Code::ResourceExhausted,
+        400 | 405 | 411 if single => Code::InvalidArgument,
+        413 if single => Code::InvalidArgument,
+        507 if single => Code::ResourceExhausted,
+        400 | 405 | 411 | 413 | 429 | 507 => return None,
+        _ => Code::Unavailable,
+    };
+    Some(ending(code, &error, &message, got.wait))
+}
+
+impl Contribute<Call, Status> for Grpc {
+    #[partial]
+    #[unconfined]
+    fn hello(&self, call: &Call, _request: HelloRequest) -> impl Future<Output = Result<HelloReply, Status>> + Drop + Send {
+        let asker = Asker::of(self, call);
+        async move {
+            let got = ask(&asker, b"GET", b"hello", None, false, b"").await;
+            if let Some(status) = ends(&got, true) {
+                return Err(status);
+            }
+            let Some(value) = got.as_ref().and_then(|g| g.json()) else {
+                return Err(Status::new(Code::Unavailable, "the map's answer can't be read"));
+            };
+            let text = |v: Option<&Value>| v.and_then(|v| v.text()).map(String::from).unwrap_or(String::new());
+            let number = |name: &str| value.get(name).and_then(|v| v.num()).and_then(|n| u32::try_from(n).ok()).unwrap_or(0);
+            let mut reply = HelloReply::new();
+            reply.protocol = PROTOCOL;
+            reply.map = text(value.get("map"));
+            reply.friend = text(value.get("name"));
+            if let Some(Value::Arr(servers)) = value.get("worlds") {
+                for s in servers.iter() {
+                    let mut server = Server::new();
+                    server.code = text(s.get("code"));
+                    server.name = text(s.get("name"));
+                    reply.servers.push(server);
+                }
+            }
+            if let Some(Value::Arr(features)) = value.get("features") {
+                for f in features.iter() {
+                    if let Some(f) = f.text() {
+                        reply.features.push(String::from(f));
+                    }
+                }
+            }
+            reply.max_chunks = number("maxChunks");
+            reply.max_body = number("maxBody");
+            reply.max_in_flight = IN_FLIGHT;
+            Ok(reply)
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    fn sign_in(&self, call: &Call, _request: SignInRequest) -> impl Future<Output = Result<SignInReply, Status>> + Drop + Send {
+        let asker = Asker::of(self, call);
+        async move {
+            let got = ask(&asker, b"POST", b"sign-in", None, false, b"").await;
+            if let Some(status) = ends(&got, true) {
+                return Err(status);
+            }
+            let Some(value) = got.as_ref().and_then(|g| g.json()) else {
+                return Err(Status::new(Code::Unavailable, "the map's answer can't be read"));
+            };
+            let mut reply = SignInReply::new();
+            reply.path = value.get("path").and_then(|v| v.text()).map(String::from).unwrap_or(String::new());
+            reply.seconds = value.get("seconds").and_then(|v| v.num()).and_then(|n| u32::try_from(n).ok()).unwrap_or(0);
+            Ok(reply)
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    fn share<'a>(
+        &self,
+        call: &'a Call,
+        requests: Requests<'a, Call, Upload>,
+        replies: Replies<'a, Call, Ack>,
+    ) -> impl Future<Output = Result<(), Status>> + Drop + Send
+    where
+        Call: 'a,
+    {
+        let asker = Asker::of(self, call);
+        share(asker, requests, replies)
+    }
+}
+
+/// What happened next on a stream.
+#[derive(Drop)]
+enum Event<'a> {
+    Message(Requests<'a, Call, Upload>, Result<Option<Upload>, Closed>),
+    Answered(Result<Ack, Status>),
+    Placed(Option<Status>),
+}
+
+/// The stream's next message, with the stream given back, so that waiting for it borrows nothing.
+#[partial]
+#[unconfined]
+async fn next_of<'a>(mut requests: Requests<'a, Call, Upload>) -> (Requests<'a, Call, Upload>, Result<Option<Upload>, Closed>) {
+    let out = requests.next().await;
+    (requests, out)
+}
+
+#[partial]
+#[unconfined]
+async fn share<'a>(asker: Asker, requests: Requests<'a, Call, Upload>, mut replies: Replies<'a, Call, Ack>) -> Result<(), Status> {
+    let mut waiting: Vec<(u64, Upload_What)> = Vec::new();
+    let mut doing = None;
+    let mut placing = None;
+    let mut place_next: Option<Upload_What> = None;
+    let mut next = Some(Box::pin(next_of(requests)));
+    loop {
+        if doing.is_none() && !waiting.is_empty() {
+            let (seq, what) = waiting.remove(0);
+            doing = Some(Box::pin(land(asker.clone(), seq, what)));
+        }
+        if placing.is_none() {
+            if let Some(what) = place_next.take() {
+                placing = Some(Box::pin(place(asker.clone(), what)));
+            }
+        }
+        if next.is_none() && doing.is_none() && placing.is_none() {
+            return Ok(());
+        }
+        let event = poll_fn(|context| {
+            if let Some(work) = doing.as_mut() {
+                if let Poll::Ready(out) = work.as_mut().poll(context) {
+                    return Poll::Ready(Event::Answered(out));
+                }
+            }
+            if let Some(work) = placing.as_mut() {
+                if let Poll::Ready(out) = work.as_mut().poll(context) {
+                    return Poll::Ready(Event::Placed(out));
+                }
+            }
+            if let Some(work) = next.as_mut() {
+                if let Poll::Ready((requests, out)) = work.as_mut().poll(context) {
+                    return Poll::Ready(Event::Message(requests, out));
+                }
+            }
+            Poll::Pending
+        })
+        .await;
+        match event {
+            Event::Answered(out) => {
+                doing = None;
+                replies.send(&out?).await?;
+            }
+            Event::Placed(out) => {
+                placing = None;
+                if let Some(status) = out {
+                    return Err(status);
+                }
+            }
+            Event::Message(requests, out) => {
+                next = None;
+                let Some(upload) = out? else {
+                    continue;
+                };
+                match upload.what {
+                    Some(what @ (Upload_What::Chunks(_) | Upload_What::Have(_))) => {
+                        if waiting.len() >= MOST_WAITING {
+                            return Err(Status::new(Code::ResourceExhausted, "too many Chunks and Have without their Acks"));
+                        }
+                        waiting.push((upload.seq, what));
+                    }
+                    Some(what @ (Upload_What::Position(_) | Upload_What::Gone(_))) => place_next = Some(what),
+                    _ => {}
+                }
+                next = Some(Box::pin(next_of(requests)));
+            }
+        }
+    }
+}
+
+#[partial]
+#[unconfined]
+fn refused(seq: u64, why: Refused_Why, got: &Got) -> Ack {
+    let mut refused = Refused::new();
+    refused.why = why.number();
+    refused.message = got.refusal().1;
+    refused.retry_after_ms = got.wait;
+    let mut ack = Ack::new();
+    ack.seq = seq;
+    ack.answer = Some(Ack_Answer::Refused(refused));
+    ack
+}
+
+/// Sends Chunks or Have on, and says what the Ack is, or the status that ends the stream.
+#[partial]
+#[unconfined]
+async fn land(asker: Asker, seq: u64, what: Upload_What) -> Result<Ack, Status> {
+    let got = match &what {
+        Upload_What::Chunks(chunks) => {
+            if !chunks.body.starts_with(&[0x1f, 0x8b]) {
+                let mut refused = Refused::new();
+                refused.why = Refused_Why::BAD_BODY.number();
+                refused.message = String::from("Chunks.body is the gzip of the SMC1 body.");
+                let mut ack = Ack::new();
+                ack.seq = seq;
+                ack.answer = Some(Ack_Answer::Refused(refused));
+                return Ok(ack);
+            }
+            ask(&asker, b"POST", b"chunks", Some(b"application/octet-stream"), true, &chunks.body).await
+        }
+        Upload_What::Have(have) => {
+            let mut body = Vec::new();
+            json::raw(&mut body, "{\"dimension\":");
+            json::quote(&mut body, &have.dimension);
+            json::raw(&mut body, ",\"layers\":[");
+            for (i, l) in have.layers.iter().enumerate() {
+                json::raw(&mut body, if i == 0 { "[" } else { ",[" });
+                json::raw(&mut body, &format!("{},{},{},{},\"{:016x}\"]", l.cx, l.cz, l.kind, l.slice, l.hash));
+            }
+            json::raw(&mut body, "]}");
+            ask(&asker, b"POST", b"have", Some(b"application/json"), false, &body).await
+        }
+        _ => None,
+    };
+    if let Some(status) = ends(&got, false) {
+        return Err(status);
+    }
+    let Some(got) = got else {
+        return Err(Status::new(Code::Unavailable, "the map isn't answering"));
+    };
+    let why = match got.status {
+        400 | 405 | 411 => Some(Refused_Why::BAD_BODY),
+        413 => Some(Refused_Why::TOO_BIG),
+        429 => Some(Refused_Why::SLOW_DOWN),
+        507 => Some(Refused_Why::FULL),
+        _ => None,
+    };
+    if let Some(why) = why {
+        return Ok(refused(seq, why, &got));
+    }
+    let mut ack = Ack::new();
+    ack.seq = seq;
+    ack.answer = Some(match &what {
+        Upload_What::Have(_) => {
+            let mut needed = Needed::new();
+            if let Some(Value::Arr(need)) = got.json().as_ref().and_then(|v| v.get("need")) {
+                for n in need.iter() {
+                    if let Some(n) = n.num().and_then(|n| u32::try_from(n).ok()) {
+                        needed.index.push(n);
+                    }
+                }
+            }
+            Ack_Answer::Needed(needed)
+        }
+        _ => Ack_Answer::Done(Done::new()),
+    });
+    Ok(ack)
+}
+
+/// Sends a position or Gone on. Only a refusal of the whole stream comes back from it.
+#[partial]
+#[unconfined]
+async fn place(asker: Asker, what: Upload_What) -> Option<Status> {
+    let got = match &what {
+        Upload_What::Position(p) => {
+            let mut body = Vec::new();
+            json::raw(&mut body, "{\"dimension\":");
+            json::quote(&mut body, &p.dimension);
+            json::raw(&mut body, &format!(",\"x\":{},\"y\":{},\"z\":{},\"yaw\":{}}}", p.x, p.y, p.z, p.yaw));
+            ask(&asker, b"POST", b"position", Some(b"application/json"), false, &body).await
+        }
+        _ => ask(&asker, b"DELETE", b"position", None, false, b"").await,
+    };
+    match ends(&got, false) {
+        // A position that didn't get through is overtaken by the next one.
+        Some(status) if status.code == Code::Unavailable => None,
+        out => out,
+    }
+}

@@ -1,0 +1,140 @@
+// From shared-map.proto in the mod's design (map-mod, ceff852), with Chunks as the map serves it: keep the two the same.
+// The Shared Map upload protocol over gRPC: a draft, not built yet.
+// PROTOCOL.md describes the JSON and binary API that runs today; it stays until both sides speak this.
+// GRPC-DESIGN.md says why it looks like this, and what Cloudflare does to it.
+
+syntax = "proto3";
+
+package sharedmap.v1;
+
+option java_package = "sharedmap.grpc";
+option java_multiple_files = true;
+option optimize_for = LITE_RUNTIME;
+
+// Every call carries this metadata:
+//   authorization: Bearer <key>        the friend's key, as today
+//   x-world: <64 hex digits>           the server or Realm, for Share and SignIn
+//   user-agent: sharedmap/<version>    gRPC adds its own part after it
+service Contribute {
+  // Who the map is, which servers it takes, and what it can do. Asked on joining, and again after
+  // a refusal that says so. Like GET /hello.
+  rpc Hello(HelloRequest) returns (HelloReply);
+
+  // One stream for as long as the player is on a server: land, the marker, and questions about
+  // what the map has. The map answers each Chunks and Have with an Ack of the same seq; positions,
+  // Gone and Ping get no answer, so they never wait behind land. When the player
+  // leaves or switches servers, the mod ends the stream, and a new server gets a new one.
+  rpc Share(stream Upload) returns (stream Ack);
+
+  // A one-time link that signs the player in on the map's page. Like POST /sign-in.
+  rpc SignIn(SignInRequest) returns (SignInReply);
+}
+
+message HelloRequest {
+  uint32 protocol = 1; // the newest version the mod speaks: 2 for this one; the JSON API is 1
+}
+
+message HelloReply {
+  uint32 protocol = 1;
+  string map = 2; // the map's name
+  string friend = 3; // whose key this is
+  repeated Server servers = 4; // the servers and Realms it takes
+  repeated string features = 5; // "position", "have", "sign-in", …
+  uint32 max_chunks = 6; // in one Chunks message
+  uint32 max_body = 7; // bytes of one Chunks body, unpacked; under gRPC's usual 4 MiB message limit
+  uint32 max_in_flight = 8; // Chunks and Have the mod may send before their Acks come
+}
+
+message Server {
+  string code = 1; // 64 hex digits
+  string name = 2;
+}
+
+message Upload {
+  // For Chunks and Have only: counts up in each stream, and the Ack with the same seq answers it.
+  // Gaps are fine. Positions, Gone and Ping leave it 0 and get no Ack.
+  uint64 seq = 1;
+  oneof what {
+    Chunks chunks = 2;
+    Position position = 3;
+    Gone gone = 4;
+    Have have = 5;
+    Ping ping = 6;
+  }
+}
+
+// Land, exactly as /chunks carries it today: the gzip of the SMC1 body, made by the mod. gRPC's own
+// compression isn't used: messages go with no grpc-encoding, which the map's gRPC library requires.
+message Chunks {
+  bytes body = 1;
+}
+
+// Where the player is. Also tells the map that they're still there: every 3 s while they move,
+// every 10 s while they don't. The marker goes 20 s after the last one, or at once on Gone.
+message Position {
+  string dimension = 1; // "minecraft:overworld"
+  sint32 x = 2;
+  sint32 y = 3;
+  sint32 z = 4;
+  uint32 yaw = 5; // whole degrees 0 to 359, 0 south, 90 west
+}
+
+// Take the marker away now: sharing switched off, or the player is leaving.
+message Gone {}
+
+// Which of these layers doesn't the map have exactly like this? Like POST /have.
+message Have {
+  string dimension = 1;
+  repeated LayerRef layers = 2; // at most 1024, in at most 16 regions and kinds
+}
+
+message LayerRef {
+  sint32 cx = 1;
+  sint32 cz = 2;
+  uint32 kind = 3; // 0 surface, 1 cave
+  sint32 slice = 4;
+  fixed64 hash = 5; // first 8 bytes of SHA-256 of the layer, big-endian, as /have's 16 hex digits
+}
+
+// Nothing else to say. Sent after 30 s of silence, so that neither a router in between nor the map's
+// own limit on silence (120 s, rattle-grpc's Limits::between) ends the stream of a player who is idle.
+// Only needed while sharing the location is off; positions keep it busy otherwise.
+message Ping {}
+
+message Ack {
+  uint64 seq = 1;
+  oneof answer {
+    Done done = 2;
+    Needed needed = 3;
+    Refused refused = 4;
+  }
+}
+
+message Done {}
+
+// The indexes, in order, of the Have's layers the map needs.
+message Needed {
+  repeated uint32 index = 1;
+}
+
+// This message wasn't taken, but the stream goes on.
+message Refused {
+  Why why = 1;
+  string message = 2; // for people, as today's "message"
+  uint32 retry_after_ms = 3; // for SLOW_DOWN: send nothing more until then
+
+  enum Why {
+    WHY_UNSPECIFIED = 0;
+    BAD_BODY = 1; // today's 400 bad_body: dropped, never sent again
+    TOO_BIG = 2; // today's 413 too_big: split and sent again
+    SLOW_DOWN = 3; // today's 429 slow_down
+    FULL = 4; // today's 507 full: the friend's space on the map is used up
+  }
+}
+
+message SignInRequest {}
+
+message SignInReply {
+  string path = 1; // "/sign-in#" and 43 base64url characters, nothing else
+  uint32 seconds = 2;
+}

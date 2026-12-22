@@ -1,19 +1,38 @@
 load("@rattle//bazel:rules.bzl", "rattle_binary")
 
+# The compiler finds a crate's modules beside its root file, so the front's sources are copied into one
+# folder with the map server's JSON reader, which grpc.rt uses on the map's answers.
+[genrule(
+    name = "copy_" + name,
+    srcs = [source],
+    outs = ["crate/" + name + ".rt"],
+    cmd = "cp $< $@",
+) for name, source in [
+    ("main", "src/main.rt"),
+    ("grpc", "src/grpc.rt"),
+    ("json", "//:src/json.rt"),
+]]
+
 # The HTTPS front end (src/main.rt): TLS, HTTP/2 and HTTP/1.1, in front of the map server, which it
 # reaches over plain HTTP on 127.0.0.1. `bazel run //front:jm_map_front`; settings come from the
-# environment.
+# environment. It also answers gRPC for the mod's uploads (src/grpc.rt).
 rattle_binary(
     name = "jm_map_front",
+    srcs = ["crate/main.rt", "crate/grpc.rt", "crate/json.rt"],
+    root = "crate/main.rt",
     foreign_stack = 1048576,
     o3 = True,
     # The libraries carry their proofs. The map server, which carries this project's, is //:jm_map.
     proved = False,
     rust_deps = [],
     deps = [
+        "//proto:shared_map_proto",
         "@rattle//library/std",
         "@rattle_async//runtime:rattle_async",
+        "@rattle_grpc//protobuf",
+        "@rattle_grpc//server:rattle_grpc",
         "@rattle_h2//server:rattle_h2",
+        "@rattle_service//service:rattle_service",
         "@rattle_tls//tls:rattle_tls",
     ],
 )

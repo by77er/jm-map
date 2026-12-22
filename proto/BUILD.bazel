@@ -1,0 +1,8 @@
+load("@rattle_grpc//codegen:defs.bzl", "rattle_proto_library")
+
+# The mod's upload protocol over gRPC, which the front end (front/) serves.
+rattle_proto_library(
+    name = "shared_map_proto",
+    srcs = ["shared_map.proto"],
+    visibility = ["//front:__pkg__"],
+)

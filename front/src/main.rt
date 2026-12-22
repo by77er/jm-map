@@ -2,6 +2,9 @@
 //! AWS-LC, by rattle-tls), then HTTP/2 (rattle-h2) or HTTP/1.1, and passes each request on to the map
 //! server (src/) over plain HTTP/1.1 on 127.0.0.1, on the map's FRONT_PORT, adding X-Peer: who asked.
 //!
+//! It also answers gRPC (content-type application/grpc) for the mod's uploads itself, and turns each
+//! message into a request to the map server's upload API: see grpc.rt.
+//!
 //! The map server's own code is proved never to panic. The libraries here aren't, so they run in
 //! this program of their own: should one fail, the map goes on, and so do its tunnel and its data.
 //!
@@ -32,6 +35,9 @@
 //! every connection is gone, or after STOP_TIME. Stop it before the map server, which it needs.
 
 #![targets("x86_64-linux")]
+
+mod grpc;
+mod json;
 
 use rattle_async::net::TcpStream;
 use rattle_async::time::timeout;
@@ -651,6 +657,11 @@ async fn h2(front: Arc<Front>, spot: Spot, stream: Stream) {
         .stop_with(&front.stop)
         .stalled(STEP_TIME, clock());
     while let Some(Ok((request, body, response))) = server.accept().await {
+        // gRPC, for the mod's uploads, is answered here, and turned into the map's own API.
+        if grpc::is_grpc(&request) {
+            let _task = front.handle.spawn(grpc::call(front.clone(), spot, request, body, response));
+            continue;
+        }
         let _task = front.handle.spawn(exchange(front.clone(), spot, request, body, response));
     }
 }

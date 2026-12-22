@@ -313,7 +313,12 @@ fn decide(dir: &Store, limits: &Limits, players: &Players, accounts: &Accounts, 
         json::int(&mut body, i64::try_from(batch::MAX_BODY).unwrap_or(0));
         json::raw(&mut body, ",\"maxChunks\":");
         json::int(&mut body, i64::try_from(batch::MAX_CHUNKS).unwrap_or(0));
-        json::raw(&mut body, ",\"features\":[\"position\",\"have\",\"sign-in\"]}");
+        // gRPC is there only through the front end, which says who asked in X-Peer.
+        json::raw(&mut body, if request.peer.is_some() {
+            ",\"features\":[\"position\",\"have\",\"sign-in\",\"grpc\"]}"
+        } else {
+            ",\"features\":[\"position\",\"have\",\"sign-in\"]}"
+        });
         return Next::Answer(Answer { status: "200 OK", wait: 0, body });
     }
     if path == b"sign-in" {

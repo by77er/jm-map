@@ -50,6 +50,22 @@ git_override(
     remote = "https://github.com/by77er/rattle-tls.git",
 )
 
+# gRPC for the mod's uploads (front/ and proto/): rattle-grpc and the service layers it uses. Only the
+# root module's overrides count, so rattle-service is pinned here too, at rattle-grpc's commit.
+bazel_dep(name = "rattle_grpc")
+git_override(
+    module_name = "rattle_grpc",
+    commit = "083a82a32c19e1a41e6e7d442bf7a83c72366cfb",
+    remote = "https://github.com/by77er/rattle-grpc.git",
+)
+
+bazel_dep(name = "rattle_service")
+git_override(
+    module_name = "rattle_service",
+    commit = "13d8ddbb924e3299cc3fb9790bf3c5f0ab6a3a0c",
+    remote = "https://github.com/by77er/rattle-service.git",
+)
+
 # Keep these in step with Rattle's MODULE.bazel.
 bazel_dep(name = "rules_rust", version = "0.74.0")
 bazel_dep(name = "rules_shell", version = "0.8.0")

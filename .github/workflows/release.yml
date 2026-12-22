@@ -49,7 +49,7 @@ jobs:
           disk-cache: ${{ github.workflow }}
           repository-cache: true
 
-      # The server's own tests. The mod (mod/, bazel/rules_fabric) is not built or tested here: its
+      # The server's own tests, gRPC's among them. The mod (mod/, bazel/rules_fabric) is not built or tested here: its
       # in-game tests start Minecraft.
       - name: Build and test
         run: |
@@ -62,6 +62,7 @@ jobs:
           python3 -m pip install --quiet --user --break-system-packages h2 hpack hyperframe
           python3 dev/http_test.py out/jm-map
           python3 dev/tls_test.py out/jm-map out/jm-map-front --quick
+          python3 dev/grpc_test.py out/jm-map out/jm-map-front
           cp play/faces.py out/faces.py
 
       # For the machine's daily advisory check: rattle-tls's own lock file and checker, at the very
