@@ -2,9 +2,11 @@ package sharedmap.game;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.util.regex.Pattern;
 import net.fabricmc.fabric.api.client.gametest.v1.context.TestDedicatedServerContext;
 import sharedmap.format.Dimension;
 import sharedmap.upload.Link;
+import sharedmap.upload.SignIn;
 
 /** The mod with the real map server: land from everywhere, and every way it can say no. */
 final class EveryRefusal {
@@ -52,6 +54,7 @@ final class EveryRefusal {
     land();
     markers();
     alreadyThere();
+    signIn();
     switchedOff();
     worldRemoved(code);
     asksTooMuch();
@@ -78,6 +81,15 @@ final class EveryRefusal {
     player.go(server, Dimension.OVERWORLD, 202);
     player.game().waitTicks(200);
     allSent("and what's left of the overworld");
+  }
+
+  /** A sign-in link from the real map server: only its form is checked, and it is never logged. */
+  private void signIn() {
+    SignIn answer = Player.mod().courier().signIn().join();
+    Player.check(
+        answer instanceof SignIn.Ready(var link)
+            && link.toString().matches(Pattern.quote(map.address()) + "/sign-in#[A-Za-z0-9_-]{43}"),
+        "a sign-in link on the map's own address");
   }
 
   /** Land the map has already is asked about, not sent again. */
