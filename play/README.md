@@ -5,17 +5,27 @@ changes, then restart the server (`stop.sh`; the runner brings it back within se
 
 ## Always on (current setup)
 
-A Windows scheduled task, **jm-map (Realm map)**, starts at sign-in and runs `always-on.sh` in a
-headless `wsl.exe` (no window):
+A Windows scheduled task, **jm-map (Realm map)**, runs `always-on.sh` in a headless `wsl.exe` (no
+window), at sign-in and again every minute if it has ended. `<checkout>` is where this repository is:
 
 ```
-conhost.exe --headless wsl.exe -d Debian -e bash -l /home/bit/Code/jm-map/play/always-on.sh
+conhost.exe --headless wsl.exe -d Debian -e bash -l <checkout>/play/always-on.sh
 ```
 
-`always-on.sh` runs `start.sh` (the server and the tunnel together) and runs it again 5 seconds
-after it stops. The map is up whenever the computer is on and signed in.
+`always-on.sh` starts the user service `jm-map`, which runs `start.sh` (the server and the tunnel
+together) and starts it again 5 seconds after it stops. It then stays, so that `wsl.exe` stays open:
+WSL stops the distribution once nothing is attached. Every hour it also runs `faces.py`.
 
-Turn it off with `Disable-ScheduledTask -TaskName 'jm-map (Realm map)'` and `stop.sh`.
+The service keeps the map apart from everything else started with `wsl.exe`. When WSL runs out of
+memory and kills one program there, it ends that whole group; the service is outside it. For a user
+service to outlive the `wsl.exe` that started it, this has to have been run once:
+
+```
+sudo loginctl enable-linger $USER
+```
+
+`stop.sh` stops the service; the task starts it again within a minute. Turn it off for good with
+`Disable-ScheduledTask -TaskName 'jm-map (Realm map)'` and then `stop.sh`.
 
 ## Only while playing (the alternative)
 
@@ -24,16 +34,17 @@ Disable the scheduled task, and have Prism run the scripts around the game
 
 | Prism setting | Command |
 | --- | --- |
-| Pre-launch command | `powershell -NoProfile -WindowStyle Hidden -Command "Start-Process wsl.exe -WindowStyle Hidden -ArgumentList '-d Debian -e bash -l /home/bit/Code/jm-map/play/start.sh'"` |
-| Post-exit command | `wsl.exe -d Debian -e bash -l /home/bit/Code/jm-map/play/stop.sh` |
+| Pre-launch command | `powershell -NoProfile -WindowStyle Hidden -Command "Start-Process wsl.exe -WindowStyle Hidden -ArgumentList '-d Debian -e bash -l <checkout>/play/always-on.sh'"` |
+| Post-exit command | `wsl.exe -d Debian -e bash -l <checkout>/play/stop.sh` |
 
-Either way, `start.sh` keeps its `wsl.exe` open while it serves, since WSL stops the
-distribution once nothing is attached. Logs go to `~/.config/jm-map/` (`play.log`,
-`server.log`, `cloudflared.log`).
+Logs go to `~/.config/jm-map/` (`play.log`, `server.log`, `cloudflared.log`) and to
+`journalctl --user -u jm-map`. Settings such as `PORT`, `DATA_DIR` and `COORDS_FILE` go in
+`~/.config/jm-map/env`.
 
 ## Who can add to the map
 
-Friends with the Fabric mod send the land they see, and the server draws it. The map shows no names.
+Friends with the Fabric mod send the land they see, and the server draws it. The page never shows
+who sent which land.
 The first time:
 
 ```

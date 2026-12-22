@@ -1,5 +1,5 @@
 #!/bin/bash
-# Ends what start.sh started: the map server and this map's tunnel. Other tunnels are left alone.
-pkill -f "^$HOME/.local/bin/jm-map\$"
-pkill -f "cloudflared tunnel --no-autoupdate run --token-file $HOME/.config/jm-map/tunnel-token"
-exit 0
+# Stops the map: the server and its tunnel. The scheduled task starts it again within a minute, unless
+# it is disabled.
+export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+systemctl --user stop "${UNIT:-jm-map}"
