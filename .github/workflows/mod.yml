@@ -79,4 +79,5 @@ jobs:
           gh release create "$tag" out/* \
             --target "$GITHUB_SHA" \
             --title "Shared Map $VERSION (mod)" \
-            --notes "The Fabric mod, version $VERSION. Check the jar against its .sha256 file."
+            --notes "The Fabric mod, version $VERSION. Check the jar against its .sha256 file." \
+            --latest

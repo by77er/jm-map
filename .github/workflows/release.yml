@@ -1,5 +1,6 @@
 # On every push to main: build, run every test, check the binary for secrets, and only then publish
-# a signed release tagged server-v<date>.<run>. It never touches AWS and holds no AWS secret.
+# a signed release tagged server-v<year>.<month><day>.<run>, never marked Latest: that is the
+# mod's. It never touches AWS and holds no AWS secret.
 name: release
 
 on:
@@ -102,7 +103,10 @@ jobs:
           MINISIGN_KEY: ${{ secrets.MINISIGN_KEY }}
         run: |
           sudo apt-get update -q && sudo apt-get install -y -q minisign
-          tag="server-v$(date -u +%Y.%m.%d).${GITHUB_RUN_NUMBER}"
+          # Valid semver, so releases sort by it: the year, then month and day as one number (1222 for
+          # 22 December, 105 for 5 January), then the run. Tags up to server-v2026.12.22.16 had the
+          # date in three parts.
+          tag="server-v$(date -u +%Y.%-m%d).${GITHUB_RUN_NUMBER}"
           echo "TAG=$tag" >> "$GITHUB_ENV"
           (cd out && sha256sum jm-map jm-map-front faces.py Cargo.lock advisories.py > SHA256SUMS)
           umask 077; printf '%s\n' "$MINISIGN_KEY" > "$RUNNER_TEMP/release.key"
@@ -115,4 +119,4 @@ jobs:
         run: |
           gh release create "$TAG" out/jm-map out/jm-map-front out/faces.py out/Cargo.lock out/advisories.py \
             out/SHA256SUMS out/SHA256SUMS.minisig \
-            --target "$GITHUB_SHA" --title "$TAG" --notes "Server built from $GITHUB_SHA."
+            --target "$GITHUB_SHA" --title "$TAG" --notes "Server built from $GITHUB_SHA." --latest=false
