@@ -11,7 +11,9 @@
 //! only when it moved. A new stream gets all markers at once.
 //!
 //! The drawers tell the map which tiles they changed, so nothing goes looking for those. One thread,
-//! here, passes that on every second. net.rt sends the events.
+//! here, passes that on every second. A tile is told of at once the first time it changes, and then at
+//! most once in SPACING: around a player who explores, tiles change every second, and every open map
+//! would fetch them again each time. net.rt sends the events.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -27,6 +29,14 @@ use crate::net::{Net, Order};
 use crate::players::{Marker, Players};
 use crate::store::Store;
 use crate::friends;
+
+/// How long a tile that was told of waits before it is told of again, in milliseconds.
+const SPACING: i64 = 30_000;
+
+/// Whether `tile` was told of less than SPACING before `now`.
+fn is_recent(told: &[(Tile, i64)], tile: &Tile, now: i64) -> bool {
+    told.iter().any(|(t, at)| t == tile && now.saturating_sub(*at) < SPACING)
+}
 
 /// When the file last changed, in milliseconds since 1970, or 0 if that can't be told.
 #[unconfined]
@@ -135,6 +145,9 @@ pub fn run(map: Map, areas: PathBuf, net: Arc<Net>, players: Arc<Players>, dir: 
     let mut markers: Vec<Marker> = Vec::new();
     let first = crate::friends::settings(&dir).shown;
     let mut pins = (first.clone(), crate::waypoints::stamp(&dir, first.as_str()));
+    // Tiles told of lately, and when; and tiles that changed again since, which wait.
+    let mut told: Vec<(Tile, i64)> = Vec::new();
+    let mut waiting: Vec<Tile> = Vec::new();
     loop {
         clock::sleep(1000);
         let news = map.take_news();
@@ -150,9 +163,24 @@ pub fn run(map: Map, areas: PathBuf, net: Arc<Net>, players: Arc<Players>, dir: 
         let mut out: Vec<u8> = Vec::new();
         // The page only asks for a tile again if this number is new to it.
         let when = clock::now();
-        for tile in news {
+        let mut due: Vec<Tile> = Vec::new();
+        let mut still: Vec<Tile> = Vec::new();
+        for tile in waiting.drain(..).chain(news.into_iter()) {
+            if due.contains(&tile) || still.contains(&tile) {
+                continue;
+            }
+            if is_recent(&told, &tile, when) {
+                still.push(tile);
+            } else {
+                due.push(tile);
+            }
+        }
+        waiting = still;
+        told.retain(|(_, at)| when.saturating_sub(*at) < SPACING);
+        for tile in due {
             let gone = map.shown_tile(&tile.0, tile.1, tile.2).is_none();
             event(&mut out, &tile, when, gone);
+            told.push((tile, when));
         }
         let server = crate::friends::settings(&dir).shown;
         let stamp = (server.clone(), crate::waypoints::stamp(&dir, server.as_str()));
