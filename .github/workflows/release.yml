@@ -20,6 +20,9 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
 
       # Rattle (anthropics/rattle), where MODULE.bazel's local_path_override expects it
       # (../ext/rattle/rattle), at the commit of the published compiler. The compiler itself is the
@@ -127,4 +130,5 @@ jobs:
         run: |
           gh release create "$TAG" out/jm-map out/jm-map-front out/faces.py out/Cargo.lock out/advisories.py \
             out/SHA256SUMS out/SHA256SUMS.minisig \
-            --target "$GITHUB_SHA" --title "$TAG" --notes "Server built from $GITHUB_SHA." --latest=false
+            --target "$GITHUB_SHA" --title "$TAG" --latest=false \
+            --notes "$(.github/notes.sh "$TAG" 'server-v*' . ':!mod'; printf '\n%s\n' "Server built from $GITHUB_SHA.")"

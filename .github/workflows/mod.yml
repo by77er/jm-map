@@ -32,6 +32,9 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
 
       # MODULE.bazel names Rattle in a folder beside this one, as it is on a developer's computer.
       - name: Rattle, at the commit this repository is built with
@@ -79,5 +82,5 @@ jobs:
           gh release create "$tag" out/* \
             --target "$GITHUB_SHA" \
             --title "Shared Map $VERSION (mod)" \
-            --notes "The Fabric mod, version $VERSION. Check the jar against its .sha256 file." \
+            --notes "$(.github/notes.sh "$tag" 'mod-v*' mod; printf '\n%s\n' "The Fabric mod, version $VERSION. Check the jar against its .sha256 file.")" \
             --latest
