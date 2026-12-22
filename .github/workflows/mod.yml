@@ -33,6 +33,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # MODULE.bazel names Rattle in a folder beside this one, as it is on a developer's computer.
+      - name: Rattle, at the commit this repository is built with
+        env:
+          RATTLE_COMMIT: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+        run: |
+          git clone --quiet --filter=blob:none https://github.com/anthropics/rattle.git ../ext/rattle
+          git -C ../ext/rattle checkout --quiet "$RATTLE_COMMIT"
+
       - name: Bazel's downloads, kept between runs
         uses: actions/cache@v4
         with:
