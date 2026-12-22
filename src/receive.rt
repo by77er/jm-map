@@ -19,6 +19,8 @@ use crate::players;
 use crate::players::Players;
 use crate::account::Accounts;
 use crate::have;
+use crate::join;
+use crate::join::Refused;
 use crate::net::{Kind, Order, Seat, Then, Upload};
 use crate::store::Store;
 use crate::uploads;
@@ -71,6 +73,8 @@ struct Asked {
     /// Each address that asked by the front end, right key or not. What comes through the tunnel
     /// seems to come from one address, so it has none.
     peers: HashMap<Vec<u8>, Bucket>,
+    /// Joins with the join code, by address.
+    joins: HashMap<Vec<u8>, Bucket>,
 }
 
 /// How many addresses are kept. Past that, all start again full, which gives no one more than a new
@@ -82,14 +86,17 @@ pub struct Limits {
     asked: Mutex<Asked>,
     arriving: Arc<AtomicUsize>,
     placing: Arc<AtomicUsize>,
+    /// Friends are written by one join at a time.
+    joining: Mutex<()>,
 }
 
 impl Limits {
     pub fn new() -> Limits {
         Limits {
-            asked: Mutex::new(Asked { keys: HashMap::new(), failed: Bucket { left: 0, filled: 0 }, peers: HashMap::new() }),
+            asked: Mutex::new(Asked { keys: HashMap::new(), failed: Bucket { left: 0, filled: 0 }, peers: HashMap::new(), joins: HashMap::new() }),
             arriving: Arc::new(AtomicUsize::new(0)),
             placing: Arc::new(AtomicUsize::new(0)),
+            joining: Mutex::new(()),
         }
     }
 
@@ -127,6 +134,21 @@ impl Limits {
         };
         let wait = bucket.take(now, 60, 250);
         asked.peers.insert(peer.to_vec(), bucket);
+        wait
+    }
+
+    /// Takes one step of a join from an address: 6 at once, then one each 10 s.
+    fn ask_join(&self, peer: &[u8], now: i64) -> Option<i64> {
+        let mut asked = self.asked.lock();
+        if asked.joins.len() >= MOST_PEERS && !asked.joins.contains_key(peer) {
+            asked.joins = HashMap::new();
+        }
+        let mut bucket = match asked.joins.get(peer) {
+            Some(&b) => b,
+            None => Bucket { left: 6, filled: now },
+        };
+        let wait = bucket.take(now, 6, 10_000);
+        asked.joins.insert(peer.to_vec(), bucket);
         wait
     }
 
@@ -185,6 +207,9 @@ pub struct Request<'a> {
     pub chunked: bool,
     /// Who asked, as the front end says (X-Peer), if it came by the front end.
     pub peer: Option<&'a [u8]>,
+    /// For a join, by the front end: "UUID NAME" as Mojang said, or that Mojang is about to be asked.
+    pub joined: Option<&'a [u8]>,
+    pub join_check: bool,
 }
 
 #[derive(Drop)]
@@ -208,7 +233,7 @@ pub fn handle(dir: &Store, limits: &Limits, players: &Players, accounts: &Accoun
         Next::Answer(answer) => send(stream, &answer, if has_body { Then::Leave } else { Then::Close }),
         // Such a small body has often come with the head.
         Next::Small(kind, friend, server, length) if start.len() == length => {
-            let answer = small(dir, players, kind, friend.as_str(), server.as_str(), request.encoding.is_some(), &start);
+            let answer = small(dir, limits, players, kind, friend.as_str(), server.as_str(), request.encoding.is_some(), &start);
             send(stream, &answer, Then::Close)
         }
         Next::Small(kind, friend, server, length) => match Seat::take(&limits.placing, MAX_PLACING) {
@@ -250,6 +275,9 @@ fn decide(dir: &Store, limits: &Limits, players: &Players, accounts: &Accounts, 
         if let Some(wait) = limits.ask_peer(peer, clock::now()) {
             return Next::Answer(refuse("429 Too Many Requests", "slow_down", "Too many requests from here. Please wait.", wait));
         }
+    }
+    if let Some(next) = join_route(limits, request) {
+        return next;
     }
     let settings = friends::settings(dir);
     let friend = match request.authorization {
@@ -390,12 +418,87 @@ fn decide(dir: &Store, limits: &Limits, players: &Players, accounts: &Accounts, 
     Next::Body(friend.id, server, length)
 }
 
+/// A join with the join code, which needs no key; None for anything else.
+#[unconfined]
+fn join_route(limits: &Limits, request: &Request) -> Option<Next> {
+    let path = request.rest.split(|&c| c == b'?').next().unwrap_or(request.rest);
+    let begin = path == b"v1/join/begin";
+    if !begin && path != b"v1/join" {
+        return None;
+    }
+    if request.method != b"POST" {
+        return Some(Next::Answer(refuse("405 Method Not Allowed", "bad_method", "Use POST here.", 0)));
+    }
+    let kind = if begin {
+        Kind::JoinBegin
+    } else if request.joined.is_some() {
+        Kind::Join
+    } else if request.join_check {
+        Kind::JoinCheck
+    } else {
+        // The front end answers this itself, as it must ask Mojang first.
+        return Some(Next::Answer(refuse("400 Bad Request", "bad_body", "Join through the map's own address.", 0)));
+    };
+    // Who Mojang said joined has been checked once already, and counted then.
+    if kind != Kind::Join {
+        if let Some(peer) = request.peer {
+            if let Some(wait) = limits.ask_join(peer, clock::now()) {
+                return Some(Next::Answer(refuse("429 Too Many Requests", "slow_down", "Too many tries to join from here. Please wait.", wait)));
+            }
+        }
+    }
+    let length = match request.length {
+        Some(l) if !request.chunked => digits(l),
+        _ => None,
+    };
+    let Some(length) = length else {
+        return Some(Next::Answer(refuse("411 Length Required", "length_required", "The body needs a Content-Length.", 0)));
+    };
+    if length > join::MAX_BODY {
+        return Some(Next::Answer(refuse("413 Content Too Large", "too_big", "The body is too large.", 0)));
+    }
+    if request.encoding.is_some() {
+        return Some(Next::Answer(refuse("400 Bad Request", "bad_body", "Send it as plain JSON.", 0)));
+    }
+    let mut joined = String::new();
+    if let Some(j) = request.joined {
+        match std::str::from_utf8(j) {
+            Ok(j) => joined.push_str(j),
+            Err(_) => return Some(Next::Answer(refuse("400 Bad Request", "bad_body", "X-Joined isn't text.", 0))),
+        }
+    }
+    Some(Next::Small(kind, joined, String::new(), length))
+}
+
+/// A join's step, as the API answers it.
+#[unconfined]
+fn joining(dir: &Store, limits: &Limits, kind: Kind, joined: &str, body: &[u8]) -> Answer {
+    let now = clock::now();
+    let done = match kind {
+        Kind::JoinBegin => join::begin(dir, body, now).map(|b| Answer { status: "200 OK", wait: 0, body: b }),
+        Kind::JoinCheck => join::check(dir, body, now).map(|b| Answer { status: "200 OK", wait: 0, body: b }),
+        _ => {
+            let _one = limits.joining.lock();
+            join::finish(dir, body, joined, now).map(|b| Answer { status: "200 OK", wait: 0, body: b })
+        }
+    };
+    match done {
+        Ok(answer) => answer,
+        Err(Refused::BadBody(why)) => refuse("400 Bad Request", "bad_body", why, 0),
+        Err(Refused::BadCode) => refuse("403 Forbidden", "bad_code", "That join code isn't this map's.", 0),
+        Err(Refused::NotJoined(why)) => refuse("403 Forbidden", "not_joined", why, 0),
+        Err(Refused::Removed) => refuse("403 Forbidden", "removed", "The map's owner took you off the map. Ask them.", 0),
+        Err(Refused::NoCode) => refuse("404 Not Found", "not_open", "This map has no join code now.", 0),
+        Err(Refused::Failed) => refuse("500 Internal Server Error", "failed", "Joining failed. Please try again.", 0),
+    }
+}
+
 /// Takes an upload whose body has come, or hasn't in time, and says whether something waits to be
 /// merged now.
 #[unconfined]
-pub fn arrive(dir: &Store, players: &Players, upload: &Upload, body: Option<Vec<u8>>, stream: TcpStream) -> (Order, bool) {
+pub fn arrive(dir: &Store, limits: &Limits, players: &Players, upload: &Upload, body: Option<Vec<u8>>, stream: TcpStream) -> (Order, bool) {
     let (answer, whole) = match body {
-        Some(body) if upload.kind != Kind::Land => (small(dir, players, upload.kind, upload.friend.as_str(), upload.server.as_str(), upload.gzip, &body), true),
+        Some(body) if upload.kind != Kind::Land => (small(dir, limits, players, upload.kind, upload.friend.as_str(), upload.server.as_str(), upload.gzip, &body), true),
         Some(body) => (store(dir, upload.friend.as_str(), upload.server.as_str(), &body), true),
         None => (refuse("503 Service Unavailable", "incomplete", "The body didn't come whole. Please send it again.", 0), false),
     };
@@ -411,9 +514,10 @@ fn welcome(dir: &Store, friend: &str) -> bool {
 
 /// Answers a small body: where a friend is, or which layers they would send.
 #[unconfined]
-fn small(dir: &Store, players: &Players, kind: Kind, friend: &str, server: &str, gzip: bool, body: &[u8]) -> Answer {
+fn small(dir: &Store, limits: &Limits, players: &Players, kind: Kind, friend: &str, server: &str, gzip: bool, body: &[u8]) -> Answer {
     match kind {
         Kind::Have => ask_have(dir, friend, server, gzip, body),
+        Kind::JoinBegin | Kind::JoinCheck | Kind::Join => joining(dir, limits, kind, friend, body),
         _ => place(dir, players, friend, server, body),
     }
 }

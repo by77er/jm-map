@@ -26,7 +26,7 @@ use rattle_async::time::timeout;
 use rattle_grpc::{Call, Code, Limits, Status, answer_with};
 use rattle_h2::{Body, Request, Response};
 use rattle_service::{Clock, Service};
-use shared_map_proto::{
+use shared_map_proto::{BeginJoinReply, BeginJoinRequest, JoinReply, JoinRequest, 
     Ack, Ack_Answer, Contribute, Done, HelloReply, HelloRequest, Needed, Refused, Refused_Why, Server, SignInReply,
     SignInRequest, Upload, Upload_What, serve_contribute,
 };
@@ -50,6 +50,8 @@ const MOST_WAITING: usize = 16;
 const QUIET: u64 = 120;
 /// How long Hello and SignIn may take.
 const ONE_CALL: u64 = 10;
+/// Join's limit, in seconds.
+const JOIN_CALL: u64 = 25;
 /// How long a Share stream may last in all: as long as a player stays on a server.
 const STREAM: u64 = 7 * 24 * 3600;
 /// The longest answer from the map server that is read.
@@ -79,6 +81,9 @@ pub async fn call(front: Arc<Front>, spot: Spot, request: Request, body: Body, r
     let share = request.get(b":path") == Some(b"/sharedmap.v1.Contribute/Share");
     let limits = if share {
         Limits { time: Duration::from_secs(STREAM), between: Some(Duration::from_secs(QUIET)), ..Limits::new() }
+    } else if request.get(b":path") == Some(b"/sharedmap.v1.Contribute/Join") {
+        // The map, then Mojang, then the map again.
+        Limits { time: Duration::from_secs(JOIN_CALL), ..Limits::new() }
     } else {
         Limits { time: Duration::from_secs(ONE_CALL), ..Limits::new() }
     };
@@ -111,12 +116,12 @@ impl Service<Arc<Call>> for Grpc {
 
 /// Who asks, as the call's metadata says: what goes on to the map server.
 #[derive(Clone, Drop)]
-struct Asker {
-    front: Arc<Front>,
-    spot: Spot,
-    authorization: Option<Vec<u8>>,
-    world: Option<Vec<u8>>,
-    agent: Option<Vec<u8>>,
+pub struct Asker {
+    pub front: Arc<Front>,
+    pub spot: Spot,
+    pub authorization: Option<Vec<u8>>,
+    pub world: Option<Vec<u8>>,
+    pub agent: Option<Vec<u8>>,
 }
 
 impl Asker {
@@ -136,11 +141,11 @@ impl Asker {
 
 /// What the map server answered.
 #[derive(Drop)]
-struct Got {
-    status: u16,
-    body: Vec<u8>,
+pub struct Got {
+    pub status: u16,
+    pub body: Vec<u8>,
     /// Retry-After, in milliseconds.
-    wait: u32,
+    pub wait: u32,
 }
 
 impl Got {
@@ -174,6 +179,21 @@ fn header(head: &mut Vec<u8>, name: &[u8], value: &[u8]) {
 #[partial]
 #[unconfined]
 async fn ask(asker: &Asker, method: &[u8], path: &[u8], kind: Option<&[u8]>, gzip: bool, body: &[u8]) -> Option<Got> {
+    ask_with(asker, method, path, kind, gzip, body, &[]).await
+}
+
+/// The same, with more header fields.
+#[partial]
+#[unconfined]
+pub async fn ask_with(
+    asker: &Asker,
+    method: &[u8],
+    path: &[u8],
+    kind: Option<&[u8]>,
+    gzip: bool,
+    body: &[u8],
+    more: &[(&[u8], &[u8])],
+) -> Option<Got> {
     let mut head = Vec::new();
     head.extend_from_slice(method);
     head.extend_from_slice(b" /api/contribute/v1/");
@@ -197,6 +217,9 @@ async fn ask(asker: &Asker, method: &[u8], path: &[u8], kind: Option<&[u8]>, gzi
     }
     if method != b"GET" {
         header(&mut head, b"content-length", format!("{}", body.len()).as_bytes());
+    }
+    for (name, value) in more.iter() {
+        header(&mut head, name, value);
     }
     header(&mut head, b"x-peer", &asker.spot.hex());
     header(&mut head, b"connection", b"close");
@@ -323,6 +346,58 @@ impl Contribute<Call, Status> for Grpc {
             let mut reply = SignInReply::new();
             reply.path = value.get("path").and_then(|v| v.text()).map(String::from).unwrap_or(String::new());
             reply.seconds = value.get("seconds").and_then(|v| v.num()).and_then(|n| u32::try_from(n).ok()).unwrap_or(0);
+            Ok(reply)
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    fn begin_join(&self, call: &Call, request: BeginJoinRequest) -> impl Future<Output = Result<BeginJoinReply, Status>> + Drop + Send {
+        let asker = Asker::of(self, call);
+        let mut body = Vec::new();
+        json::raw(&mut body, "{\"code\":");
+        json::quote(&mut body, request.code.as_str());
+        json::raw(&mut body, ",\"name\":");
+        json::quote(&mut body, request.name.as_str());
+        json::raw(&mut body, "}");
+        async move {
+            let got = ask(&asker, b"POST", b"join/begin", Some(b"application/json"), false, &body).await;
+            if let Some(status) = ends(&got, true) {
+                return Err(status);
+            }
+            let Some(value) = got.as_ref().and_then(|g| g.json()) else {
+                return Err(Status::new(Code::Unavailable, "the map's answer can't be read"));
+            };
+            let mut reply = BeginJoinReply::new();
+            reply.nonce = value.get("nonce").and_then(|v| v.text()).map(String::from).unwrap_or(String::new());
+            reply.seconds = value.get("seconds").and_then(|v| v.num()).and_then(|n| u32::try_from(n).ok()).unwrap_or(0);
+            Ok(reply)
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    fn join(&self, call: &Call, request: JoinRequest) -> impl Future<Output = Result<JoinReply, Status>> + Drop + Send {
+        let asker = Asker::of(self, call);
+        let mut body = Vec::new();
+        json::raw(&mut body, "{\"code\":");
+        json::quote(&mut body, request.code.as_str());
+        json::raw(&mut body, ",\"name\":");
+        json::quote(&mut body, request.name.as_str());
+        json::raw(&mut body, ",\"nonce\":");
+        json::quote(&mut body, request.nonce.as_str());
+        json::raw(&mut body, "}");
+        async move {
+            let got = Some(crate::join::join(&asker.front, asker.spot, asker.agent.clone(), &body).await);
+            if let Some(status) = ends(&got, true) {
+                return Err(status);
+            }
+            let Some(value) = got.as_ref().and_then(|g| g.json()) else {
+                return Err(Status::new(Code::Unavailable, "the map's answer can't be read"));
+            };
+            let mut reply = JoinReply::new();
+            reply.name = value.get("name").and_then(|v| v.text()).map(String::from).unwrap_or(String::new());
+            reply.key = value.get("key").and_then(|v| v.text()).map(String::from).unwrap_or(String::new());
             Ok(reply)
         }
     }

@@ -63,6 +63,7 @@ mod faces;
 mod friends;
 mod gzip;
 mod have;
+mod join;
 mod json;
 mod log;
 mod map;
@@ -417,6 +418,9 @@ fn handle(config: &Config, stream: TcpStream, head: Vec<u8>, rest: Vec<u8>, fron
             encoding: header(&head, b"content-encoding"),
             chunked: header(&head, b"transfer-encoding").is_some(),
             peer: if front { Some(header(&head, b"x-peer").unwrap_or(b"")) } else { None },
+            // Only the front end may say these: who Mojang said joined, or that it is about to ask.
+            joined: if front { header(&head, b"x-joined") } else { None },
+            join_check: front && header(&head, b"x-join-check").is_some(),
         };
         return receive::handle(&config.store, &config.limits, &config.players, &config.web.accounts, &request, rest, stream);
     }
@@ -561,7 +565,7 @@ fn work(server: &Server) {
             Job::Request(stream, head, rest, front) => handle(&server.config, stream, head, rest, front),
             Job::Upload(stream, upload, body) if upload.kind == net::Kind::Web => server.config.web.arrive(&server.config.store, &upload, body, stream),
             Job::Upload(stream, upload, body) => {
-                let (order, new) = receive::arrive(&server.config.store, &server.config.players, &upload, body, stream);
+                let (order, new) = receive::arrive(&server.config.store, &server.config.limits, &server.config.players, &upload, body, stream);
                 if new {
                     server.inbox.ring();
                 }

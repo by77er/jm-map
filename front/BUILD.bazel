@@ -10,6 +10,7 @@ load("@rattle//bazel:rules.bzl", "rattle_binary")
 ) for name, source in [
     ("main", "src/main.rt"),
     ("grpc", "src/grpc.rt"),
+    ("join", "src/join.rt"),
     ("json", "//:src/json.rt"),
 ]]
 
@@ -18,7 +19,7 @@ load("@rattle//bazel:rules.bzl", "rattle_binary")
 # environment. It also answers gRPC for the mod's uploads (src/grpc.rt).
 rattle_binary(
     name = "jm_map_front",
-    srcs = ["crate/main.rt", "crate/grpc.rt", "crate/json.rt"],
+    srcs = ["crate/main.rt", "crate/grpc.rt", "crate/join.rt", "crate/json.rt"],
     root = "crate/main.rt",
     foreign_stack = 1048576,
     o3 = True,

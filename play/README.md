@@ -72,6 +72,24 @@ the same, so run `jm-map servers fresh NAME` then.
 | `jm-map uploads off` | refuses all uploads and empties the map; `on` brings it back |
 | `jm-map uploads pause` | refuses all uploads, but the map stays |
 
+### One code for everyone
+
+Instead of a key for each friend, the map can have one join code to give everyone. A player types it
+into the mod's settings, and the mod trades it for a key of their own, under their Minecraft name.
+Mojang vouches for the name, the way it does when a player joins a Minecraft server, so someone with the
+code can't take another player's name. Each player then shows, signs in and can be removed like any
+friend.
+
+| Command | |
+| --- | --- |
+| `jm-map join-code new https://map.bitcru.sh` | makes a code for the map at that address, as players' mods reach it, in `uploads/keys/join-code.txt`, which only you can read; the old code stops, keys made with it don't |
+| `jm-map join-code show` | whether there is one, where, and who is kept out |
+| `jm-map join-code off` | no code; keys made with it keep working |
+
+`jm-map friends remove NAME` also keeps that name out: the code no longer lets them back on.
+`jm-map friends add NAME` lets them back. The front end asks Mojang's session server, so joining
+needs the front end and a way out to the internet; only the map's own address takes joins.
+
 ### Players and waypoints
 
 A friend whose mod shares their location shows on the map with their name from the friends list and

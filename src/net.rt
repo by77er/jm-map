@@ -88,6 +88,11 @@ pub enum Kind {
     Have,
     /// A change from the map's page (web.rt).
     Web,
+    /// The join code's steps (join.rt): a server ID; whether all is right before Mojang is asked;
+    /// and once Mojang has said who joined.
+    JoinBegin,
+    JoinCheck,
+    Join,
 }
 
 /// What a worker is asked.

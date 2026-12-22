@@ -28,6 +28,18 @@ service Contribute {
 
   // A one-time link that signs the player in on the map's page. Like POST /sign-in.
   rpc SignIn(SignInRequest) returns (SignInReply);
+
+  // The map's join code traded for a key of the player's own, as join/begin and join in the JSON
+  // API: BeginJoin gives a nonce; the mod makes the server ID, the first 40 lowercase hexadecimal
+  // digits of SHA-256("sharedmap-join\n" + origin + "\n" + nonce), where the origin is the map's
+  // address as the mod reaches it (scheme://host[:port], lower case, the port only if it isn't the
+  // default, no path), and has Mojang note a join of it, as a Minecraft server's login does; then
+  // Join, within the seconds given, asks Mojang's hasJoined and gives the key. No
+  // authorization metadata. Refusals: PERMISSION_DENIED (bad_code, not_joined, removed),
+  // FAILED_PRECONDITION (not_open: no code), RESOURCE_EXHAUSTED (slow_down), INVALID_ARGUMENT
+  // (bad_body), UNAVAILABLE, with sharedmap-error as for the other calls.
+  rpc BeginJoin(BeginJoinRequest) returns (BeginJoinReply);
+  rpc Join(JoinRequest) returns (JoinReply);
 }
 
 message HelloRequest {
@@ -137,4 +149,25 @@ message SignInRequest {}
 message SignInReply {
   string path = 1; // "/sign-in#" and 43 base64url characters, nothing else
   uint32 seconds = 2;
+}
+
+message BeginJoinRequest {
+  string code = 1; // as typed: case, spaces and hyphens don't matter
+  string name = 2; // the player's Minecraft name
+}
+
+message BeginJoinReply {
+  string nonce = 1;   // 32 hexadecimal digits, a new one each time
+  uint32 seconds = 2; // how long it lasts, at least
+}
+
+message JoinRequest {
+  string code = 1;
+  string name = 2;
+  string nonce = 3; // from BeginJoin
+}
+
+message JoinReply {
+  string name = 1; // as Mojang spells it
+  string key = 2;  // the player's own key, smk_…, for authorization from now on
 }

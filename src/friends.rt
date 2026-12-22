@@ -7,9 +7,11 @@
 //!                shown=<64 hex>    the server whose land is on the map
 //!   servers    the servers and Realms they may send land of, a line each: code, `on`, `off` or
 //!              `removed`, and the name, with tabs between
-//!   friends    a line each: id, SHA-256 of the key's secret, when added, `active` or `removed`,
-//!              and the name, with tabs between
+//!   friends    a line each: id, SHA-256 of the key's secret (or of each of its keys' secrets, with
+//!              commas between, for one who joined with the join code more than once), when added,
+//!              `active` or `removed`, and the name, with tabs between
 //!   keys/<name>.txt   a new friend's key, to send to them; the server never reads it
+//!   join, kept-out, keys/join-code.txt   the join code (join.rt)
 //!   land/<code>/   what they sent of each server (uploads.rt)
 //!   archive/<time>/   a server's land from before a fresh start (see `fresh`)
 //!
@@ -184,15 +186,36 @@ pub fn check(dir: &Store, authorization: &[u8]) -> Option<Friend> {
     let hash = sha256::hex(&sha256::hash(secret));
     let mut found: Option<Friend> = None;
     for friend in list(dir) {
-        if friend.active && friend.id.as_bytes() == id && sha256::same(friend.hash.as_bytes(), hash.as_bytes()) {
+        if friend.active && friend.id.as_bytes() == id && friend.hash.split(',').any(|h| sha256::same(h.as_bytes(), hash.as_bytes())) {
             found = Some(friend);
         }
     }
     found
 }
 
+impl Friend {
+    pub fn new(id: String, hash: String, added: String, name: String) -> Friend {
+        Friend { id, hash, added, active: true, name }
+    }
+
+    /// One more key, past the most keeping only the newest.
+    pub fn add_hash(&mut self, hash: String, most: usize) {
+        let mut all: Vec<&str> = self.hash.split(',').filter(|h| !h.is_empty()).collect();
+        all.push(hash.as_str());
+        let skip = all.len().saturating_sub(most);
+        let mut out = String::new();
+        for h in all.iter().skip(skip) {
+            if !out.is_empty() {
+                out.push(',');
+            }
+            out.push_str(h);
+        }
+        self.hash = out;
+    }
+}
+
 #[unconfined]
-fn save_list(dir: &Store, friends: &[Friend]) -> bool {
+pub fn save_list(dir: &Store, friends: &[Friend]) -> bool {
     let mut text = String::new();
     for f in friends.iter() {
         let state = if f.active { "active" } else { "removed" };
@@ -284,6 +307,7 @@ fn add(dir: &Store, name: &str) -> i32 {
         log::note("Can't write the list of friends.");
         return 1;
     }
+    let _ = crate::join::keep_out(dir, name, false);
     log::tell(format!("Added {}. Their key is in this file, which only you can read:", name).as_str());
     log::tell(format!("{}", shown(&file)).as_str());
     log::tell("Send it to them privately. You can delete the file afterwards; the server doesn't need it.");
@@ -312,6 +336,10 @@ fn remove(dir: &Store, name: &str, erase: bool) -> i32 {
         return 1;
     }
     dir.remove(&dir.join("keys").join(format!("{}.txt", name).as_str()));
+    // The join code mustn't let them back on.
+    if !crate::join::keep_out(dir, name, true) {
+        log::note("Can't write uploads/kept-out, so the join code would let them back on.");
+    }
     if erase {
         for server in servers(dir) {
             crate::uploads::erase(dir, &land(dir, server.code.as_str()), id.as_str());
@@ -592,6 +620,8 @@ fn help() -> i32 {
     log::note("jm-map servers show NAME         the one that is on the map; at first, the first one added");
     log::note("jm-map servers fresh NAME        put what was sent of it in an archive and start again, as");
     log::note("                                 when it starts over with new land");
+    log::note("jm-map join-code new ORIGIN|show|off   one code for everyone, which the mod trades for a key of");
+    log::note("                                 their own; removing a friend keeps them out");
     log::note("jm-map players list              where players are, as the running server knows (PORT)");
     log::note("jm-map waypoints list|log        the waypoints of the server on the map, and who changed them");
     log::note("jm-map waypoints remove ID       deletes one");
@@ -609,6 +639,7 @@ pub fn command(dir: &Store, words: &[String]) -> i32 {
         ["friends", "remove", name, "--erase"] | ["friends", "remove", "--erase", name] => remove(dir, name, true),
         ["uploads", rest @ ..] => uploads(dir, rest),
         ["servers", rest @ ..] | ["worlds", rest @ ..] => change_servers(dir, rest),
+        ["join-code", rest @ ..] => crate::join::command(dir, rest),
         _ => help(),
     }
 }
