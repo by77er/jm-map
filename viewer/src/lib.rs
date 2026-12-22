@@ -2390,7 +2390,10 @@ impl App {
         let actions = el("div", "pop-actions", "");
         let xyz = if p.has_y { format!("{} {} {}", p.x, p.y, p.z) } else { format!("{} {}", p.x, p.z) };
         for (label, text) in [("Copy coordinates", xyz)] {
-            let b = el("button", "", label);
+            // Both labels sit in one cell, one of them hidden, so the button keeps its size.
+            let b = el("button", "copy", "");
+            let _ = b.append_child(&el("span", "copy-label", label));
+            let _ = b.append_child(&el("span", "copy-done", "Copied"));
             let _ = b.set_attribute("type", "button");
             let _ = b.set_attribute("data-copy", &text);
             let _ = actions.append_child(&b);
@@ -3533,12 +3536,9 @@ pub async fn start() -> Result<(), JsValue> {
             }
             let Some(button) = target_with(&e, "data-copy") else { return };
             copy_to_clipboard(&button.get_attribute("data-copy").unwrap_or_default());
-            let label = button.text_content().unwrap_or_default();
-            button.set_text_content(Some("Copied"));
-            button.set_class_name("done");
+            button.set_class_name("copy done");
             let restore = Closure::once_into_js(move || {
-                button.set_text_content(Some(&label));
-                button.set_class_name("");
+                button.set_class_name("copy");
             });
             let _ = window().set_timeout_with_callback_and_timeout_and_arguments_0(restore.unchecked_ref(), 1200);
         });

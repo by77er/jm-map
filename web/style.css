@@ -181,6 +181,11 @@ h1 { margin: 0; font-size: 16px; font-weight: 650; letter-spacing: 0.01em; white
 }
 .pop-actions button:hover { background: rgba(255, 255, 255, 0.13); }
 .pop-actions button.done { background: rgba(111, 211, 122, 0.2); border-color: rgba(111, 211, 122, 0.5); }
+/* "Copied" takes the place of the label without moving anything: both share one grid cell. */
+.pop-actions button.copy { display: inline-grid; justify-items: center; }
+.pop-actions button.copy > span { grid-area: 1 / 1; }
+.pop-actions button.copy .copy-done, .pop-actions button.copy.done .copy-label { visibility: hidden; }
+.pop-actions button.copy.done .copy-done { visibility: visible; }
 
 #empty { left: 50%; top: 50%; transform: translate(-50%, -50%); padding: 18px 22px; text-align: center; max-width: 360px; }
 #empty p { margin: 6px 0 0; color: var(--muted); }
