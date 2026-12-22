@@ -3,7 +3,6 @@
 # runs this as a service.
 #
 # Settings, each overridable from the environment or ~/.config/jm-map/env:
-#   COORDS_FILE  the screenshot coordinate log, which gives the map its places
 #   DATA_DIR     the server's own folder; friends' uploads are in it, so keep it
 #   PORT         where the server listens; the tunnel sends map.bitcru.sh here
 set -u

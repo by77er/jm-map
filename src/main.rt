@@ -1,9 +1,8 @@
-//! jm-map: serves a web map of what friends' mods sent, and the screenshot coordinate log. Written in
+//! jm-map: serves a web map of what friends' mods sent. Written in
 //! plain Rattle: no operator, index or cast here can overflow, go out of bounds or truncate, and
 //! Rattle proves it.
 //!
 //! Settings come from the environment:
-//!   COORDS_FILE  the screenshot log, minecraft-coordinates.json
 //!   DATA_DIR     the server's own folder, for all that it writes (default ~/.local/share/jm-map);
 //!                store.rt says what is in it
 //!   PORT         the port to listen on at 127.0.0.1 (default 8095)
@@ -32,10 +31,9 @@
 //! Routes (GET and HEAD only, but for the last):
 //!   /, /style.css, /pkg/viewer.js, /pkg/viewer_bg.wasm   the viewer, built into the binary
 //!   /api/layers                      every layer of tiles: its server, dimension and view, and its tiles
-//!   /api/coords                      rows of the screenshot log
 //!   /api/biomes                      each patch of each explored biome (see biomes.rt)
 //!   /biomes/<folders…>/<x>,<z>.json  a region's biomes, cell by cell
-//!   /api/events                      server-sent events as tiles and places change (see watch.rt)
+//!   /api/events                      server-sent events as tiles, markers and waypoints change (see watch.rt)
 //!   /tiles/<folders…>/<x>,<z>.png    one tile
 //!   /thumbs/<level>/<folders…>/<x>,<z>.png   a tile of 2^level × 2^level tiles, shrunk to one
 //!   /api/waypoints                   the waypoints of the server on the map
@@ -60,7 +58,6 @@ mod batch;
 mod biomes;
 mod clock;
 mod colors;
-mod coords;
 mod draw;
 mod faces;
 mod friends;
@@ -105,7 +102,6 @@ use store::Store;
 #[derive(Drop)]
 struct Config {
     map: Map,
-    coords_file: PathBuf,
     store: Store,
     thumbs: thumbs::Thumbs,
     limits: receive::Limits,
@@ -304,13 +300,6 @@ fn route(config: &Config, path: &[u8]) -> Response {
     if path == b"/api/waypoints" {
         let server = friends::settings(&config.store).shown;
         return json_response(waypoints::list_json(&waypoints::all(&config.store, server.as_str()), "\n"));
-    }
-    if path == b"/api/coords" {
-        let spots = match fs::read(&config.coords_file) {
-            Ok(bytes) => coords::parse(&bytes),
-            Err(_) => Vec::new(),
-        };
-        return json_response(coords::to_json(&spots));
     }
     if path == b"/api/biomes" {
         return json_response(match fs::read(biomes::areas_file(config.store.root())) {
@@ -819,7 +808,6 @@ fn main() {
     let server = Arc::new(Server {
         config: Config {
             map: map.clone(),
-            coords_file: PathBuf::from(setting("COORDS_FILE", "./minecraft-coordinates.json")),
             store: store.clone(),
             thumbs: thumbs::Thumbs::new(store.clone()),
             limits: receive::Limits::new(),
@@ -859,9 +847,9 @@ fn main() {
     need(Builder::new().spawn(move || keep(&s)).is_ok());
     let (m, s) = (map.clone(), store.clone());
     need(Builder::new().spawn(move || biomes::keep(m, s)).is_ok());
-    let (c, a, n) = (server.config.coords_file.clone(), biomes::areas_file(store.root()), net.clone());
+    let (a, n) = (biomes::areas_file(store.root()), net.clone());
     let (p, s) = (server.config.players.clone(), store.clone());
-    need(Builder::new().spawn(move || watch::run(map, c, a, n, p, s)).is_ok());
+    need(Builder::new().spawn(move || watch::run(map, a, n, p, s)).is_ok());
     let s = server.clone();
     need(Builder::new().spawn(move || stop(&s, &signals)).is_ok());
     log::note(format!("jm-map: listening on http://{} with {} workers and {} drawers", address, workers, drawers).as_str());

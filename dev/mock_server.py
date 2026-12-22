@@ -1,7 +1,6 @@
 """A stand-in for the Rattle server, for testing the viewer and the tunnel end to end.
 
-Serves the same routes as src/main.rt from made-up data: a few checkerboard tiles, and the real
-screenshot log if COORDS_FILE points at it.
+Serves the same routes as src/main.rt from made-up data: a few checkerboard tiles.
 
     python3 dev/mock_server.py            # http://127.0.0.1:8095
 """
@@ -16,11 +15,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 WEB = Path(os.environ.get("WEB_ROOT", ROOT / "web"))
 PKG = Path(os.environ.get("PKG_ROOT", WEB / "pkg"))
-COORDS = Path(os.environ["COORDS_FILE"]) if os.environ.get("COORDS_FILE") else None
 PORT = int(os.environ.get("PORT", "8095"))
-DIMENSIONS = {"Overworld": "minecraft:overworld", "Nether": "minecraft:the_nether", "End": "minecraft:the_end"}
 LAYER = ["Test Realm", "overworld", "day"]
-# Regions around the logged screenshot spots, so their pins land on tiles.
+# A patch of regions with tiles in it.
 TILES = [(x, z) for x in range(-16, -2) for z in range(-6, 0)]
 
 
@@ -41,17 +38,6 @@ def png(seed: int) -> bytes:
 TILE_BYTES = [png(0), png(1)]
 # Stand-in thumbnails: a finer checkerboard at each level, as a real shrunk tile would look.
 THUMB_BYTES = [png(0)] + [png(level) for level in range(1, 7)]
-
-
-def coords():
-    if COORDS is None or not COORDS.exists():
-        return []
-    out = []
-    for e in json.loads(COORDS.read_text(encoding="utf-8"))["screenshots"]:
-        if "x" in e:
-            out.append({"shot": e["screenshot"], "dim": DIMENSIONS.get(e["dimension"], e["dimension"]),
-                        "x": e["x"], "y": e["y"], "z": e["z"], "notes": e["notes"]})
-    return out
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -98,8 +84,6 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200, "application/json", json.dumps([{
                 "path": LAYER, "server": "Test Realm",
                 "dimension": {"id": "minecraft:overworld", "path": LAYER[:2]}, "view": {"kind": "day"}, "tiles": TILES}]).encode())
-        if path == "/api/coords":
-            return self.send(200, "application/json", json.dumps(coords()).encode())
         if path.startswith("/tiles/"):
             name = path.rsplit("/", 1)[-1].replace("%2C", ",")
             try:

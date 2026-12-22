@@ -57,8 +57,6 @@ const MAX_SHAPES: usize = 32;
 const FEW: usize = 9;
 // How far (CSS pixels) a press may move and still count as a click.
 const CLICK_SLOP: f64 = 6.0;
-// The colour of screenshot spots, as in style.css.
-const SHOT_COLOR: &str = "#ffcf4a";
 // The edge of a pin, and of one from the dimension laid over the map: a portal's purple.
 const EDGE: &str = "rgba(255,255,255,0.95)";
 const OVER_EDGE: &str = "#a64dff";
@@ -378,16 +376,6 @@ fn draw_waypoint(ctx: &CanvasRenderingContext2d, sx: f64, sy: f64, color: &str, 
     ctx.stroke();
 }
 
-#[derive(Deserialize, Clone)]
-struct Spot {
-    shot: String,
-    dim: String,
-    x: i64,
-    y: i64,
-    z: i64,
-    notes: String,
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Dim {
     Overworld,
@@ -608,14 +596,13 @@ type Key = (usize, u32, i64, i64);
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
-    Shot,
     // The middle of a biome patch, pinned while its popup is open.
     Biome,
     // Set by friends on the page.
     Waypoint,
 }
 
-// Something to pin on the map: a screenshot spot, or a patch of a biome.
+// Something to pin on the map: a waypoint, or a patch of a biome.
 #[derive(Clone)]
 struct Place {
     kind: Kind,
@@ -640,7 +627,6 @@ struct Place {
 
 fn swatch_class(kind: Kind) -> &'static str {
     match kind {
-        Kind::Shot => "swatch spot",
         Kind::Waypoint => "swatch waypoint",
         Kind::Biome => "swatch",
     }
@@ -674,7 +660,6 @@ struct App {
     u_alpha: WebGlUniformLocation,
     u_rock: WebGlUniformLocation,
     layers: Vec<Layer>,
-    spots: Vec<Spot>,
     current: usize,
     fading_from: Option<(usize, f64)>,
     // Whether the dimension on the other side of the portals is drawn over this one, and how solid.
@@ -704,7 +689,6 @@ struct App {
     fit_pending: bool,
     // Whether the page is about to load again, as the map just got its first land or lost its last.
     reloading: bool,
-    show_spots: bool,
     show_waypoints: bool,
     waypoints: Vec<Waypoint>,
     show_grid: bool,
@@ -829,23 +813,6 @@ fn now() -> f64 {
 
 fn ease(t: f64) -> f64 {
     if t < 0.5 { 4.0 * t * t * t } else { 1.0 - (-2.0 * t + 2.0).powi(3) / 2.0 }
-}
-
-// The first phrase of a note, as a title: "Village by a lake, savanna nearby." → "Village by a lake".
-fn short_title(notes: &str) -> String {
-    let first = notes
-        .split(|c| c == ';' || c == '.' || c == ',' || c == '(')
-        .map(str::trim)
-        .find(|p| !p.is_empty())
-        .unwrap_or(notes);
-    if first.chars().count() <= 42 {
-        return first.to_string();
-    }
-    let mut out: String = first.chars().take(40).collect();
-    if let Some(space) = out.rfind(' ') {
-        out.truncate(space);
-    }
-    out + "…"
 }
 
 // 12345 as "12,345".
@@ -1003,7 +970,6 @@ fn shadow(ctx: &CanvasRenderingContext2d, on: bool, d: f64) {
     }
 }
 
-// A round yellow badge with a camera on it, centred on (sx, sy).
 // A player's name above their marker.
 fn name_tag(ctx: &CanvasRenderingContext2d, name: &str, x: f64, y: f64, d: f64) {
     ctx.set_font(&format!("600 {}px ui-sans-serif, system-ui, sans-serif", (12.0 * d).round()));
@@ -1016,7 +982,8 @@ fn name_tag(ctx: &CanvasRenderingContext2d, name: &str, x: f64, y: f64, d: f64) 
     let _ = ctx.fill_text(name, x, y);
 }
 
-fn draw_shot(ctx: &CanvasRenderingContext2d, sx: f64, sy: f64, color: &str, edge: &str, d: f64, big: bool) {
+// A round badge, centred on (sx, sy).
+fn draw_badge(ctx: &CanvasRenderingContext2d, sx: f64, sy: f64, color: &str, edge: &str, d: f64, big: bool) {
     let r = 8.0 * d * if big { 1.2 } else { 1.0 };
     ctx.begin_path();
     let _ = ctx.arc(sx, sy, r, 0.0, TAU);
@@ -1027,18 +994,6 @@ fn draw_shot(ctx: &CanvasRenderingContext2d, sx: f64, sy: f64, color: &str, edge
     ctx.set_line_width(2.0 * d);
     ctx.set_stroke_style_str(edge);
     ctx.stroke();
-    // Only a screenshot's spot has a camera on it.
-    if color != SHOT_COLOR {
-        return;
-    }
-    ctx.set_fill_style_str("#3b2c05");
-    round_rect(ctx, sx - r * 0.55, sy - r * 0.32, r * 1.1, r * 0.72, r * 0.14);
-    ctx.fill();
-    ctx.fill_rect(sx - r * 0.22, sy - r * 0.48, r * 0.44, r * 0.2);
-    ctx.begin_path();
-    let _ = ctx.arc(sx, sy + r * 0.04, r * 0.2, 0.0, TAU);
-    ctx.set_fill_style_str(color);
-    ctx.fill();
 }
 
 impl App {
@@ -1509,8 +1464,7 @@ impl App {
             }
             let edge = if p.over { OVER_EDGE } else { EDGE };
             match p.kind {
-                Kind::Shot => draw_shot(&ctx, sx, sy, SHOT_COLOR, edge, d, big),
-                Kind::Biome => draw_shot(&ctx, sx, sy, BIOME_COLOR, edge, d, big),
+                Kind::Biome => draw_badge(&ctx, sx, sy, BIOME_COLOR, edge, d, big),
                 Kind::Waypoint => draw_waypoint(&ctx, sx, sy, &p.color, edge, d, big),
             }
             self.markers.push(Marker { sx, sy, place: i });
@@ -1667,35 +1621,6 @@ impl App {
                 let over = dim != home;
                 let blocks = 1.0 / self.portal_factor(dim);
                 let at = |x: i64, z: i64| ((x as f64 + 0.5) * blocks, (z as f64 + 0.5) * blocks);
-                if self.show_spots {
-                    for s in &self.spots {
-                        if dimension_of(&s.dim) != dim {
-                            continue;
-                        }
-                        let notes = s.notes.trim();
-                        let name = if !notes.is_empty() {
-                            short_title(notes)
-                        } else {
-                            "Screenshot".into()
-                        };
-                        let detail = if name == notes { String::new() } else { notes.to_string() };
-                        self.places.push(Place {
-                            kind: Kind::Shot,
-                            dim,
-                            at: at(s.x, s.z),
-                            over,
-                            name,
-                            x: s.x,
-                            y: s.y,
-                            z: s.z,
-                            color: SHOT_COLOR.into(),
-                            detail,
-                            sub: s.shot.clone(),
-                            id: String::new(),
-                            has_y: true,
-                        });
-                    }
-                }
                 if self.show_waypoints {
                     for w in &self.waypoints {
                         if dimension_of(&w.dimension) != dim {
@@ -2798,7 +2723,7 @@ pub async fn start() -> Result<(), JsValue> {
     gl.blend_func_separate(GL::SRC_ALPHA, GL::ONE_MINUS_SRC_ALPHA, GL::ONE, GL::ONE_MINUS_SRC_ALPHA);
     gl.uniform1i(gl.get_uniform_location(&prog, "tile").as_ref(), 0);
 
-    let (layers, spots, biomes) = fetch_all().await;
+    let (layers, biomes) = fetch_all().await;
     let mut layers: Vec<Layer> = layers.into_iter().map(Layer::new).collect();
     layers.sort_by(|a, b| (&a.server, a.dim as u8, &a.label).cmp(&(&b.server, b.dim as u8, &b.label)));
 
@@ -2835,7 +2760,6 @@ pub async fn start() -> Result<(), JsValue> {
         u_alpha: gl.get_uniform_location(&prog, "alpha").ok_or("no alpha")?,
         u_rock: gl.get_uniform_location(&prog, "rock").ok_or("no rock")?,
         layers,
-        spots,
         current,
         fading_from: None,
         over: false,
@@ -2856,7 +2780,6 @@ pub async fn start() -> Result<(), JsValue> {
         zoom_goal: None,
         fit_pending: hash.is_none(),
         reloading: false,
-        show_spots: true,
         show_waypoints: true,
         waypoints: Vec::new(),
         show_grid: true,
@@ -3229,7 +3152,7 @@ pub async fn start() -> Result<(), JsValue> {
             }
         });
     }
-    for id in ["show-shots", "show-waypoints", "show-grid"] {
+    for id in ["show-waypoints", "show-grid"] {
         let app = app.clone();
         let input: HtmlInputElement = element(id);
         let i2 = input.clone();
@@ -3237,10 +3160,7 @@ pub async fn start() -> Result<(), JsValue> {
         listen(target, "change", true, move |_: web_sys::Event| {
             let mut a = app.borrow_mut();
             let on = i2.checked();
-            if id == "show-shots" {
-                a.show_spots = on;
-                a.refresh_places();
-            } else if id == "show-waypoints" {
+            if id == "show-waypoints" {
                 a.show_waypoints = on;
                 a.refresh_places();
             } else {
@@ -3362,23 +3282,6 @@ fn listen_live(app: &Rc<RefCell<App>>) {
     };
     let _ = source.add_event_listener_with_callback("tile", on_tile.as_ref().unchecked_ref());
     on_tile.forget();
-    let on_places = {
-        let app = app.clone();
-        Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |_: web_sys::MessageEvent| {
-            let app = app.clone();
-            wasm_bindgen_futures::spawn_local(async move {
-                let spots = fetch_text("/api/coords").await.and_then(|t| serde_json::from_str(&t).ok());
-                let mut a = app.borrow_mut();
-                if let Some(s) = spots {
-                    a.spots = s;
-                }
-                a.refresh_places();
-                a.dirty = true;
-            });
-        })
-    };
-    let _ = source.add_event_listener_with_callback("places", on_places.as_ref().unchecked_ref());
-    on_places.forget();
     let on_biomes = {
         let app = app.clone();
         Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |_: web_sys::MessageEvent| {
@@ -3468,9 +3371,8 @@ async fn fetch_region(key: &(String, i64, i64)) -> Option<Cells> {
     Some(Cells::new(serde_json::from_str(&text).ok()?))
 }
 
-async fn fetch_all() -> (Vec<LayerJson>, Vec<Spot>, Vec<BiomesJson>) {
+async fn fetch_all() -> (Vec<LayerJson>, Vec<BiomesJson>) {
     let layers = fetch_text("/api/layers").await.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-    let spots = fetch_text("/api/coords").await.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
     let biomes = fetch_text("/api/biomes").await.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-    (layers, spots, biomes)
+    (layers, biomes)
 }

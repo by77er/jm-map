@@ -100,7 +100,7 @@ def free_port():
 
 
 def start(binary, data, port, more_env=None):
-    env = dict(os.environ, DATA_DIR=data, PORT=str(port), COORDS_FILE=os.path.join(data, "coords.json"))
+    env = dict(os.environ, DATA_DIR=data, PORT=str(port))
     env.update(more_env or {})
     log = open(os.path.join(data, "server.log"), "wb")
     server = subprocess.Popen([binary], env=env, stdout=log, stderr=log)
@@ -133,7 +133,7 @@ def run(binary, dump):
         check("If-None-Match gives 304", status(a) == 304 and body(a) == b"", a[:200])
         a = keep("head", ask(port, b"HEAD / HTTP/1.1\r\nHost: test\r\n\r\n"))
         check("HEAD has a length and no body", status(a) == 200 and int(header(a, b"content-length") or 0) > 0 and body(a) == b"")
-        for path in (b"/style.css", b"/pkg/viewer.js", b"/api/layers", b"/api/coords", b"/api/biomes"):
+        for path in (b"/style.css", b"/pkg/viewer.js", b"/api/layers", b"/api/biomes"):
             a = keep(path.decode(), ask(port, get(path)))
             check(f"GET {path.decode()}", status(a) == 200 and len(body(a)) == int(header(a, b"content-length") or -1))
         for path, code in ((b"/nope", 404), (b"/tiles/a/0,0.png", 404), (b"/tiles/../x/0,0.png", 400), (b"/thumbs/9/a/0,0.png", 404), (b"/biomes/a/0,0.json", 404)):

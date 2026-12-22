@@ -8,7 +8,6 @@
   --muted: #9aa3b5;
   --accent: #6fd37a;
   --accent-2: #4fb3ff;
-  --shot: #ffcf4a;
   --radius: 14px;
   --shadow: 0 10px 30px rgba(0, 0, 0, 0.35), 0 1px 0 rgba(255, 255, 255, 0.04) inset;
   --gap: 12px;
@@ -117,7 +116,6 @@ h1 { margin: 0; font-size: 16px; font-weight: 650; letter-spacing: 0.01em; white
 .more:hover, .more:focus-visible { background: rgba(255, 255, 255, 0.07); outline: none; }
 .place-empty { padding: 10px; color: var(--muted); text-align: center; font-size: 13px; }
 .swatch { flex: none; width: 12px; height: 12px; border-radius: 50% 50% 50% 0; transform: rotate(-45deg); box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.85); }
-.swatch.spot { border-radius: 3px; transform: none; }
 
 /* Layer toggles, top right. */
 #toggles { top: var(--gap); right: var(--gap); display: flex; gap: 4px; padding: 5px; }
@@ -131,7 +129,6 @@ h1 { margin: 0; font-size: 16px; font-weight: 650; letter-spacing: 0.01em; white
 .chip:has(input:focus-visible) { outline: 2px solid var(--accent-2); outline-offset: 1px; }
 .chip-dot { width: 9px; height: 9px; border-radius: 50%; opacity: 0.35; transition: opacity 0.15s; }
 .chip:has(input:checked) .chip-dot { opacity: 1; }
-.chip-dot.shot { background: var(--shot); border-radius: 2px; }
 .chip-dot.grid { background: none; box-shadow: 0 0 0 1.5px #cfd6e4 inset; border-radius: 2px; }
 
 /* Cursor position and scale, bottom left. */

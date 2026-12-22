@@ -134,7 +134,7 @@ def basic(curl, key, version):
     code, _, h, b = curl("/", method="HEAD", version=version)
     # curl -I writes the head where the body would go, and reads no body.
     check(f"{v}: HEAD has a length", code == 200 and int((h.get("content-length") or ["0"])[0]) > 0, (code, h))
-    for path in ("/style.css", "/pkg/viewer.js", "/pkg/viewer_bg.wasm", "/api/layers", "/api/coords", "/api/biomes"):
+    for path in ("/style.css", "/pkg/viewer.js", "/pkg/viewer_bg.wasm", "/api/layers", "/api/biomes"):
         code, _, h, b = curl(path, version=version)
         check(f"{v}: GET {path}", code == 200 and len(b) == int((h.get("content-length") or ["-1"])[0]), code)
     for path, want_code in (("/nope", 404), ("/tiles/a/0,0.png", 404), ("/tiles/%2e%2e/x/0,0.png", 400), ("/api/local/players", 404)):

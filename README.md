@@ -7,7 +7,7 @@ A live web map of a Minecraft server or Realm, drawn from what its players see. 
 - Caves and the Nether in slices of 16 blocks of height
 - One dimension laid over the other, at the Nether's 1:8 scale
 - Biome names on hover, in the caves too, and a search for the nearest one
-- Places logged from screenshots, and waypoints that friends set on the page
+- Waypoints that friends set on the page
 - Where players are, by name and face, moving smoothly
 - Updates by itself while someone plays, and works on phones
 
@@ -50,6 +50,6 @@ viewer without Minecraft, `bazel run //:mock` serves made-up tiles.
 | `web/` | the page and its styles |
 | `mod/` | the Fabric mod that sends what players see |
 | `play/` | installing and serving it |
-| `tools/` | block colours, the screenshot log, and packing the page into the binary |
+| `tools/` | block colours, and packing the page into the binary |
 | `dev/` | the stand-in server behind `//:mock`, and tests |
 | `proofs/` | the tactic Rattle proves the server's checks with |

@@ -38,7 +38,7 @@ Disable the scheduled task, and have Prism run the scripts around the game
 | Post-exit command | `wsl.exe -d Debian -e bash -l <checkout>/play/stop.sh` |
 
 Logs go to `~/.config/jm-map/` (`play.log`, `server.log`, `cloudflared.log`) and to
-`journalctl --user -u jm-map`. Settings such as `PORT`, `DATA_DIR` and `COORDS_FILE` go in
+`journalctl --user -u jm-map`. Settings such as `PORT` and `DATA_DIR` go in
 `~/.config/jm-map/env`.
 
 ## Who can add to the map
@@ -116,8 +116,5 @@ A region is drawn again once nothing new has come for it for 3 seconds, or after
 keeps coming (`DRAW_QUIET` and `DRAW_LONGEST`, in milliseconds). An upload that was being merged when
 the server stopped is tried again by itself; if the server crashes at that too, it is moved to
 `land/CODE/aside` and left alone.
-
-The places come from the screenshot log, a JSON file that `COORDS_FILE` names. `tools/spots.py` checks it
-and adds to it.
 
 `tools/colors.py` makes the blocks' colours from the mod's export of the game's textures. `tools/measured.txt` has corrections to them, measured on a test world.

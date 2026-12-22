@@ -3,7 +3,6 @@
 //!
 //!   event: tile    data: {<which layer, as in /api/layers>,"x":X,"z":Z,"v":<when, ms since 1970>}
 //!                  and "gone":true if the tile was taken away
-//!   event: places  data: {}          the screenshot log changed
 //!   event: biomes  data: {}          the biome index changed
 //!   event: player  data: {"id":"…","dimension":"minecraft:…","x":X,"y":Y,"z":Z,"yaw":DEGREES}
 //!                  where a player is now; or {"id":"…","gone":true} once it no longer counts
@@ -131,8 +130,8 @@ fn players_changed(players: &Players, dir: &Store, before: &[Marker], after: &[M
 
 /// Watches for as long as the server runs.
 #[unconfined]
-pub fn run(map: Map, coords: PathBuf, areas: PathBuf, net: Arc<Net>, players: Arc<Players>, dir: Store) {
-    let mut seen = (changed(&coords), changed(&areas));
+pub fn run(map: Map, areas: PathBuf, net: Arc<Net>, players: Arc<Players>, dir: Store) {
+    let mut seen = changed(&areas);
     let mut markers: Vec<Marker> = Vec::new();
     let first = crate::friends::settings(&dir).shown;
     let mut pins = (first.clone(), crate::waypoints::stamp(&dir, first.as_str()));
@@ -163,11 +162,8 @@ pub fn run(map: Map, coords: PathBuf, areas: PathBuf, net: Arc<Net>, players: Ar
             json::raw(&mut out, "\n\n");
         }
         pins = stamp;
-        let now = (changed(&coords), changed(&areas));
-        if now.0 != seen.0 {
-            json::raw(&mut out, "event: places\ndata: {}\n\n");
-        }
-        if now.1 != seen.1 {
+        let now = changed(&areas);
+        if now != seen {
             json::raw(&mut out, "event: biomes\ndata: {}\n\n");
         }
         seen = now;

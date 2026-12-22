@@ -1,4 +1,4 @@
-//! A small JSON reader, for the screenshot log, and helpers for writing JSON.
+//! A small JSON reader, for what the mod and the page send, and helpers for writing JSON.
 //! Numbers are read as whole blocks (`i64`), since coordinates and colours are all this needs.
 //!
 //! Plain Rattle: no operator here can overflow or index out of bounds. Positions move with
