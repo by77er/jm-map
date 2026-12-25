@@ -44,7 +44,6 @@ mod grpc;
 mod json;
 
 use rattle_async::net::TcpStream;
-use rattle_async::time::timeout;
 use rattle_async::{Handle, Runtime};
 use rattle_h2::{Body, Field, Patience, Request, Response, Server, Stop};
 use rattle_tls::{Acceptor, Alarm, Clients, Clock, Limited, Named, TlsStream, Transport};
@@ -559,8 +558,10 @@ async fn read_answer(map: &mut TcpStream) -> Option<Answered> {
 #[partial]
 #[unconfined]
 async fn ask_map(front: &Front, bytes: &[u8]) -> Option<TcpStream> {
-    let mut map = timeout(&front.handle, ms(CONNECT_TIME), front.handle.connect(front.backend)).await.ok()?.ok()?;
-    timeout(&front.handle, ms(STEP_TIME), map.write_all(bytes)).await.ok()?.ok()?;
+    let mut map = front.handle.timeout(ms(CONNECT_TIME), front.handle.connect(front.backend)).await.ok()?.ok()?;
+    // A body goes in parts after its head, and Linux would hold a small one back until the map had confirmed the head.
+    map.get().set_nodelay(true).ok()?;
+    front.handle.timeout(ms(STEP_TIME), map.write_all(bytes)).await.ok()?.ok()?;
     Some(map)
 }
 
@@ -588,7 +589,7 @@ async fn exchange(front: Arc<Front>, spot: Spot, request: Request, mut body: Bod
     // The body, as much as was said. The map may answer before it has all of it (a body too large),
     // and then a write fails, and its answer is read all the same.
     if let Some(length) = length {
-        let carried = timeout(&front.handle, ms(BODY_TIME), async {
+        let carried = front.handle.timeout(ms(BODY_TIME), async {
             let mut sent = 0usize;
             while sent < length {
                 match body.next().await {
@@ -605,7 +606,7 @@ async fn exchange(front: Arc<Front>, spot: Spot, request: Request, mut body: Bod
         .await;
         drop(carried);
     }
-    let Ok(Some(answered)) = timeout(&front.handle, ms(ANSWER_TIME), read_answer(&mut map)).await else {
+    let Ok(Some(answered)) = front.handle.timeout(ms(ANSWER_TIME), read_answer(&mut map)).await else {
         send_status(response, b"502");
         return;
     };
@@ -648,7 +649,7 @@ async fn exchange(front: Arc<Front>, spot: Spot, request: Request, mut body: Bod
         if left == 0 {
             break;
         }
-        let read = timeout(&front.handle, ms(STEP_TIME), read_tcp(&mut map, &mut buffer));
+        let read = front.handle.timeout(ms(STEP_TIME), read_tcp(&mut map, &mut buffer));
         // A live stream ends when the front end stops; an answer of a known length is finished.
         let read = if live {
             match or_stop(&front.stop, read).await {
@@ -803,7 +804,7 @@ fn pump(context: &mut Context<'_>, client: &mut Stream, map: &mut TcpStream, up:
 #[unconfined]
 async fn h1(front: Arc<Front>, spot: Spot, stream: Stream) {
     let mut client = stream;
-    let Ok(Some((head, rest))) = timeout(&front.handle, ms(HEAD_TIME), read_head(&mut client)).await else {
+    let Ok(Some((head, rest))) = front.handle.timeout(ms(HEAD_TIME), read_head(&mut client)).await else {
         return;
     };
     let Some(head) = rewrite(&head, spot) else {
@@ -838,13 +839,17 @@ async fn h1(front: Arc<Front>, spot: Spot, stream: Stream) {
     } else {
         pumping.await;
     }
-    let _ = timeout(&front.handle, ms(STEP_TIME), poll_fn(|context| client.poll_close(context))).await;
+    let _ = front.handle.timeout(ms(STEP_TIME), poll_fn(|context| client.poll_close(context))).await;
 }
 
 /// One connection, from its handshake to its end.
 #[partial]
 #[unconfined]
 async fn talk(front: Arc<Front>, stream: TcpStream, spot: Spot, _open: Seat, _place: Place) {
+    // HTTP/2's frames are small, and Linux would hold some back until the client had confirmed the ones before.
+    if stream.get().set_nodelay(true).is_err() {
+        return;
+    }
     let acceptor = front.acceptor.read().clone();
     let clock = Ticks { handle: front.handle.clone(), begun: Instant::now() };
     let below = Limited::new(Socket(stream), ms(IDLE), clock);
@@ -852,7 +857,7 @@ async fn talk(front: Arc<Front>, stream: TcpStream, spot: Spot, _open: Seat, _pl
         let Some(_shaking) = Seat::take(&front.shaking, MOST_SHAKING) else {
             return;
         };
-        timeout(&front.handle, ms(SHAKE_TIME), acceptor.accept(below)).await
+        front.handle.timeout(ms(SHAKE_TIME), acceptor.accept(below)).await
     };
     let Ok(Ok(stream)) = shaken else {
         return;
@@ -1031,7 +1036,7 @@ fn main() {
     let _ = runtime.run(async move {
         front.stop.stopped().await;
         eprintln!("jm-map-front: stopping");
-        match timeout(&front.handle, ms(STOP_TIME), all_gone(&front)).await {
+        match front.handle.timeout(ms(STOP_TIME), all_gone(&front)).await {
             Ok(()) => eprintln!("jm-map-front: stopped"),
             Err(_) => eprintln!("jm-map-front: stopped, though some connections were still open"),
         }

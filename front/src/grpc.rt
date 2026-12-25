@@ -22,7 +22,6 @@ use crate::{Answered, Front, STEP_TIME, Spot, ask_map, is_clean, ms, read_answer
 use protobuf::message::Message as _;
 use protobuf::service::{Closed, Replies, Requests};
 use rattle_async::Handle;
-use rattle_async::time::timeout;
 use rattle_grpc::{Call, Code, Limits, Status, answer_with};
 use rattle_h2::{Body, Request, Response};
 use rattle_service::{Clock, Service};
@@ -210,7 +209,7 @@ async fn ask(asker: &Asker, method: &[u8], path: &[u8], kind: Option<&[u8]>, gzi
     head.extend_from_slice(body);
     let front = &asker.front;
     let mut map = ask_map(front, &head).await?;
-    let answered: Answered = timeout(&front.handle, ms(STEP_TIME), read_answer(&mut map)).await.ok()??;
+    let answered: Answered = front.handle.timeout(ms(STEP_TIME), read_answer(&mut map)).await.ok()??;
     let status = std::str::from_utf8(&answered.status).ok()?.parse::<u16>().ok()?;
     let wait = answered
         .get(b"retry-after")
@@ -225,7 +224,7 @@ async fn ask(asker: &Asker, method: &[u8], path: &[u8], kind: Option<&[u8]>, gzi
     let mut body = answered.rest;
     let mut buffer = [0u8; 16384];
     while body.len() < length {
-        let n = timeout(&front.handle, ms(STEP_TIME), read_tcp(&mut map, &mut buffer)).await.ok()?.ok()?;
+        let n = front.handle.timeout(ms(STEP_TIME), read_tcp(&mut map, &mut buffer)).await.ok()?.ok()?;
         if n == 0 {
             return None;
         }
