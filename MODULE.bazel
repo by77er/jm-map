@@ -18,51 +18,51 @@ local_path_override(
 )
 
 # The HTTPS front end (front/): our runtime, HTTP/2 and TLS libraries, and the byte-stream trait and
-# clock they share. Pinned at published commits: rattle-tls and the ones it pins itself, but for rattle-h2,
-# which is newer, for a live stream never closed as idle (/api/events), clean stops, stalled sends, and an
-# idle connection that doesn't keep a core busy.
+# clock they share. Pinned at published commits that agree with each other: rattle-async's main, before its
+# 0.2.0, and each of the others at the commit that moved to it, or that only documents and packs its 0.1.0.
 # A local checkout can stand in with `common --override_module=NAME=/path` in user.bazelrc.
 bazel_dep(name = "rattle_async")
 git_override(
     module_name = "rattle_async",
-    commit = "54d335cb3a2d9f800b63e2118ae0c87ec5676227",
+    commit = "f83a0799c31852a0fa9e25f977e0813e7981b568",
     remote = "https://github.com/by77er/rattle-async.git",
 )
 
 bazel_dep(name = "rattle_h2")
 git_override(
     module_name = "rattle_h2",
-    commit = "2a712963bc9ff05287ad19fc13c85995e41f7ad1",
+    commit = "561d71ad7a6db7a5c953bd5c53648fc65e52a685",
     remote = "https://github.com/by77er/rattle-h2.git",
 )
 
 bazel_dep(name = "rattle_transport")
 git_override(
     module_name = "rattle_transport",
-    commit = "defe5589d9ad3d44cb751a6d877e367ecaa6b927",
+    commit = "06728d78ae12b493dbbce85520710d57466c3df2",
     remote = "https://github.com/by77er/rattle-transport.git",
 )
 
 bazel_dep(name = "rattle_tls")
 git_override(
     module_name = "rattle_tls",
-    commit = "532462edb931a0f83d46b8df4b9e8ca7c86eabb2",
+    commit = "2c49c939cf9bb111243dbbf3673b1f46bcd3fdfd",
     remote = "https://github.com/by77er/rattle-tls.git",
 )
 
 # gRPC for the mod's uploads (front/ and proto/): rattle-grpc and the service layers it uses. Only the
-# root module's overrides count, so rattle-service is pinned here too, at rattle-grpc's commit.
+# root module's overrides count, so rattle-service is pinned here too, at the 0.1.0 that rattle-grpc pins or a
+# commit after it that only documents and packs it.
 bazel_dep(name = "rattle_grpc")
 git_override(
     module_name = "rattle_grpc",
-    commit = "083a82a32c19e1a41e6e7d442bf7a83c72366cfb",
+    commit = "7e45c8bda6535d6007cb26641955e6298ac741aa",
     remote = "https://github.com/by77er/rattle-grpc.git",
 )
 
 bazel_dep(name = "rattle_service")
 git_override(
     module_name = "rattle_service",
-    commit = "13d8ddbb924e3299cc3fb9790bf3c5f0ab6a3a0c",
+    commit = "a7bc12f674bac2715a914d71e9a237c16e184d08",
     remote = "https://github.com/by77er/rattle-service.git",
 )
 
