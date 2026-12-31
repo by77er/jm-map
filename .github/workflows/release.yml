@@ -62,7 +62,9 @@ jobs:
       # in-game tests start Minecraft.
       - name: Build and test
         run: |
-          bazel build //:jm_map //front:jm_map_front
+          # //:assets is named so the check below finds its file: on a cache hit Bazel only
+          # writes out the targets it was asked for.
+          bazel build //:jm_map //front:jm_map_front //:assets
           grep -q 'coding == b"br"' bazel-bin/server/assets.rt
           mkdir out
           cp bazel-bin/jm_map out/jm-map
